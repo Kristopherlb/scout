@@ -34,4 +34,4 @@ managed content after equip instead of claiming runtime-specific semantics.
 ## Assumptions
 
 Each supported runtime reads its conventional repository instruction file.
-Harmony and other runtime-specific integrations remain out of scope.
+Runtime-specific orchestration integrations remain out of scope.
