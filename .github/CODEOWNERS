@@ -3,14 +3,14 @@
 # the moment a second collaborator is ever added.)
 
 # The isolation boundary and scoring runtime
-/ops/                       @Kristopherlb
-/tools/lfd_common.py        @Kristopherlb
-/tools/ci_checks.py         @Kristopherlb
+/ops/                       @harmony-platform/maintainers
+/tools/lfd_common.py        @harmony-platform/maintainers
+/tools/ci_checks.py         @harmony-platform/maintainers
 
 # Eval content — holdout answers and canaries must never leak
-/targets/*/eval/holdout/    @Kristopherlb
-/targets/*/canary-list.json @Kristopherlb
+/targets/*/eval/holdout/    @harmony-platform/maintainers
+/targets/*/canary-list.json @harmony-platform/maintainers
 
 # Security posture and CI
-/SECURITY.md                @Kristopherlb
-/.github/                   @Kristopherlb
+/SECURITY.md                @harmony-platform/maintainers
+/.github/                   @harmony-platform/maintainers

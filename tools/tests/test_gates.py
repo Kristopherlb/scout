@@ -337,6 +337,27 @@ class TestPublicReleaseGate(unittest.TestCase):
         failures = self.ci_checks.check_public_release(self.hub)
         self.assertEqual(len(failures), 2)
 
+    def test_private_hygiene_patterns_are_blocked(self):
+        write(
+            os.path.join(self.hub, "README.md"),
+            "See /" + "Users/alice/repo and " + "h" + "ermes-01 and "
+            + "K" + "ristopherlb and " + "l" + "ore and " + "R" + "AC-123\n",
+        )
+        failures = self.ci_checks.check_public_release(self.hub)
+        joined = "\n".join(failures)
+        self.assertIn("personal macOS user path", joined)
+        self.assertIn("personal host identifier", joined)
+        self.assertIn("personal username reference", joined)
+        self.assertIn("private internal knowledge reference", joined)
+        self.assertIn("private requirement identifier", joined)
+
+    def test_public_rac_framework_filenames_are_allowed(self):
+        write(
+            os.path.join(self.hub, "README.md"),
+            "pip install rac-core -r standards/rac-requirements.lock\n",
+        )
+        self.assertEqual(self.ci_checks.check_public_release(self.hub), [])
+
 
 class TestAppendOnlyLog(unittest.TestCase):
     """Real target logs are append-only; underscore-prefixed fixture targets

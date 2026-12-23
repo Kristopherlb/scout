@@ -27,6 +27,53 @@ PRIVATE_EVAL_FILENAMES = {
     "calibration-report.json", "canary-list.json",
     "config.env", "target.json", "log.jsonl",
 }
+TEXT_CHECK_MAX_BYTES = 2 * 1024 * 1024
+
+# Bracketed character classes prevent self-matching when scanning 100% of files
+# (including tools/ci_checks.py itself) with zero skip exemptions.
+PUBLIC_FORBIDDEN_CONTENT_PATTERNS = (
+    (re.compile(r"(?<![A-Za-z0-9_.-])/[U]sers/[A-Za-z0-9_.-]+", re.IGNORECASE),
+     "personal macOS user path"),
+    (re.compile(r"/[h]ome/harmony", re.IGNORECASE),
+     "personal workstation home path"),
+    (re.compile(r"\b[K]ristopherlb\b", re.IGNORECASE),
+     "personal username reference"),
+    (re.compile(r"\b[h]ermes-01\b", re.IGNORECASE),
+     "personal host identifier"),
+    (re.compile(r"\b100\.112\.106\.32\b", re.IGNORECASE),
+     "personal Tailscale IP"),
+    (re.compile(r"\b[c]hief-[g]eorge\b", re.IGNORECASE),
+     "private vault reference"),
+    (re.compile(r"\b[o]ps-vault\b", re.IGNORECASE),
+     "private vault reference"),
+    (re.compile(r"\b[s]hinobi-wan\b", re.IGNORECASE),
+     "personal identifier reference"),
+    (re.compile(r"\b[l]ore\b", re.IGNORECASE),
+     "private internal knowledge reference"),
+    (re.compile(r"[N]o license is currently granted", re.IGNORECASE),
+     "proprietary license text"),
+    (re.compile(r"\b[R]AC-[A-Z0-9]+\b"),
+     "private requirement identifier"),
+)
+
+
+def _list_repo_files(hub_root):
+    inside = subprocess.run(
+        ["git", "-C", hub_root, "rev-parse", "--is-inside-work-tree"],
+        capture_output=True, text=True)
+    if inside.returncode == 0:
+        ls = subprocess.run(
+            ["git", "-C", hub_root, "ls-files", "-co", "--exclude-standard"],
+            capture_output=True, text=True)
+        if ls.returncode == 0:
+            return sorted({line for line in ls.stdout.splitlines() if line})
+    found = []
+    for root, dirs, files in os.walk(hub_root):
+        dirs[:] = [d for d in dirs if d not in (".git", "__pycache__")]
+        for filename in files:
+            rel = os.path.relpath(os.path.join(root, filename), hub_root)
+            found.append(rel.replace(os.sep, "/"))
+    return sorted(found)
 
 
 def _is_tracked(hub_root, relative_path):
@@ -122,6 +169,27 @@ def check_public_release(hub_root):
         if _is_tracked(hub_root, name):
             failures.append(
                 f"{name}: generated local artifact found in public source — remove it")
+    for rel in _list_repo_files(hub_root):
+        for pattern, label in PUBLIC_FORBIDDEN_CONTENT_PATTERNS:
+            if pattern.search(rel):
+                failures.append(f"{rel}: forbidden path ({label})")
+        full_path = os.path.join(hub_root, rel)
+        if not os.path.isfile(full_path):
+            continue
+        try:
+            if os.path.getsize(full_path) > TEXT_CHECK_MAX_BYTES:
+                continue
+            with open(full_path, "rb") as stream:
+                raw = stream.read()
+            if b"\x00" in raw:
+                continue
+            text = raw.decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            for pattern, label in PUBLIC_FORBIDDEN_CONTENT_PATTERNS:
+                if pattern.search(line):
+                    failures.append(f"{rel}:{lineno}: forbidden content ({label})")
     return sorted(set(failures))
 
 
