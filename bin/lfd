@@ -21,6 +21,7 @@ case "$CMD" in
   audit)       exec python3 "$HUB_ROOT/tools/lfd_audit.py" --hub-root "$HUB_ROOT" "$@" ;;
   activate)    exec python3 "$HUB_ROOT/tools/lfd_activate.py" --hub-root "$HUB_ROOT" "$@" ;;
   walkthrough) exec python3 "$HUB_ROOT/tools/lfd_walkthrough.py" --hub-root "$HUB_ROOT" "$@" ;;
+  eval)        exec python3 "$HUB_ROOT/tools/lfd_eval.py" "$@" ;;
   canaries)    exec bash "$HUB_ROOT/ops/generate-canaries.sh" "$HUB_ROOT/targets/${1:?usage: lfd canaries <target>}" ;;
   test)        exec python3 -m unittest discover -s "$HUB_ROOT/tools/tests" -v ;;
   help)
@@ -39,6 +40,8 @@ lfd — LFD eval hub
        --judgment-file PATH
   lfd activate <target>             transition to active after all gates pass
   lfd walkthrough [--json]          execute the public _example lifecycle proof
+  lfd eval --target-dir PATH [opts] evaluate an external target or sealed bundle
+                                    (--json emits harmony.eval.scout schema)
   lfd canaries <target>             embed fresh canaries in a target's holdout
   lfd review <target> [--k N]       human spot-check: random holdout cases,
                                     expected vs candidate output (hub-side only)
