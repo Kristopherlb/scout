@@ -16,7 +16,7 @@ poll-all:
 lint:
 	@command -v shellcheck >/dev/null 2>&1 || { echo "shellcheck not installed (brew install shellcheck)"; exit 1; }
 	shellcheck ops/*.sh bin/lfd templates/target-repo/scripts/target-repo/*.sh
-	python3 -m compileall -q tools ops skills/lfd-design/scripts/design
+	python3 -m compileall -q tools ops skills
 	@command -v ruff >/dev/null 2>&1 && ruff check tools ops || echo "ruff not installed — skipping (CI enforces it)"
 
 typecheck:

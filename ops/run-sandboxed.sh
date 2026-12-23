@@ -44,8 +44,13 @@ if [ "$BACKEND" = "auto" ] || [ "$BACKEND" = "docker" ]; then
     fi
   exec docker run --rm \
     --network=none \
+    --cap-drop=ALL \
+    --read-only \
+    --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+    --ipc=none \
     --cpus="$SANDBOX_CPUS" \
     --memory="$SANDBOX_MEMORY" \
+    --memory-swap="$SANDBOX_MEMORY" \
     --pids-limit="$SANDBOX_PIDS_LIMIT" \
     --security-opt no-new-privileges \
     --user "$(id -u):$(id -g)" \
@@ -54,7 +59,7 @@ if [ "$BACKEND" = "auto" ] || [ "$BACKEND" = "docker" ]; then
     -w /work \
     -e LFD_OUT=/out \
     "$SANDBOX_IMAGE" \
-    timeout "${TIMEOUT_SECS}" "$@"
+    timeout -k 5 "${TIMEOUT_SECS}" "$@"
   elif [ "$BACKEND" = "docker" ]; then
     infrastructure_error "LFD_SANDBOX=docker but Docker is unavailable"
   fi

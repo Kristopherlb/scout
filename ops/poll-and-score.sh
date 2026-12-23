@@ -73,26 +73,36 @@ NEW_TAGS=$(git -C "$WORKDIR/target.git" tag -l \
   "${HOLDOUT_TAG_PREFIX}v${HOLDOUT_PROTOCOL_VERSION}-*" --sort=creatordate)
 HUB_COMMIT=$(git -C "$HUB_ROOT" rev-parse --short HEAD)
 
-for TAG in $NEW_TAGS; do
-  if [ "$(git -C "$WORKDIR/target.git" cat-file -t "refs/tags/${TAG}")" != "tag" ]; then
-    echo "[$TARGET_NAME] ERROR: ${TAG} is not an annotated request tag" >&2
-    exit 2
+while IFS= read -r TAG; do
+  [ -n "$TAG" ] || continue
+  if [ "$(git -C "$WORKDIR/target.git" cat-file -t "refs/tags/${TAG}" 2>/dev/null || true)" != "tag" ]; then
+    echo "[$TARGET_NAME] WARNING: skipping ${TAG} (not an annotated request tag)" >&2
+    continue
   fi
 
-  SHA=$(git -C "$WORKDIR/target.git" rev-parse "${TAG}^{commit}")
+  if ! SHA=$(git -C "$WORKDIR/target.git" rev-parse --verify "${TAG}^{commit}" 2>/dev/null); then
+    echo "[$TARGET_NAME] WARNING: skipping ${TAG} (does not resolve to a commit)" >&2
+    continue
+  fi
   RAW_REQUEST=$(git -C "$WORKDIR/target.git" for-each-ref \
     --format='%(contents)' "refs/tags/${TAG}")
   if ! AGENT_FIELDS=$(printf '%s' "$RAW_REQUEST" | python3 "$LOG_UTILS" parse-request \
       --tag "$TAG" --prefix "$HOLDOUT_TAG_PREFIX" \
       --protocol-version "$HOLDOUT_PROTOCOL_VERSION" --actual-sha "$SHA"); then
-    echo "[$TARGET_NAME] ERROR: rejected invalid holdout request ${TAG}" >&2
-    exit 2
+    echo "[$TARGET_NAME] WARNING: skipping invalid holdout request ${TAG}" >&2
+    continue
   fi
   REQUEST_ID=$(printf '%s' "$AGENT_FIELDS" | python3 -c \
     'import json,sys; print(json.load(sys.stdin)["request_id"])')
   if [ "$(python3 "$LOG_UTILS" has-request --log "$LOG" \
       --request-id "$REQUEST_ID" --sha "$SHA")" = "true" ]; then
     continue
+  fi
+
+  ROW_COUNT=$(python3 "$LOG_UTILS" count --log "$LOG")
+  if [ "$ROW_COUNT" -ge "$BUDGET_MAX_HOLDOUT_RUNS" ]; then
+    echo "[$TARGET_NAME] WARNING: budget cap reached (${ROW_COUNT}/${BUDGET_MAX_HOLDOUT_RUNS} holdout runs) — stopping"
+    break
   fi
 
   # --- rate limit: hours since last scored row, off log.jsonl only ---
@@ -227,7 +237,7 @@ PY
     "$HOLDOUT_SCORE" "$CI_LOW" "$CI_HIGH" "$DIVERGENCE" "${PROBE_JSON:-—}" >> "$SUMMARY"
 
   echo "[$TARGET_NAME] scored ${TAG}: holdout=${HOLDOUT_SCORE} [${CI_LOW},${CI_HIGH}] liveness=${LIVENESS} divergence=${DIVERGENCE}${PROBE_VERDICT:+ probe=$PROBE_VERDICT}"
-done
+done <<< "$NEW_TAGS"
 
 # --- poll duration, so a slowly-degrading scorer shows as a trend ---
 POLL_ELAPSED=$((SECONDS - POLL_START))

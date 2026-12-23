@@ -338,18 +338,65 @@ class TestPublicReleaseGate(unittest.TestCase):
         self.assertEqual(len(failures), 2)
 
     def test_private_hygiene_patterns_are_blocked(self):
+        # Construct synthetic patterns via concatenation so test_gates.py
+        # itself does not self-match when ci_checks scans the repo.
         write(
             os.path.join(self.hub, "README.md"),
-            "See /" + "Users/alice/repo and " + "h" + "ermes-01 and "
-            + "K" + "ristopherlb and " + "l" + "ore and " + "R" + "AC-123\n",
+            " ".join([
+                "/" + "Users/alice/repo",
+                "/" + "home/alice/repo",
+                "100." + "64.0.1",
+                "10." + "0.0.1",
+                "172." + "16.0.1",
+                "192." + "168.1.1",
+                "h" + "omelab-infra",
+                "-----BEGIN OPENSSH " + "PRIVATE KEY-----",
+                "ghp" + "_" + "a" * 36,
+                "AKIA" + "IOSFODNN7EXAMPLE",
+                "sk-" + "a" * 24,
+                "R" + "AC-123",
+            ]) + "\n",
         )
         failures = self.ci_checks.check_public_release(self.hub)
         joined = "\n".join(failures)
         self.assertIn("personal macOS user path", joined)
-        self.assertIn("personal host identifier", joined)
-        self.assertIn("personal username reference", joined)
-        self.assertIn("private internal knowledge reference", joined)
+        self.assertIn("personal Linux home path", joined)
+        self.assertIn("Tailscale/CGNAT IP address", joined)
+        self.assertIn("RFC1918 private IP address", joined)
+        self.assertIn("private infrastructure repository reference", joined)
+        self.assertIn("private key material", joined)
+        self.assertIn("GitHub token", joined)
+        self.assertIn("AWS access key ID", joined)
+        self.assertIn("API secret key", joined)
         self.assertIn("private requirement identifier", joined)
+
+    def test_safe_doc_ips_and_container_home_are_allowed(self):
+        write(
+            os.path.join(self.hub, "README.md"),
+            " ".join([
+                "127.0.0.1",
+                "192.0.2.1",
+                "198.51.100.1",
+                "203.0.113.1",
+                "/" + "home/nonroot/app",
+            ]) + "\n",
+        )
+        self.assertEqual(self.ci_checks.check_public_release(self.hub), [])
+
+    def test_external_denylist_file_is_applied(self):
+        denylist = os.path.join(self.hub, "denylist.txt")
+        write(denylist, "# operator comment\n\n\\bsynthetic-secret-host\\b\n")
+        write(os.path.join(self.hub, "README.md"), "connect to synthetic-secret-host\n")
+        prev = os.environ.get("SCOUT_PRIVATE_DENYLIST_FILE")
+        os.environ["SCOUT_PRIVATE_DENYLIST_FILE"] = denylist
+        try:
+            failures = self.ci_checks.check_public_release(self.hub)
+        finally:
+            if prev is None:
+                os.environ.pop("SCOUT_PRIVATE_DENYLIST_FILE", None)
+            else:
+                os.environ["SCOUT_PRIVATE_DENYLIST_FILE"] = prev
+        self.assertTrue(any("external denylist line 3" in f for f in failures))
 
     def test_public_rac_framework_filenames_are_allowed(self):
         write(

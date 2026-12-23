@@ -34,27 +34,52 @@ TEXT_CHECK_MAX_BYTES = 2 * 1024 * 1024
 PUBLIC_FORBIDDEN_CONTENT_PATTERNS = (
     (re.compile(r"(?<![A-Za-z0-9_.-])/[U]sers/[A-Za-z0-9_.-]+", re.IGNORECASE),
      "personal macOS user path"),
-    (re.compile(r"/[h]ome/harmony", re.IGNORECASE),
-     "personal workstation home path"),
-    (re.compile(r"\b[K]ristopherlb\b", re.IGNORECASE),
-     "personal username reference"),
-    (re.compile(r"\b[h]ermes-01\b", re.IGNORECASE),
-     "personal host identifier"),
-    (re.compile(r"\b100\.112\.106\.32\b", re.IGNORECASE),
-     "personal Tailscale IP"),
-    (re.compile(r"\b[c]hief-[g]eorge\b", re.IGNORECASE),
-     "private vault reference"),
-    (re.compile(r"\b[o]ps-vault\b", re.IGNORECASE),
-     "private vault reference"),
-    (re.compile(r"\b[s]hinobi-wan\b", re.IGNORECASE),
-     "personal identifier reference"),
-    (re.compile(r"\b[l]ore\b", re.IGNORECASE),
-     "private internal knowledge reference"),
+    (re.compile(r"(?<![A-Za-z0-9_.-])/[h]ome/(?!nonroot\b)[a-z0-9_-]+", re.IGNORECASE),
+     "personal Linux home path"),
+    (re.compile(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b"),
+     "Tailscale/CGNAT IP address"),
+    (re.compile(
+        r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}"
+        r"|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}"
+        r"|192\.168\.\d{1,3}\.\d{1,3})\b"
+    ), "RFC1918 private IP address"),
+    (re.compile(r"\b[h]omelab-infra\b", re.IGNORECASE),
+     "private infrastructure repository reference"),
+    (re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE [K]EY-----"),
+     "private key material"),
+    (re.compile(
+        r"\b(?:[g]hp|[g]ho|[g]hu|[g]hs|[g]hr)_[A-Za-z0-9]{20,}\b"
+        r"|\b[g]ithub_pat_[A-Za-z0-9_]{20,}\b"
+    ), "GitHub token"),
+    (re.compile(r"\b[A]KIA[0-9A-Z]{16}\b"),
+     "AWS access key ID"),
+    (re.compile(r"\b[s]k-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\b"),
+     "API secret key"),
     (re.compile(r"[N]o license is currently granted", re.IGNORECASE),
      "proprietary license text"),
     (re.compile(r"\b[R]AC-[A-Z0-9]+\b"),
      "private requirement identifier"),
 )
+
+
+def _load_external_denylist():
+    """Load optional operator-local regex patterns from SCOUT_PRIVATE_DENYLIST_FILE."""
+    denylist_path = os.environ.get("SCOUT_PRIVATE_DENYLIST_FILE", "").strip()
+    if not denylist_path or not os.path.isfile(denylist_path):
+        return ()
+    patterns = []
+    with open(denylist_path, encoding="utf-8") as stream:
+        for lineno, raw_line in enumerate(stream, start=1):
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            try:
+                patterns.append((re.compile(line), f"external denylist line {lineno}"))
+            except re.error as exc:
+                raise ValueError(
+                    f"{denylist_path}:{lineno}: invalid regex {line!r}: {exc}"
+                ) from exc
+    return tuple(patterns)
 
 
 def _list_repo_files(hub_root):
@@ -169,8 +194,9 @@ def check_public_release(hub_root):
         if _is_tracked(hub_root, name):
             failures.append(
                 f"{name}: generated local artifact found in public source — remove it")
+    patterns = PUBLIC_FORBIDDEN_CONTENT_PATTERNS + _load_external_denylist()
     for rel in _list_repo_files(hub_root):
-        for pattern, label in PUBLIC_FORBIDDEN_CONTENT_PATTERNS:
+        for pattern, label in patterns:
             if pattern.search(rel):
                 failures.append(f"{rel}: forbidden path ({label})")
         full_path = os.path.join(hub_root, rel)
@@ -187,7 +213,7 @@ def check_public_release(hub_root):
         except (OSError, UnicodeDecodeError):
             continue
         for lineno, line in enumerate(text.splitlines(), start=1):
-            for pattern, label in PUBLIC_FORBIDDEN_CONTENT_PATTERNS:
+            for pattern, label in patterns:
                 if pattern.search(line):
                     failures.append(f"{rel}:{lineno}: forbidden content ({label})")
     return sorted(set(failures))
