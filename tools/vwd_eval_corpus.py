@@ -18,7 +18,8 @@ import hashlib
 import json
 import os
 import sys
-from typing import Any, Dict, List, Optional, Sequence
+from collections.abc import Sequence
+from typing import Any
 
 CORPUS_SCHEMA_VERSION = "vwd-scout-corpus/v1"
 
@@ -54,9 +55,9 @@ def _canonical_sha384(obj: Any) -> str:
     return hashlib.sha384(raw).hexdigest()
 
 
-def build_vault_frontmatter_corpus(suite_revision: str = "vwd-vault-suite-v2") -> Dict[str, Any]:
+def build_vault_frontmatter_corpus(suite_revision: str = "vwd-vault-suite-v2") -> dict[str, Any]:
     """Generate frozen family-clustered corpus for `vault.frontmatter_repair@v1` (54 cases, 30 families)."""
-    cases: List[Dict[str, Any]] = []
+    cases: list[dict[str, Any]] = []
 
     # 30 distinct source families -> 54 cases total:
     # - 10 mechanical (families 1..10)
@@ -192,9 +193,9 @@ def build_vault_frontmatter_corpus(suite_revision: str = "vwd-vault-suite-v2") -
     return {**corpus_core, "corpus_sha384": _canonical_sha384(corpus_core)}
 
 
-def build_capability_manifest_corpus(suite_revision: str = "vwd-capability-suite-v2") -> Dict[str, Any]:
+def build_capability_manifest_corpus(suite_revision: str = "vwd-capability-suite-v2") -> dict[str, Any]:
     """Generate frozen family-clustered corpus for `harmony.capability_manifest@v1` (52 cases, 30 families)."""
-    cases: List[Dict[str, Any]] = []
+    cases: list[dict[str, Any]] = []
     case_idx = 1
 
     # 8 mechanical JSON syntax/key-order cases (D resolves)
@@ -347,14 +348,14 @@ def build_capability_manifest_corpus(suite_revision: str = "vwd-capability-suite
     return {**corpus_core, "corpus_sha384": _canonical_sha384(corpus_core)}
 
 
-def build_pilot_corpora() -> Dict[str, Dict[str, Any]]:
+def build_pilot_corpora() -> dict[str, dict[str, Any]]:
     return {
         "vault.frontmatter_repair@v1": build_vault_frontmatter_corpus(),
         "harmony.capability_manifest@v1": build_capability_manifest_corpus(),
     }
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--out-dir",
@@ -364,7 +365,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     os.makedirs(args.out_dir, exist_ok=True)
     corpora = build_pilot_corpora()
-    manifest: Dict[str, Any] = {"schema_version": CORPUS_SCHEMA_VERSION, "suites": {}}
+    manifest: dict[str, Any] = {"schema_version": CORPUS_SCHEMA_VERSION, "suites": {}}
     filenames = {
         "vault.frontmatter_repair@v1": "vault_frontmatter_v1.json",
         "harmony.capability_manifest@v1": "capability_manifest_v1.json",

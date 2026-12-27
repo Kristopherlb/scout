@@ -371,7 +371,7 @@ def _run_declarative_case(case, target_dir):
         if resolved is None or not os.path.isfile(resolved):
             return False, 0.0
         try:
-            with open(resolved, "r", encoding="utf-8") as stream:
+            with open(resolved, encoding="utf-8") as stream:
                 content = stream.read()
         except (OSError, UnicodeDecodeError):
             return False, 0.0
@@ -397,7 +397,7 @@ def _run_declarative_case(case, target_dir):
         if resolved is None or not os.path.isfile(resolved):
             return False, 0.0
         try:
-            with open(resolved, "r", encoding="utf-8") as stream:
+            with open(resolved, encoding="utf-8") as stream:
                 document = json.load(stream)
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return False, 0.0
@@ -560,7 +560,7 @@ def _evaluate_results(results, mode, dev_score, divergence_threshold, bundle_sha
     else:
         probe_verdict = "pass"
 
-    slices = {}
+    slices: dict[str, list[dict]] = {}
     for row in scored_rows:
         slices.setdefault(row["slice"], []).append(row)
     if len(slices) >= 2:

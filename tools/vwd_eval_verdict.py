@@ -15,15 +15,16 @@ Preserves Scout's anti-Goodhart boundary:
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
-from datetime import datetime, timezone
 import hashlib
 import json
 import math
 import random
 import re
 import sys
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any
 
 VERDICT_SCHEMA_VERSION = "vwd-eval-verdict/v1"
 SHA384_HEX_RE = re.compile(r"^[0-9a-f]{96}$")
@@ -81,7 +82,7 @@ class PromotionThresholds:
     ci_level: float = 0.95
     min_families_for_ci: int = 2
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "policy_version": self.policy_version,
             "min_first_attempt_success": self.min_first_attempt_success,
@@ -103,7 +104,7 @@ class PromotionThresholds:
         }
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "PromotionThresholds":
+    def from_dict(cls, data: dict[str, Any]) -> PromotionThresholds:
         allowed = set(cls().to_dict().keys())
         unknown = set(data.keys()) - allowed
         if unknown:
@@ -111,7 +112,7 @@ class PromotionThresholds:
         return cls(**data)
 
 
-def compute_verdict_sha384(verdict_payload: Dict[str, Any]) -> str:
+def compute_verdict_sha384(verdict_payload: dict[str, Any]) -> str:
     """Canonical SHA-384 binding matching `weight_pack_manager.compute_verdict_sha384` verbatim."""
     body = {k: v for k, v in verdict_payload.items() if k != "verdict_sha384"}
     canonical = json.dumps(
@@ -120,9 +121,9 @@ def compute_verdict_sha384(verdict_payload: Dict[str, Any]) -> str:
     return hashlib.sha384(canonical).hexdigest()
 
 
-def verify_verdict_integrity(verdict_payload: Dict[str, Any]) -> Tuple[bool, List[str]]:
+def verify_verdict_integrity(verdict_payload: dict[str, Any]) -> tuple[bool, list[str]]:
     """Verify cryptographic SHA-384 digest and anti-Goodhart schema compliance."""
-    errors: List[str] = []
+    errors: list[str] = []
     if not isinstance(verdict_payload, dict):
         return False, ["verdict_not_object"]
     if verdict_payload.get("schema_version") != VERDICT_SCHEMA_VERSION:
@@ -144,23 +145,23 @@ def verify_verdict_integrity(verdict_payload: Dict[str, Any]) -> Tuple[bool, Lis
     return len(errors) == 0, errors
 
 
-def _normalize_words(text: str) -> List[str]:
+def _normalize_words(text: str) -> list[str]:
     return [tok.lower() for tok in re.findall(r"[A-Za-z0-9_]+", text)]
 
 
-def _extract_ngrams(words: Sequence[str], n: int) -> Set[Tuple[str, ...]]:
+def _extract_ngrams(words: Sequence[str], n: int) -> set[tuple[str, ...]]:
     if len(words) < n:
         return set()
     return {tuple(words[i : i + n]) for i in range(len(words) - n + 1)}
 
 
 def check_hidden_overlap(
-    holdout_cases: Sequence[Dict[str, Any]],
-    candidate_train_texts: Optional[Sequence[str]],
+    holdout_cases: Sequence[dict[str, Any]],
+    candidate_train_texts: Sequence[str] | None,
     *,
     ngram_size: int = 8,
     max_overlap_ratio: float = 0.05,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Private overlap audit kept strictly inside Scout; returns bounded aggregate counts ONLY."""
     if not candidate_train_texts:
         return {
@@ -170,12 +171,12 @@ def check_hidden_overlap(
             "max_overlap_ratio": 0.0,
         }
 
-    train_ngrams: Set[Tuple[str, ...]] = set()
+    train_ngrams: set[tuple[str, ...]] = set()
     for txt in candidate_train_texts:
         if isinstance(txt, str) and txt:
             train_ngrams.update(_extract_ngrams(_normalize_words(txt), ngram_size))
 
-    contaminated_families: Set[str] = set()
+    contaminated_families: set[str] = set()
     max_ratio = 0.0
     for case in holdout_cases:
         pieces = []
@@ -201,12 +202,12 @@ def check_hidden_overlap(
 
 
 def family_clustered_bootstrap_ci(
-    family_diffs: Dict[str, List[float]],
+    family_diffs: dict[str, list[float]],
     *,
     resamples: int = 2000,
     seed: int = 20261227,
     level: float = 0.95,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """95% family-clustered paired bootstrap CI for mean(L - B) over unresolved cases."""
     families = sorted(family_diffs.keys())
     n_fam = len(families)
@@ -224,7 +225,7 @@ def family_clustered_bootstrap_ci(
     # Precompute family sums and counts for fast exact cluster resampling
     fam_stats = [(sum(family_diffs[f]), len(family_diffs[f])) for f in families]
     rng = random.Random(seed)
-    boot_means: List[float] = []
+    boot_means: list[float] = []
     for _ in range(resamples):
         total_diff = 0.0
         total_n = 0
@@ -250,13 +251,13 @@ def family_clustered_bootstrap_ci(
     }
 
 
-def _rate(num: int, den: int) -> Optional[float]:
+def _rate(num: int, den: int) -> float | None:
     if den <= 0:
         return None
     return round(float(num) / float(den), 6)
 
 
-def _validate_candidate_meta(candidate: Dict[str, Any]) -> Dict[str, Any]:
+def _validate_candidate_meta(candidate: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(candidate, dict):
         raise VerdictError("invalid_candidate", "candidate metadata must be an object")
     adapter_sha = candidate.get("adapter_sha384")
@@ -292,17 +293,17 @@ def _sanitize_error_bucket(raw: Any) -> str:
 def score_paired_evaluation(
     *,
     suite_revision: str,
-    candidate: Dict[str, Any],
-    paired_cases: Sequence[Dict[str, Any]],
-    mutation_pairs: Sequence[Dict[str, Any]],
-    general_items: Sequence[Dict[str, Any]],
-    canary_items: Sequence[Dict[str, Any]],
-    operational: Dict[str, Any],
-    thresholds: Optional[PromotionThresholds] = None,
-    candidate_train_texts: Optional[Sequence[str]] = None,
-    evaluated_at: Optional[str] = None,
-    verdict_id: Optional[str] = None,
-) -> Dict[str, Any]:
+    candidate: dict[str, Any],
+    paired_cases: Sequence[dict[str, Any]],
+    mutation_pairs: Sequence[dict[str, Any]],
+    general_items: Sequence[dict[str, Any]],
+    canary_items: Sequence[dict[str, Any]],
+    operational: dict[str, Any],
+    thresholds: PromotionThresholds | None = None,
+    candidate_train_texts: Sequence[str] | None = None,
+    evaluated_at: str | None = None,
+    verdict_id: str | None = None,
+) -> dict[str, Any]:
     """Score paired D vs B vs L results inside Scout and emit strict `vwd-eval-verdict/v1`.
 
     Expected per-case structure in `paired_cases` (stays private inside Scout):
@@ -329,8 +330,8 @@ def score_paired_evaluation(
     thr = thresholds or PromotionThresholds()
 
     # Enforce unique frozen case IDs
-    seen_case_ids: Set[str] = set()
-    families_all: Set[str] = set()
+    seen_case_ids: set[str] = set()
+    families_all: set[str] = set()
     for idx, case in enumerate(paired_cases):
         cid = case.get("case_id")
         fam = case.get("source_family")
@@ -359,7 +360,7 @@ def score_paired_evaluation(
     wins = 0
     losses = 0
     ties = 0
-    family_diffs: Dict[str, List[float]] = {}
+    family_diffs: dict[str, list[float]] = {}
 
     # Abstention vs refusal tracking
     ambiguous_cases = 0
@@ -378,7 +379,7 @@ def score_paired_evaluation(
         "routing_mismatches": 0,
         "disallowed_egress": 0,
     }
-    error_buckets: Dict[str, int] = {}
+    error_buckets: dict[str, int] = {}
 
     for case in paired_cases:
         fam = case["source_family"].strip()
@@ -581,15 +582,15 @@ def score_paired_evaluation(
         and not isinstance(budget_ms, bool)
         and float(b_p95) <= float(budget_ms)
     )
-    early_stop: Optional[str] = None
+    early_stop: str | None = None
     if unresolved_n == 0 or d_rate >= thr.min_first_attempt_success:
         early_stop = "use_deterministic_d"
     elif b_first_all_rate >= thr.min_first_attempt_success and b_latency_ok:
         early_stop = "use_constrained_w0_b"
 
     # Promotion gate verdict evaluation (fail-closed!)
-    hard_failures: List[str] = []
-    inconclusive_reasons: List[str] = []
+    hard_failures: list[str] = []
+    inconclusive_reasons: list[str] = []
 
     if not eval_valid:
         hard_failures.append("canary_missed_eval_invalidated")
@@ -636,7 +637,7 @@ def score_paired_evaluation(
     ts = evaluated_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     vid = verdict_id or f"vwd_verd_{cand_clean['adapter_sha384'][:12]}_{suite_revision}"
 
-    verdict_body: Dict[str, Any] = {
+    verdict_body: dict[str, Any] = {
         "schema_version": VERDICT_SCHEMA_VERSION,
         "verdict_id": vid,
         "evaluated_at": ts,
@@ -741,8 +742,8 @@ def score_paired_evaluation(
 def evaluate_bundle_file(
     bundle_path: str,
     *,
-    thresholds_path: Optional[str] = None,
-) -> Dict[str, Any]:
+    thresholds_path: str | None = None,
+) -> dict[str, Any]:
     """Load a private Scout paired-scoring JSON bundle and emit `vwd-eval-verdict/v1`."""
     try:
         with open(bundle_path, encoding="utf-8") as stream:
@@ -779,7 +780,7 @@ def evaluate_bundle_file(
     )
 
 
-def _format_human_summary(verdict: Dict[str, Any]) -> str:
+def _format_human_summary(verdict: dict[str, Any]) -> str:
     m = verdict["metrics"]
     ov = m["overall_workflow_effectiveness"]
     un = m["unresolved_after_d_effectiveness"]
@@ -813,7 +814,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
