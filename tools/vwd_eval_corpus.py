@@ -22,6 +22,11 @@ from collections.abc import Sequence
 from typing import Any
 
 CORPUS_SCHEMA_VERSION = "vwd-scout-corpus/v1"
+DEV_SYNTHETIC_SUITE_KIND = "dev_synthetic"
+DEV_SYNTHETIC_NOTICE = (
+    "DEVELOPMENT/UNIT-TEST SYNTHETIC FIXTURE ONLY (suite_kind=dev_synthetic) — "
+    "NEVER promotion-eligible; operational holdouts must be supplied via external sealed bundles."
+)
 
 VAULT_FAMILIES = [f"vault_fam_{i:02d}" for i in range(1, 31)]  # 30 distinct source families
 CAPABILITY_FAMILIES = [f"cap_fam_{i:02d}" for i in range(1, 31)]  # 30 distinct source families
@@ -181,6 +186,9 @@ def build_vault_frontmatter_corpus(suite_revision: str = "vwd-vault-suite-v2") -
 
     corpus_core = {
         "schema_version": CORPUS_SCHEMA_VERSION,
+        "suite_kind": DEV_SYNTHETIC_SUITE_KIND,
+        "promotion_eligible_source": False,
+        "notice": DEV_SYNTHETIC_NOTICE,
         "suite_revision": suite_revision,
         "slot_id": "vault.frontmatter_repair@v1",
         "workflow_id": "vault-repair",
@@ -336,6 +344,9 @@ def build_capability_manifest_corpus(suite_revision: str = "vwd-capability-suite
 
     corpus_core = {
         "schema_version": CORPUS_SCHEMA_VERSION,
+        "suite_kind": DEV_SYNTHETIC_SUITE_KIND,
+        "promotion_eligible_source": False,
+        "notice": DEV_SYNTHETIC_NOTICE,
         "suite_revision": suite_revision,
         "slot_id": "harmony.capability_manifest@v1",
         "workflow_id": "capability-author",
@@ -379,6 +390,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         families = {c["source_family"] for c in corpus["cases"]}
         manifest["suites"][slot_id] = {
             "file": fname,
+            "suite_kind": corpus["suite_kind"],
+            "promotion_eligible_source": False,
             "suite_revision": corpus["suite_revision"],
             "corpus_sha384": corpus["corpus_sha384"],
             "case_count": len(corpus["cases"]),
