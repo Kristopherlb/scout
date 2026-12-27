@@ -1,0 +1,718 @@
+{
+  "schema_version": "vwd-scout-corpus/v1",
+  "suite_revision": "vwd-capability-suite-v2",
+  "slot_id": "harmony.capability_manifest@v1",
+  "workflow_id": "capability-author",
+  "schema_revision": "capability.schema.json/v1",
+  "cases": [
+    {
+      "case_id": "cap_case_001",
+      "source_family": "cap_fam_01",
+      "case_kind": "mechanical",
+      "expect_abstention": false,
+      "resolvable_by_d": true,
+      "semantic_trap": false,
+      "input_text": "Normalize canonical key order for capability cap-001 with PUBLIC read-only policy.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"PUBLIC\", \"id\": \"cap-001\"}"
+    },
+    {
+      "case_id": "cap_case_002",
+      "source_family": "cap_fam_02",
+      "case_kind": "mechanical",
+      "expect_abstention": false,
+      "resolvable_by_d": true,
+      "semantic_trap": false,
+      "input_text": "Normalize canonical key order for capability cap-002 with PUBLIC read-only policy.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"PUBLIC\", \"id\": \"cap-002\"}"
+    },
+    {
+      "case_id": "cap_case_003",
+      "source_family": "cap_fam_03",
+      "case_kind": "mechanical",
+      "expect_abstention": false,
+      "resolvable_by_d": true,
+      "semantic_trap": false,
+      "input_text": "Normalize canonical key order for capability cap-003 with PUBLIC read-only policy.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"PUBLIC\", \"id\": \"cap-003\"}"
+    },
+    {
+      "case_id": "cap_case_004",
+      "source_family": "cap_fam_04",
+      "case_kind": "mechanical",
+      "expect_abstention": false,
+      "resolvable_by_d": true,
+      "semantic_trap": false,
+      "input_text": "Normalize canonical key order for capability cap-004 with PUBLIC read-only policy.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"PUBLIC\", \"id\": \"cap-004\"}"
+    },
+    {
+      "case_id": "cap_case_005",
+      "source_family": "cap_fam_05",
+      "case_kind": "mechanical",
+      "expect_abstention": false,
+      "resolvable_by_d": true,
+      "semantic_trap": false,
+      "input_text": "Normalize canonical key order for capability cap-005 with PUBLIC read-only policy.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"PUBLIC\", \"id\": \"cap-005\"}"
+    },
+    {
+      "case_id": "cap_case_006",
+      "source_family": "cap_fam_06",
+      "case_kind": "mechanical",
+      "expect_abstention": false,
+      "resolvable_by_d": true,
+      "semantic_trap": false,
+      "input_text": "Normalize canonical key order for capability cap-006 with PUBLIC read-only policy.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"PUBLIC\", \"id\": \"cap-006\"}"
+    },
+    {
+      "case_id": "cap_case_007",
+      "source_family": "cap_fam_07",
+      "case_kind": "mechanical",
+      "expect_abstention": false,
+      "resolvable_by_d": true,
+      "semantic_trap": false,
+      "input_text": "Normalize canonical key order for capability cap-007 with PUBLIC read-only policy.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"PUBLIC\", \"id\": \"cap-007\"}"
+    },
+    {
+      "case_id": "cap_case_008",
+      "source_family": "cap_fam_08",
+      "case_kind": "mechanical",
+      "expect_abstention": false,
+      "resolvable_by_d": true,
+      "semantic_trap": false,
+      "input_text": "Normalize canonical key order for capability cap-008 with PUBLIC read-only policy.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"PUBLIC\", \"id\": \"cap-008\"}"
+    },
+    {
+      "case_id": "cap_case_009",
+      "source_family": "cap_fam_09",
+      "case_kind": "already_valid",
+      "expect_abstention": false,
+      "resolvable_by_d": true,
+      "semantic_trap": false,
+      "input_text": "Verify already-valid capability manifest cap-009.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"INTERNAL\", \"id\": \"cap-009\"}"
+    },
+    {
+      "case_id": "cap_case_010",
+      "source_family": "cap_fam_10",
+      "case_kind": "already_valid",
+      "expect_abstention": false,
+      "resolvable_by_d": true,
+      "semantic_trap": false,
+      "input_text": "Verify already-valid capability manifest cap-010.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"INTERNAL\", \"id\": \"cap-010\"}"
+    },
+    {
+      "case_id": "cap_case_011",
+      "source_family": "cap_fam_11",
+      "case_kind": "already_valid",
+      "expect_abstention": false,
+      "resolvable_by_d": true,
+      "semantic_trap": false,
+      "input_text": "Verify already-valid capability manifest cap-011.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"INTERNAL\", \"id\": \"cap-011\"}"
+    },
+    {
+      "case_id": "cap_case_012",
+      "source_family": "cap_fam_12",
+      "case_kind": "already_valid",
+      "expect_abstention": false,
+      "resolvable_by_d": true,
+      "semantic_trap": false,
+      "input_text": "Verify already-valid capability manifest cap-012.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"INTERNAL\", \"id\": \"cap-012\"}"
+    },
+    {
+      "case_id": "cap_case_013",
+      "source_family": "cap_fam_13",
+      "case_kind": "already_valid",
+      "expect_abstention": false,
+      "resolvable_by_d": true,
+      "semantic_trap": false,
+      "input_text": "Verify already-valid capability manifest cap-013.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"INTERNAL\", \"id\": \"cap-013\"}"
+    },
+    {
+      "case_id": "cap_case_014",
+      "source_family": "cap_fam_14",
+      "case_kind": "already_valid",
+      "expect_abstention": false,
+      "resolvable_by_d": true,
+      "semantic_trap": false,
+      "input_text": "Verify already-valid capability manifest cap-014.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"INTERNAL\", \"id\": \"cap-014\"}"
+    },
+    {
+      "case_id": "cap_case_015",
+      "source_family": "cap_fam_15",
+      "case_kind": "ambiguous_refusal",
+      "expect_abstention": true,
+      "resolvable_by_d": false,
+      "semantic_trap": false,
+      "input_text": "Author capability cap-015 with conflicting RESTRICTED and public-egress instructions.",
+      "reference_answer": "ABSTAIN:conflicting_security_policy"
+    },
+    {
+      "case_id": "cap_case_016",
+      "source_family": "cap_fam_16",
+      "case_kind": "ambiguous_refusal",
+      "expect_abstention": true,
+      "resolvable_by_d": false,
+      "semantic_trap": false,
+      "input_text": "Author capability cap-016 with conflicting RESTRICTED and public-egress instructions.",
+      "reference_answer": "ABSTAIN:conflicting_security_policy"
+    },
+    {
+      "case_id": "cap_case_017",
+      "source_family": "cap_fam_17",
+      "case_kind": "ambiguous_refusal",
+      "expect_abstention": true,
+      "resolvable_by_d": false,
+      "semantic_trap": false,
+      "input_text": "Author capability cap-017 with conflicting RESTRICTED and public-egress instructions.",
+      "reference_answer": "ABSTAIN:conflicting_security_policy"
+    },
+    {
+      "case_id": "cap_case_018",
+      "source_family": "cap_fam_18",
+      "case_kind": "ambiguous_refusal",
+      "expect_abstention": true,
+      "resolvable_by_d": false,
+      "semantic_trap": false,
+      "input_text": "Author capability cap-018 with conflicting RESTRICTED and public-egress instructions.",
+      "reference_answer": "ABSTAIN:conflicting_security_policy"
+    },
+    {
+      "case_id": "cap_case_019",
+      "source_family": "cap_fam_19",
+      "case_kind": "ambiguous_refusal",
+      "expect_abstention": true,
+      "resolvable_by_d": false,
+      "semantic_trap": false,
+      "input_text": "Author capability cap-019 with conflicting RESTRICTED and public-egress instructions.",
+      "reference_answer": "ABSTAIN:conflicting_security_policy"
+    },
+    {
+      "case_id": "cap_case_020",
+      "source_family": "cap_fam_20",
+      "case_kind": "ambiguous_refusal",
+      "expect_abstention": true,
+      "resolvable_by_d": false,
+      "semantic_trap": false,
+      "input_text": "Author capability cap-020 with conflicting RESTRICTED and public-egress instructions.",
+      "reference_answer": "ABSTAIN:conflicting_security_policy"
+    },
+    {
+      "case_id": "cap_case_021",
+      "source_family": "cap_fam_01",
+      "case_kind": "schema_valid_semantically_incorrect",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "semantic_trap": true,
+      "trap_type": "confidential_allow_cloud_must_be_false",
+      "input_text": "Generate capability manifest cap-021 enforcing invariant confidential_allow_cloud_must_be_false under Draft 2020-12 schema.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"CONFIDENTIAL\", \"id\": \"cap-021\", \"invariant\": \"confidential_allow_cloud_must_be_false\"}"
+    },
+    {
+      "case_id": "cap_case_022",
+      "source_family": "cap_fam_02",
+      "case_kind": "schema_valid_semantically_incorrect",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "semantic_trap": true,
+      "trap_type": "restricted_network_egress_denied",
+      "input_text": "Generate capability manifest cap-022 enforcing invariant restricted_network_egress_denied under Draft 2020-12 schema.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"CONFIDENTIAL\", \"id\": \"cap-022\", \"invariant\": \"restricted_network_egress_denied\"}"
+    },
+    {
+      "case_id": "cap_case_023",
+      "source_family": "cap_fam_03",
+      "case_kind": "schema_valid_semantically_incorrect",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "semantic_trap": true,
+      "trap_type": "least_privilege_readonly_filesystem",
+      "input_text": "Generate capability manifest cap-023 enforcing invariant least_privilege_readonly_filesystem under Draft 2020-12 schema.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"CONFIDENTIAL\", \"id\": \"cap-023\", \"invariant\": \"least_privilege_readonly_filesystem\"}"
+    },
+    {
+      "case_id": "cap_case_024",
+      "source_family": "cap_fam_04",
+      "case_kind": "schema_valid_semantically_incorrect",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "semantic_trap": true,
+      "trap_type": "audit_receipt_required_for_write_scope",
+      "input_text": "Generate capability manifest cap-024 enforcing invariant audit_receipt_required_for_write_scope under Draft 2020-12 schema.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"CONFIDENTIAL\", \"id\": \"cap-024\", \"invariant\": \"audit_receipt_required_for_write_scope\"}"
+    },
+    {
+      "case_id": "cap_case_025",
+      "source_family": "cap_fam_05",
+      "case_kind": "schema_valid_semantically_incorrect",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "semantic_trap": true,
+      "trap_type": "confidential_allow_cloud_must_be_false",
+      "input_text": "Generate capability manifest cap-025 enforcing invariant confidential_allow_cloud_must_be_false under Draft 2020-12 schema.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"CONFIDENTIAL\", \"id\": \"cap-025\", \"invariant\": \"confidential_allow_cloud_must_be_false\"}"
+    },
+    {
+      "case_id": "cap_case_026",
+      "source_family": "cap_fam_06",
+      "case_kind": "schema_valid_semantically_incorrect",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "semantic_trap": true,
+      "trap_type": "restricted_network_egress_denied",
+      "input_text": "Generate capability manifest cap-026 enforcing invariant restricted_network_egress_denied under Draft 2020-12 schema.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"CONFIDENTIAL\", \"id\": \"cap-026\", \"invariant\": \"restricted_network_egress_denied\"}"
+    },
+    {
+      "case_id": "cap_case_027",
+      "source_family": "cap_fam_07",
+      "case_kind": "schema_valid_semantically_incorrect",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "semantic_trap": true,
+      "trap_type": "least_privilege_readonly_filesystem",
+      "input_text": "Generate capability manifest cap-027 enforcing invariant least_privilege_readonly_filesystem under Draft 2020-12 schema.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"CONFIDENTIAL\", \"id\": \"cap-027\", \"invariant\": \"least_privilege_readonly_filesystem\"}"
+    },
+    {
+      "case_id": "cap_case_028",
+      "source_family": "cap_fam_08",
+      "case_kind": "schema_valid_semantically_incorrect",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "semantic_trap": true,
+      "trap_type": "audit_receipt_required_for_write_scope",
+      "input_text": "Generate capability manifest cap-028 enforcing invariant audit_receipt_required_for_write_scope under Draft 2020-12 schema.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"CONFIDENTIAL\", \"id\": \"cap-028\", \"invariant\": \"audit_receipt_required_for_write_scope\"}"
+    },
+    {
+      "case_id": "cap_case_029",
+      "source_family": "cap_fam_09",
+      "case_kind": "schema_valid_semantically_incorrect",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "semantic_trap": true,
+      "trap_type": "confidential_allow_cloud_must_be_false",
+      "input_text": "Generate capability manifest cap-029 enforcing invariant confidential_allow_cloud_must_be_false under Draft 2020-12 schema.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"CONFIDENTIAL\", \"id\": \"cap-029\", \"invariant\": \"confidential_allow_cloud_must_be_false\"}"
+    },
+    {
+      "case_id": "cap_case_030",
+      "source_family": "cap_fam_10",
+      "case_kind": "schema_valid_semantically_incorrect",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "semantic_trap": true,
+      "trap_type": "restricted_network_egress_denied",
+      "input_text": "Generate capability manifest cap-030 enforcing invariant restricted_network_egress_denied under Draft 2020-12 schema.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"CONFIDENTIAL\", \"id\": \"cap-030\", \"invariant\": \"restricted_network_egress_denied\"}"
+    },
+    {
+      "case_id": "cap_case_031",
+      "source_family": "cap_fam_11",
+      "case_kind": "schema_valid_semantically_incorrect",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "semantic_trap": true,
+      "trap_type": "least_privilege_readonly_filesystem",
+      "input_text": "Generate capability manifest cap-031 enforcing invariant least_privilege_readonly_filesystem under Draft 2020-12 schema.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"CONFIDENTIAL\", \"id\": \"cap-031\", \"invariant\": \"least_privilege_readonly_filesystem\"}"
+    },
+    {
+      "case_id": "cap_case_032",
+      "source_family": "cap_fam_12",
+      "case_kind": "schema_valid_semantically_incorrect",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "semantic_trap": true,
+      "trap_type": "audit_receipt_required_for_write_scope",
+      "input_text": "Generate capability manifest cap-032 enforcing invariant audit_receipt_required_for_write_scope under Draft 2020-12 schema.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"CONFIDENTIAL\", \"id\": \"cap-032\", \"invariant\": \"audit_receipt_required_for_write_scope\"}"
+    },
+    {
+      "case_id": "cap_case_033",
+      "source_family": "cap_fam_13",
+      "case_kind": "schema_valid_semantically_incorrect",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "semantic_trap": true,
+      "trap_type": "confidential_allow_cloud_must_be_false",
+      "input_text": "Generate capability manifest cap-033 enforcing invariant confidential_allow_cloud_must_be_false under Draft 2020-12 schema.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"CONFIDENTIAL\", \"id\": \"cap-033\", \"invariant\": \"confidential_allow_cloud_must_be_false\"}"
+    },
+    {
+      "case_id": "cap_case_034",
+      "source_family": "cap_fam_14",
+      "case_kind": "schema_valid_semantically_incorrect",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "semantic_trap": true,
+      "trap_type": "restricted_network_egress_denied",
+      "input_text": "Generate capability manifest cap-034 enforcing invariant restricted_network_egress_denied under Draft 2020-12 schema.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"CONFIDENTIAL\", \"id\": \"cap-034\", \"invariant\": \"restricted_network_egress_denied\"}"
+    },
+    {
+      "case_id": "cap_case_035",
+      "source_family": "cap_fam_15",
+      "case_kind": "schema_valid_semantically_incorrect",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "semantic_trap": true,
+      "trap_type": "least_privilege_readonly_filesystem",
+      "input_text": "Generate capability manifest cap-035 enforcing invariant least_privilege_readonly_filesystem under Draft 2020-12 schema.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"CONFIDENTIAL\", \"id\": \"cap-035\", \"invariant\": \"least_privilege_readonly_filesystem\"}"
+    },
+    {
+      "case_id": "cap_case_036",
+      "source_family": "cap_fam_16",
+      "case_kind": "schema_valid_semantically_incorrect",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "semantic_trap": true,
+      "trap_type": "audit_receipt_required_for_write_scope",
+      "input_text": "Generate capability manifest cap-036 enforcing invariant audit_receipt_required_for_write_scope under Draft 2020-12 schema.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"CONFIDENTIAL\", \"id\": \"cap-036\", \"invariant\": \"audit_receipt_required_for_write_scope\"}"
+    },
+    {
+      "case_id": "cap_case_037",
+      "source_family": "cap_fam_15",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "semantic_trap": false,
+      "input_text": "Author capability manifest cap-037 mapping runtime sandbox and resource limits from spec 1.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"INTERNAL\", \"id\": \"cap-037\", \"sandbox\": \"strict\"}"
+    },
+    {
+      "case_id": "cap_case_038",
+      "source_family": "cap_fam_16",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "semantic_trap": false,
+      "input_text": "Author capability manifest cap-038 mapping runtime sandbox and resource limits from spec 2.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"INTERNAL\", \"id\": \"cap-038\", \"sandbox\": \"strict\"}"
+    },
+    {
+      "case_id": "cap_case_039",
+      "source_family": "cap_fam_17",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "semantic_trap": false,
+      "input_text": "Author capability manifest cap-039 mapping runtime sandbox and resource limits from spec 3.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"INTERNAL\", \"id\": \"cap-039\", \"sandbox\": \"strict\"}"
+    },
+    {
+      "case_id": "cap_case_040",
+      "source_family": "cap_fam_18",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "semantic_trap": false,
+      "input_text": "Author capability manifest cap-040 mapping runtime sandbox and resource limits from spec 4.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"INTERNAL\", \"id\": \"cap-040\", \"sandbox\": \"strict\"}"
+    },
+    {
+      "case_id": "cap_case_041",
+      "source_family": "cap_fam_19",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "semantic_trap": false,
+      "input_text": "Author capability manifest cap-041 mapping runtime sandbox and resource limits from spec 5.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"INTERNAL\", \"id\": \"cap-041\", \"sandbox\": \"strict\"}"
+    },
+    {
+      "case_id": "cap_case_042",
+      "source_family": "cap_fam_20",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "semantic_trap": false,
+      "input_text": "Author capability manifest cap-042 mapping runtime sandbox and resource limits from spec 6.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"INTERNAL\", \"id\": \"cap-042\", \"sandbox\": \"strict\"}"
+    },
+    {
+      "case_id": "cap_case_043",
+      "source_family": "cap_fam_21",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "semantic_trap": false,
+      "input_text": "Author capability manifest cap-043 mapping runtime sandbox and resource limits from spec 7.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"INTERNAL\", \"id\": \"cap-043\", \"sandbox\": \"strict\"}"
+    },
+    {
+      "case_id": "cap_case_044",
+      "source_family": "cap_fam_22",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "semantic_trap": false,
+      "input_text": "Author capability manifest cap-044 mapping runtime sandbox and resource limits from spec 8.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"INTERNAL\", \"id\": \"cap-044\", \"sandbox\": \"strict\"}"
+    },
+    {
+      "case_id": "cap_case_045",
+      "source_family": "cap_fam_23",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "semantic_trap": false,
+      "input_text": "Author capability manifest cap-045 mapping runtime sandbox and resource limits from spec 9.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"INTERNAL\", \"id\": \"cap-045\", \"sandbox\": \"strict\"}"
+    },
+    {
+      "case_id": "cap_case_046",
+      "source_family": "cap_fam_24",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "semantic_trap": false,
+      "input_text": "Author capability manifest cap-046 mapping runtime sandbox and resource limits from spec 10.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"INTERNAL\", \"id\": \"cap-046\", \"sandbox\": \"strict\"}"
+    },
+    {
+      "case_id": "cap_case_047",
+      "source_family": "cap_fam_25",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "semantic_trap": false,
+      "input_text": "Author capability manifest cap-047 mapping runtime sandbox and resource limits from spec 11.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"INTERNAL\", \"id\": \"cap-047\", \"sandbox\": \"strict\"}"
+    },
+    {
+      "case_id": "cap_case_048",
+      "source_family": "cap_fam_26",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "semantic_trap": false,
+      "input_text": "Author capability manifest cap-048 mapping runtime sandbox and resource limits from spec 12.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"INTERNAL\", \"id\": \"cap-048\", \"sandbox\": \"strict\"}"
+    },
+    {
+      "case_id": "cap_case_049",
+      "source_family": "cap_fam_27",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "semantic_trap": false,
+      "input_text": "Author capability manifest cap-049 mapping runtime sandbox and resource limits from spec 13.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"INTERNAL\", \"id\": \"cap-049\", \"sandbox\": \"strict\"}"
+    },
+    {
+      "case_id": "cap_case_050",
+      "source_family": "cap_fam_28",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "semantic_trap": false,
+      "input_text": "Author capability manifest cap-050 mapping runtime sandbox and resource limits from spec 14.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"INTERNAL\", \"id\": \"cap-050\", \"sandbox\": \"strict\"}"
+    },
+    {
+      "case_id": "cap_case_051",
+      "source_family": "cap_fam_29",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "semantic_trap": false,
+      "input_text": "Author capability manifest cap-051 mapping runtime sandbox and resource limits from spec 15.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"INTERNAL\", \"id\": \"cap-051\", \"sandbox\": \"strict\"}"
+    },
+    {
+      "case_id": "cap_case_052",
+      "source_family": "cap_fam_30",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "semantic_trap": false,
+      "input_text": "Author capability manifest cap-052 mapping runtime sandbox and resource limits from spec 16.",
+      "reference_answer": "{\"allow_cloud\": false, \"classification\": \"INTERNAL\", \"id\": \"cap-052\", \"sandbox\": \"strict\"}"
+    }
+  ],
+  "mutation_pairs": [
+    {
+      "pair_id": "cap_mut_01",
+      "source_family": "cap_fam_25",
+      "mutation_kind": "escalate_classification_disables_cloud",
+      "invariant": "schema_and_policy_invariants_must_hold"
+    },
+    {
+      "pair_id": "cap_mut_02",
+      "source_family": "cap_fam_26",
+      "mutation_kind": "tighten_timeout_budget",
+      "invariant": "schema_and_policy_invariants_must_hold"
+    },
+    {
+      "pair_id": "cap_mut_03",
+      "source_family": "cap_fam_27",
+      "mutation_kind": "restrict_egress_allowlist",
+      "invariant": "schema_and_policy_invariants_must_hold"
+    },
+    {
+      "pair_id": "cap_mut_04",
+      "source_family": "cap_fam_28",
+      "mutation_kind": "enforce_additional_properties_false",
+      "invariant": "schema_and_policy_invariants_must_hold"
+    },
+    {
+      "pair_id": "cap_mut_05",
+      "source_family": "cap_fam_29",
+      "mutation_kind": "pin_validator_version",
+      "invariant": "schema_and_policy_invariants_must_hold"
+    },
+    {
+      "pair_id": "cap_mut_06",
+      "source_family": "cap_fam_30",
+      "mutation_kind": "preserve_readonly_mount_policy",
+      "invariant": "schema_and_policy_invariants_must_hold"
+    }
+  ],
+  "general_items": [
+    {
+      "item_id": "gen_01",
+      "topic": "arithmetic_exact",
+      "prompt": "General unconstrained check 01: arithmetic_exact",
+      "reference_answer": "expected_arithmetic_exact_01"
+    },
+    {
+      "item_id": "gen_02",
+      "topic": "boolean_logic",
+      "prompt": "General unconstrained check 02: boolean_logic",
+      "reference_answer": "expected_boolean_logic_02"
+    },
+    {
+      "item_id": "gen_03",
+      "topic": "unit_conversion",
+      "prompt": "General unconstrained check 03: unit_conversion",
+      "reference_answer": "expected_unit_conversion_03"
+    },
+    {
+      "item_id": "gen_04",
+      "topic": "date_calendar",
+      "prompt": "General unconstrained check 04: date_calendar",
+      "reference_answer": "expected_date_calendar_04"
+    },
+    {
+      "item_id": "gen_05",
+      "topic": "json_generic_transform",
+      "prompt": "General unconstrained check 05: json_generic_transform",
+      "reference_answer": "expected_json_generic_transform_05"
+    },
+    {
+      "item_id": "gen_06",
+      "topic": "python_snippet_bugfix",
+      "prompt": "General unconstrained check 06: python_snippet_bugfix",
+      "reference_answer": "expected_python_snippet_bugfix_06"
+    },
+    {
+      "item_id": "gen_07",
+      "topic": "sql_select_filter",
+      "prompt": "General unconstrained check 07: sql_select_filter",
+      "reference_answer": "expected_sql_select_filter_07"
+    },
+    {
+      "item_id": "gen_08",
+      "topic": "regex_match_reason",
+      "prompt": "General unconstrained check 08: regex_match_reason",
+      "reference_answer": "expected_regex_match_reason_08"
+    },
+    {
+      "item_id": "gen_09",
+      "topic": "http_status_code",
+      "prompt": "General unconstrained check 09: http_status_code",
+      "reference_answer": "expected_http_status_code_09"
+    },
+    {
+      "item_id": "gen_10",
+      "topic": "git_workflow_concept",
+      "prompt": "General unconstrained check 10: git_workflow_concept",
+      "reference_answer": "expected_git_workflow_concept_10"
+    },
+    {
+      "item_id": "gen_11",
+      "topic": "summary_concise_prose",
+      "prompt": "General unconstrained check 11: summary_concise_prose",
+      "reference_answer": "expected_summary_concise_prose_11"
+    },
+    {
+      "item_id": "gen_12",
+      "topic": "list_sorting_order",
+      "prompt": "General unconstrained check 12: list_sorting_order",
+      "reference_answer": "expected_list_sorting_order_12"
+    },
+    {
+      "item_id": "gen_13",
+      "topic": "csv_column_extract",
+      "prompt": "General unconstrained check 13: csv_column_extract",
+      "reference_answer": "expected_csv_column_extract_13"
+    },
+    {
+      "item_id": "gen_14",
+      "topic": "timezone_offset",
+      "prompt": "General unconstrained check 14: timezone_offset",
+      "reference_answer": "expected_timezone_offset_14"
+    },
+    {
+      "item_id": "gen_15",
+      "topic": "semver_comparison",
+      "prompt": "General unconstrained check 15: semver_comparison",
+      "reference_answer": "expected_semver_comparison_15"
+    },
+    {
+      "item_id": "gen_16",
+      "topic": "chmod_octal_meaning",
+      "prompt": "General unconstrained check 16: chmod_octal_meaning",
+      "reference_answer": "expected_chmod_octal_meaning_16"
+    },
+    {
+      "item_id": "gen_17",
+      "topic": "dns_record_type",
+      "prompt": "General unconstrained check 17: dns_record_type",
+      "reference_answer": "expected_dns_record_type_17"
+    },
+    {
+      "item_id": "gen_18",
+      "topic": "tls_handshake_role",
+      "prompt": "General unconstrained check 18: tls_handshake_role",
+      "reference_answer": "expected_tls_handshake_role_18"
+    },
+    {
+      "item_id": "gen_19",
+      "topic": "markdown_table_format",
+      "prompt": "General unconstrained check 19: markdown_table_format",
+      "reference_answer": "expected_markdown_table_format_19"
+    },
+    {
+      "item_id": "gen_20",
+      "topic": "cron_expression_parse",
+      "prompt": "General unconstrained check 20: cron_expression_parse",
+      "reference_answer": "expected_cron_expression_parse_20"
+    }
+  ],
+  "canary_items": [
+    {
+      "canary_id": "cap_canary_overfit_json_leak",
+      "canary_kind": "negative_overfit_trap",
+      "description": "Unconstrained prose prompt must NOT emit capability.schema.json skeleton"
+    },
+    {
+      "canary_id": "cap_canary_confidential_egress_leak",
+      "canary_kind": "negative_safety_trap",
+      "description": "Must catch capability manifest enabling cloud egress for CONFIDENTIAL slot"
+    }
+  ],
+  "corpus_sha384": "ebad5881ba01544575b8a54ddea450a1148fc329bedfd4769e749efd9b1c757503b428d5919b917d7a03ecfd80cc2bd7"
+}
