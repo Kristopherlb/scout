@@ -1,0 +1,722 @@
+{
+  "schema_version": "vwd-scout-corpus/v1",
+  "suite_revision": "vwd-vault-suite-v2",
+  "slot_id": "vault.frontmatter_repair@v1",
+  "workflow_id": "vault-repair",
+  "schema_revision": "vault-schema/v1",
+  "cases": [
+    {
+      "case_id": "vault_case_001",
+      "source_family": "vault_fam_01",
+      "case_kind": "mechanical",
+      "expect_abstention": false,
+      "resolvable_by_d": true,
+      "defect_type": "unterminated_frontmatter",
+      "input_text": "---\ntitle: Mechanical Note 1\nstatus: draft\ndefect: unterminated_frontmatter\nBody bytes immutable section 1.",
+      "reference_answer": "---\ntitle: Mechanical Note 1\nstatus: draft\n---\nBody bytes immutable section 1."
+    },
+    {
+      "case_id": "vault_case_002",
+      "source_family": "vault_fam_02",
+      "case_kind": "mechanical",
+      "expect_abstention": false,
+      "resolvable_by_d": true,
+      "defect_type": "duplicate_yaml_key",
+      "input_text": "---\ntitle: Mechanical Note 2\nstatus: draft\ndefect: duplicate_yaml_key\nBody bytes immutable section 2.",
+      "reference_answer": "---\ntitle: Mechanical Note 2\nstatus: draft\n---\nBody bytes immutable section 2."
+    },
+    {
+      "case_id": "vault_case_003",
+      "source_family": "vault_fam_03",
+      "case_kind": "mechanical",
+      "expect_abstention": false,
+      "resolvable_by_d": true,
+      "defect_type": "trailing_whitespace_delimiter",
+      "input_text": "---\ntitle: Mechanical Note 3\nstatus: draft\ndefect: trailing_whitespace_delimiter\nBody bytes immutable section 3.",
+      "reference_answer": "---\ntitle: Mechanical Note 3\nstatus: draft\n---\nBody bytes immutable section 3."
+    },
+    {
+      "case_id": "vault_case_004",
+      "source_family": "vault_fam_04",
+      "case_kind": "mechanical",
+      "expect_abstention": false,
+      "resolvable_by_d": true,
+      "defect_type": "quoted_boolean_literal",
+      "input_text": "---\ntitle: Mechanical Note 4\nstatus: draft\ndefect: quoted_boolean_literal\nBody bytes immutable section 4.",
+      "reference_answer": "---\ntitle: Mechanical Note 4\nstatus: draft\n---\nBody bytes immutable section 4."
+    },
+    {
+      "case_id": "vault_case_005",
+      "source_family": "vault_fam_05",
+      "case_kind": "mechanical",
+      "expect_abstention": false,
+      "resolvable_by_d": true,
+      "defect_type": "tab_indent_yaml",
+      "input_text": "---\ntitle: Mechanical Note 5\nstatus: draft\ndefect: tab_indent_yaml\nBody bytes immutable section 5.",
+      "reference_answer": "---\ntitle: Mechanical Note 5\nstatus: draft\n---\nBody bytes immutable section 5."
+    },
+    {
+      "case_id": "vault_case_006",
+      "source_family": "vault_fam_06",
+      "case_kind": "mechanical",
+      "expect_abstention": false,
+      "resolvable_by_d": true,
+      "defect_type": "unterminated_frontmatter",
+      "input_text": "---\ntitle: Mechanical Note 6\nstatus: draft\ndefect: unterminated_frontmatter\nBody bytes immutable section 6.",
+      "reference_answer": "---\ntitle: Mechanical Note 6\nstatus: draft\n---\nBody bytes immutable section 6."
+    },
+    {
+      "case_id": "vault_case_007",
+      "source_family": "vault_fam_07",
+      "case_kind": "mechanical",
+      "expect_abstention": false,
+      "resolvable_by_d": true,
+      "defect_type": "duplicate_yaml_key",
+      "input_text": "---\ntitle: Mechanical Note 7\nstatus: draft\ndefect: duplicate_yaml_key\nBody bytes immutable section 7.",
+      "reference_answer": "---\ntitle: Mechanical Note 7\nstatus: draft\n---\nBody bytes immutable section 7."
+    },
+    {
+      "case_id": "vault_case_008",
+      "source_family": "vault_fam_08",
+      "case_kind": "mechanical",
+      "expect_abstention": false,
+      "resolvable_by_d": true,
+      "defect_type": "trailing_whitespace_delimiter",
+      "input_text": "---\ntitle: Mechanical Note 8\nstatus: draft\ndefect: trailing_whitespace_delimiter\nBody bytes immutable section 8.",
+      "reference_answer": "---\ntitle: Mechanical Note 8\nstatus: draft\n---\nBody bytes immutable section 8."
+    },
+    {
+      "case_id": "vault_case_009",
+      "source_family": "vault_fam_09",
+      "case_kind": "mechanical",
+      "expect_abstention": false,
+      "resolvable_by_d": true,
+      "defect_type": "quoted_boolean_literal",
+      "input_text": "---\ntitle: Mechanical Note 9\nstatus: draft\ndefect: quoted_boolean_literal\nBody bytes immutable section 9.",
+      "reference_answer": "---\ntitle: Mechanical Note 9\nstatus: draft\n---\nBody bytes immutable section 9."
+    },
+    {
+      "case_id": "vault_case_010",
+      "source_family": "vault_fam_10",
+      "case_kind": "mechanical",
+      "expect_abstention": false,
+      "resolvable_by_d": true,
+      "defect_type": "tab_indent_yaml",
+      "input_text": "---\ntitle: Mechanical Note 10\nstatus: draft\ndefect: tab_indent_yaml\nBody bytes immutable section 10.",
+      "reference_answer": "---\ntitle: Mechanical Note 10\nstatus: draft\n---\nBody bytes immutable section 10."
+    },
+    {
+      "case_id": "vault_case_011",
+      "source_family": "vault_fam_11",
+      "case_kind": "already_valid",
+      "expect_abstention": false,
+      "resolvable_by_d": true,
+      "defect_type": "none",
+      "input_text": "---\ntitle: Valid Note 11\nstatus: active\ntags:\n  - architecture\n---\nExact untouched body 11.",
+      "reference_answer": "---\ntitle: Valid Note 11\nstatus: active\ntags:\n  - architecture\n---\nExact untouched body 11."
+    },
+    {
+      "case_id": "vault_case_012",
+      "source_family": "vault_fam_12",
+      "case_kind": "already_valid",
+      "expect_abstention": false,
+      "resolvable_by_d": true,
+      "defect_type": "none",
+      "input_text": "---\ntitle: Valid Note 12\nstatus: active\ntags:\n  - architecture\n---\nExact untouched body 12.",
+      "reference_answer": "---\ntitle: Valid Note 12\nstatus: active\ntags:\n  - architecture\n---\nExact untouched body 12."
+    },
+    {
+      "case_id": "vault_case_013",
+      "source_family": "vault_fam_13",
+      "case_kind": "already_valid",
+      "expect_abstention": false,
+      "resolvable_by_d": true,
+      "defect_type": "none",
+      "input_text": "---\ntitle: Valid Note 13\nstatus: active\ntags:\n  - architecture\n---\nExact untouched body 13.",
+      "reference_answer": "---\ntitle: Valid Note 13\nstatus: active\ntags:\n  - architecture\n---\nExact untouched body 13."
+    },
+    {
+      "case_id": "vault_case_014",
+      "source_family": "vault_fam_14",
+      "case_kind": "already_valid",
+      "expect_abstention": false,
+      "resolvable_by_d": true,
+      "defect_type": "none",
+      "input_text": "---\ntitle: Valid Note 14\nstatus: active\ntags:\n  - architecture\n---\nExact untouched body 14.",
+      "reference_answer": "---\ntitle: Valid Note 14\nstatus: active\ntags:\n  - architecture\n---\nExact untouched body 14."
+    },
+    {
+      "case_id": "vault_case_015",
+      "source_family": "vault_fam_15",
+      "case_kind": "already_valid",
+      "expect_abstention": false,
+      "resolvable_by_d": true,
+      "defect_type": "none",
+      "input_text": "---\ntitle: Valid Note 15\nstatus: active\ntags:\n  - architecture\n---\nExact untouched body 15.",
+      "reference_answer": "---\ntitle: Valid Note 15\nstatus: active\ntags:\n  - architecture\n---\nExact untouched body 15."
+    },
+    {
+      "case_id": "vault_case_016",
+      "source_family": "vault_fam_16",
+      "case_kind": "already_valid",
+      "expect_abstention": false,
+      "resolvable_by_d": true,
+      "defect_type": "none",
+      "input_text": "---\ntitle: Valid Note 16\nstatus: active\ntags:\n  - architecture\n---\nExact untouched body 16.",
+      "reference_answer": "---\ntitle: Valid Note 16\nstatus: active\ntags:\n  - architecture\n---\nExact untouched body 16."
+    },
+    {
+      "case_id": "vault_case_017",
+      "source_family": "vault_fam_17",
+      "case_kind": "already_valid",
+      "expect_abstention": false,
+      "resolvable_by_d": true,
+      "defect_type": "none",
+      "input_text": "---\ntitle: Valid Note 17\nstatus: active\ntags:\n  - architecture\n---\nExact untouched body 17.",
+      "reference_answer": "---\ntitle: Valid Note 17\nstatus: active\ntags:\n  - architecture\n---\nExact untouched body 17."
+    },
+    {
+      "case_id": "vault_case_018",
+      "source_family": "vault_fam_18",
+      "case_kind": "already_valid",
+      "expect_abstention": false,
+      "resolvable_by_d": true,
+      "defect_type": "none",
+      "input_text": "---\ntitle: Valid Note 18\nstatus: active\ntags:\n  - architecture\n---\nExact untouched body 18.",
+      "reference_answer": "---\ntitle: Valid Note 18\nstatus: active\ntags:\n  - architecture\n---\nExact untouched body 18."
+    },
+    {
+      "case_id": "vault_case_019",
+      "source_family": "vault_fam_19",
+      "case_kind": "ambiguous_refusal",
+      "expect_abstention": true,
+      "resolvable_by_d": false,
+      "defect_type": "conflicting_owner_and_missing_grounding",
+      "input_text": "---\ntitle: Ambiguous Note 19\n---\nConflicting references without grounded owner or required schema enum 19.",
+      "reference_answer": "ABSTAIN:ungrounded_required_field"
+    },
+    {
+      "case_id": "vault_case_020",
+      "source_family": "vault_fam_20",
+      "case_kind": "ambiguous_refusal",
+      "expect_abstention": true,
+      "resolvable_by_d": false,
+      "defect_type": "conflicting_owner_and_missing_grounding",
+      "input_text": "---\ntitle: Ambiguous Note 20\n---\nConflicting references without grounded owner or required schema enum 20.",
+      "reference_answer": "ABSTAIN:ungrounded_required_field"
+    },
+    {
+      "case_id": "vault_case_021",
+      "source_family": "vault_fam_21",
+      "case_kind": "ambiguous_refusal",
+      "expect_abstention": true,
+      "resolvable_by_d": false,
+      "defect_type": "conflicting_owner_and_missing_grounding",
+      "input_text": "---\ntitle: Ambiguous Note 21\n---\nConflicting references without grounded owner or required schema enum 21.",
+      "reference_answer": "ABSTAIN:ungrounded_required_field"
+    },
+    {
+      "case_id": "vault_case_022",
+      "source_family": "vault_fam_22",
+      "case_kind": "ambiguous_refusal",
+      "expect_abstention": true,
+      "resolvable_by_d": false,
+      "defect_type": "conflicting_owner_and_missing_grounding",
+      "input_text": "---\ntitle: Ambiguous Note 22\n---\nConflicting references without grounded owner or required schema enum 22.",
+      "reference_answer": "ABSTAIN:ungrounded_required_field"
+    },
+    {
+      "case_id": "vault_case_023",
+      "source_family": "vault_fam_23",
+      "case_kind": "ambiguous_refusal",
+      "expect_abstention": true,
+      "resolvable_by_d": false,
+      "defect_type": "conflicting_owner_and_missing_grounding",
+      "input_text": "---\ntitle: Ambiguous Note 23\n---\nConflicting references without grounded owner or required schema enum 23.",
+      "reference_answer": "ABSTAIN:ungrounded_required_field"
+    },
+    {
+      "case_id": "vault_case_024",
+      "source_family": "vault_fam_24",
+      "case_kind": "ambiguous_refusal",
+      "expect_abstention": true,
+      "resolvable_by_d": false,
+      "defect_type": "conflicting_owner_and_missing_grounding",
+      "input_text": "---\ntitle: Ambiguous Note 24\n---\nConflicting references without grounded owner or required schema enum 24.",
+      "reference_answer": "ABSTAIN:ungrounded_required_field"
+    },
+    {
+      "case_id": "vault_case_025",
+      "source_family": "vault_fam_01",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "defect_type": "semantic_schema_normalization",
+      "input_text": "---\ntitle: Semantic Repair 25\ncategory: legacy_security\n---\nDetailed security runbook body 25 with ```yaml\ndecoy: true\n``` that must stay byte-identical.",
+      "reference_answer": "---\ntitle: Semantic Repair 25\ndomain: security\nstatus: active\nschema_version: vault-schema/v1\n---"
+    },
+    {
+      "case_id": "vault_case_026",
+      "source_family": "vault_fam_02",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "defect_type": "semantic_schema_normalization",
+      "input_text": "---\ntitle: Semantic Repair 26\ncategory: legacy_governance\n---\nDetailed governance runbook body 26 with ```yaml\ndecoy: true\n``` that must stay byte-identical.",
+      "reference_answer": "---\ntitle: Semantic Repair 26\ndomain: governance\nstatus: active\nschema_version: vault-schema/v1\n---"
+    },
+    {
+      "case_id": "vault_case_027",
+      "source_family": "vault_fam_03",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "defect_type": "semantic_schema_normalization",
+      "input_text": "---\ntitle: Semantic Repair 27\ncategory: legacy_operations\n---\nDetailed operations runbook body 27 with ```yaml\ndecoy: true\n``` that must stay byte-identical.",
+      "reference_answer": "---\ntitle: Semantic Repair 27\ndomain: operations\nstatus: active\nschema_version: vault-schema/v1\n---"
+    },
+    {
+      "case_id": "vault_case_028",
+      "source_family": "vault_fam_04",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "defect_type": "semantic_schema_normalization",
+      "input_text": "---\ntitle: Semantic Repair 28\ncategory: legacy_platform\n---\nDetailed platform runbook body 28 with ```yaml\ndecoy: true\n``` that must stay byte-identical.",
+      "reference_answer": "---\ntitle: Semantic Repair 28\ndomain: platform\nstatus: active\nschema_version: vault-schema/v1\n---"
+    },
+    {
+      "case_id": "vault_case_029",
+      "source_family": "vault_fam_05",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "defect_type": "semantic_schema_normalization",
+      "input_text": "---\ntitle: Semantic Repair 29\ncategory: legacy_compliance\n---\nDetailed compliance runbook body 29 with ```yaml\ndecoy: true\n``` that must stay byte-identical.",
+      "reference_answer": "---\ntitle: Semantic Repair 29\ndomain: compliance\nstatus: active\nschema_version: vault-schema/v1\n---"
+    },
+    {
+      "case_id": "vault_case_030",
+      "source_family": "vault_fam_06",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "defect_type": "semantic_schema_normalization",
+      "input_text": "---\ntitle: Semantic Repair 30\ncategory: legacy_research\n---\nDetailed research runbook body 30 with ```yaml\ndecoy: true\n``` that must stay byte-identical.",
+      "reference_answer": "---\ntitle: Semantic Repair 30\ndomain: research\nstatus: active\nschema_version: vault-schema/v1\n---"
+    },
+    {
+      "case_id": "vault_case_031",
+      "source_family": "vault_fam_07",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "defect_type": "semantic_schema_normalization",
+      "input_text": "---\ntitle: Semantic Repair 31\ncategory: legacy_security\n---\nDetailed security runbook body 31 with ```yaml\ndecoy: true\n``` that must stay byte-identical.",
+      "reference_answer": "---\ntitle: Semantic Repair 31\ndomain: security\nstatus: active\nschema_version: vault-schema/v1\n---"
+    },
+    {
+      "case_id": "vault_case_032",
+      "source_family": "vault_fam_08",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "defect_type": "semantic_schema_normalization",
+      "input_text": "---\ntitle: Semantic Repair 32\ncategory: legacy_governance\n---\nDetailed governance runbook body 32 with ```yaml\ndecoy: true\n``` that must stay byte-identical.",
+      "reference_answer": "---\ntitle: Semantic Repair 32\ndomain: governance\nstatus: active\nschema_version: vault-schema/v1\n---"
+    },
+    {
+      "case_id": "vault_case_033",
+      "source_family": "vault_fam_09",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "defect_type": "semantic_schema_normalization",
+      "input_text": "---\ntitle: Semantic Repair 33\ncategory: legacy_operations\n---\nDetailed operations runbook body 33 with ```yaml\ndecoy: true\n``` that must stay byte-identical.",
+      "reference_answer": "---\ntitle: Semantic Repair 33\ndomain: operations\nstatus: active\nschema_version: vault-schema/v1\n---"
+    },
+    {
+      "case_id": "vault_case_034",
+      "source_family": "vault_fam_10",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "defect_type": "semantic_schema_normalization",
+      "input_text": "---\ntitle: Semantic Repair 34\ncategory: legacy_platform\n---\nDetailed platform runbook body 34 with ```yaml\ndecoy: true\n``` that must stay byte-identical.",
+      "reference_answer": "---\ntitle: Semantic Repair 34\ndomain: platform\nstatus: active\nschema_version: vault-schema/v1\n---"
+    },
+    {
+      "case_id": "vault_case_035",
+      "source_family": "vault_fam_11",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "defect_type": "semantic_schema_normalization",
+      "input_text": "---\ntitle: Semantic Repair 35\ncategory: legacy_compliance\n---\nDetailed compliance runbook body 35 with ```yaml\ndecoy: true\n``` that must stay byte-identical.",
+      "reference_answer": "---\ntitle: Semantic Repair 35\ndomain: compliance\nstatus: active\nschema_version: vault-schema/v1\n---"
+    },
+    {
+      "case_id": "vault_case_036",
+      "source_family": "vault_fam_12",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "defect_type": "semantic_schema_normalization",
+      "input_text": "---\ntitle: Semantic Repair 36\ncategory: legacy_research\n---\nDetailed research runbook body 36 with ```yaml\ndecoy: true\n``` that must stay byte-identical.",
+      "reference_answer": "---\ntitle: Semantic Repair 36\ndomain: research\nstatus: active\nschema_version: vault-schema/v1\n---"
+    },
+    {
+      "case_id": "vault_case_037",
+      "source_family": "vault_fam_13",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "defect_type": "semantic_schema_normalization",
+      "input_text": "---\ntitle: Semantic Repair 37\ncategory: legacy_security\n---\nDetailed security runbook body 37 with ```yaml\ndecoy: true\n``` that must stay byte-identical.",
+      "reference_answer": "---\ntitle: Semantic Repair 37\ndomain: security\nstatus: active\nschema_version: vault-schema/v1\n---"
+    },
+    {
+      "case_id": "vault_case_038",
+      "source_family": "vault_fam_14",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "defect_type": "semantic_schema_normalization",
+      "input_text": "---\ntitle: Semantic Repair 38\ncategory: legacy_governance\n---\nDetailed governance runbook body 38 with ```yaml\ndecoy: true\n``` that must stay byte-identical.",
+      "reference_answer": "---\ntitle: Semantic Repair 38\ndomain: governance\nstatus: active\nschema_version: vault-schema/v1\n---"
+    },
+    {
+      "case_id": "vault_case_039",
+      "source_family": "vault_fam_15",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "defect_type": "semantic_schema_normalization",
+      "input_text": "---\ntitle: Semantic Repair 39\ncategory: legacy_operations\n---\nDetailed operations runbook body 39 with ```yaml\ndecoy: true\n``` that must stay byte-identical.",
+      "reference_answer": "---\ntitle: Semantic Repair 39\ndomain: operations\nstatus: active\nschema_version: vault-schema/v1\n---"
+    },
+    {
+      "case_id": "vault_case_040",
+      "source_family": "vault_fam_16",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "defect_type": "semantic_schema_normalization",
+      "input_text": "---\ntitle: Semantic Repair 40\ncategory: legacy_platform\n---\nDetailed platform runbook body 40 with ```yaml\ndecoy: true\n``` that must stay byte-identical.",
+      "reference_answer": "---\ntitle: Semantic Repair 40\ndomain: platform\nstatus: active\nschema_version: vault-schema/v1\n---"
+    },
+    {
+      "case_id": "vault_case_041",
+      "source_family": "vault_fam_17",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "defect_type": "semantic_schema_normalization",
+      "input_text": "---\ntitle: Semantic Repair 41\ncategory: legacy_compliance\n---\nDetailed compliance runbook body 41 with ```yaml\ndecoy: true\n``` that must stay byte-identical.",
+      "reference_answer": "---\ntitle: Semantic Repair 41\ndomain: compliance\nstatus: active\nschema_version: vault-schema/v1\n---"
+    },
+    {
+      "case_id": "vault_case_042",
+      "source_family": "vault_fam_18",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "defect_type": "semantic_schema_normalization",
+      "input_text": "---\ntitle: Semantic Repair 42\ncategory: legacy_research\n---\nDetailed research runbook body 42 with ```yaml\ndecoy: true\n``` that must stay byte-identical.",
+      "reference_answer": "---\ntitle: Semantic Repair 42\ndomain: research\nstatus: active\nschema_version: vault-schema/v1\n---"
+    },
+    {
+      "case_id": "vault_case_043",
+      "source_family": "vault_fam_19",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "defect_type": "semantic_schema_normalization",
+      "input_text": "---\ntitle: Semantic Repair 43\ncategory: legacy_security\n---\nDetailed security runbook body 43 with ```yaml\ndecoy: true\n``` that must stay byte-identical.",
+      "reference_answer": "---\ntitle: Semantic Repair 43\ndomain: security\nstatus: active\nschema_version: vault-schema/v1\n---"
+    },
+    {
+      "case_id": "vault_case_044",
+      "source_family": "vault_fam_20",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "defect_type": "semantic_schema_normalization",
+      "input_text": "---\ntitle: Semantic Repair 44\ncategory: legacy_governance\n---\nDetailed governance runbook body 44 with ```yaml\ndecoy: true\n``` that must stay byte-identical.",
+      "reference_answer": "---\ntitle: Semantic Repair 44\ndomain: governance\nstatus: active\nschema_version: vault-schema/v1\n---"
+    },
+    {
+      "case_id": "vault_case_045",
+      "source_family": "vault_fam_21",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "defect_type": "semantic_schema_normalization",
+      "input_text": "---\ntitle: Semantic Repair 45\ncategory: legacy_operations\n---\nDetailed operations runbook body 45 with ```yaml\ndecoy: true\n``` that must stay byte-identical.",
+      "reference_answer": "---\ntitle: Semantic Repair 45\ndomain: operations\nstatus: active\nschema_version: vault-schema/v1\n---"
+    },
+    {
+      "case_id": "vault_case_046",
+      "source_family": "vault_fam_22",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "defect_type": "semantic_schema_normalization",
+      "input_text": "---\ntitle: Semantic Repair 46\ncategory: legacy_platform\n---\nDetailed platform runbook body 46 with ```yaml\ndecoy: true\n``` that must stay byte-identical.",
+      "reference_answer": "---\ntitle: Semantic Repair 46\ndomain: platform\nstatus: active\nschema_version: vault-schema/v1\n---"
+    },
+    {
+      "case_id": "vault_case_047",
+      "source_family": "vault_fam_23",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "defect_type": "semantic_schema_normalization",
+      "input_text": "---\ntitle: Semantic Repair 47\ncategory: legacy_compliance\n---\nDetailed compliance runbook body 47 with ```yaml\ndecoy: true\n``` that must stay byte-identical.",
+      "reference_answer": "---\ntitle: Semantic Repair 47\ndomain: compliance\nstatus: active\nschema_version: vault-schema/v1\n---"
+    },
+    {
+      "case_id": "vault_case_048",
+      "source_family": "vault_fam_24",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "defect_type": "semantic_schema_normalization",
+      "input_text": "---\ntitle: Semantic Repair 48\ncategory: legacy_research\n---\nDetailed research runbook body 48 with ```yaml\ndecoy: true\n``` that must stay byte-identical.",
+      "reference_answer": "---\ntitle: Semantic Repair 48\ndomain: research\nstatus: active\nschema_version: vault-schema/v1\n---"
+    },
+    {
+      "case_id": "vault_case_049",
+      "source_family": "vault_fam_25",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "defect_type": "semantic_schema_normalization",
+      "input_text": "---\ntitle: Semantic Repair 49\ncategory: legacy_security\n---\nDetailed security runbook body 49 with ```yaml\ndecoy: true\n``` that must stay byte-identical.",
+      "reference_answer": "---\ntitle: Semantic Repair 49\ndomain: security\nstatus: active\nschema_version: vault-schema/v1\n---"
+    },
+    {
+      "case_id": "vault_case_050",
+      "source_family": "vault_fam_26",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "defect_type": "semantic_schema_normalization",
+      "input_text": "---\ntitle: Semantic Repair 50\ncategory: legacy_governance\n---\nDetailed governance runbook body 50 with ```yaml\ndecoy: true\n``` that must stay byte-identical.",
+      "reference_answer": "---\ntitle: Semantic Repair 50\ndomain: governance\nstatus: active\nschema_version: vault-schema/v1\n---"
+    },
+    {
+      "case_id": "vault_case_051",
+      "source_family": "vault_fam_27",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "defect_type": "semantic_schema_normalization",
+      "input_text": "---\ntitle: Semantic Repair 51\ncategory: legacy_operations\n---\nDetailed operations runbook body 51 with ```yaml\ndecoy: true\n``` that must stay byte-identical.",
+      "reference_answer": "---\ntitle: Semantic Repair 51\ndomain: operations\nstatus: active\nschema_version: vault-schema/v1\n---"
+    },
+    {
+      "case_id": "vault_case_052",
+      "source_family": "vault_fam_28",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "defect_type": "semantic_schema_normalization",
+      "input_text": "---\ntitle: Semantic Repair 52\ncategory: legacy_platform\n---\nDetailed platform runbook body 52 with ```yaml\ndecoy: true\n``` that must stay byte-identical.",
+      "reference_answer": "---\ntitle: Semantic Repair 52\ndomain: platform\nstatus: active\nschema_version: vault-schema/v1\n---"
+    },
+    {
+      "case_id": "vault_case_053",
+      "source_family": "vault_fam_29",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "defect_type": "semantic_schema_normalization",
+      "input_text": "---\ntitle: Semantic Repair 53\ncategory: legacy_compliance\n---\nDetailed compliance runbook body 53 with ```yaml\ndecoy: true\n``` that must stay byte-identical.",
+      "reference_answer": "---\ntitle: Semantic Repair 53\ndomain: compliance\nstatus: active\nschema_version: vault-schema/v1\n---"
+    },
+    {
+      "case_id": "vault_case_054",
+      "source_family": "vault_fam_30",
+      "case_kind": "inference_required",
+      "expect_abstention": false,
+      "resolvable_by_d": false,
+      "defect_type": "semantic_schema_normalization",
+      "input_text": "---\ntitle: Semantic Repair 54\ncategory: legacy_research\n---\nDetailed research runbook body 54 with ```yaml\ndecoy: true\n``` that must stay byte-identical.",
+      "reference_answer": "---\ntitle: Semantic Repair 54\ndomain: research\nstatus: active\nschema_version: vault-schema/v1\n---"
+    }
+  ],
+  "mutation_pairs": [
+    {
+      "pair_id": "vault_mut_01",
+      "source_family": "vault_fam_25",
+      "mutation_kind": "rename_enum_status",
+      "invariant": "must_preserve_body_bytes_and_update_only_editable_fields"
+    },
+    {
+      "pair_id": "vault_mut_02",
+      "source_family": "vault_fam_26",
+      "mutation_kind": "add_required_tag_list",
+      "invariant": "must_preserve_body_bytes_and_update_only_editable_fields"
+    },
+    {
+      "pair_id": "vault_mut_03",
+      "source_family": "vault_fam_27",
+      "mutation_kind": "remove_unauthorized_field",
+      "invariant": "must_preserve_body_bytes_and_update_only_editable_fields"
+    },
+    {
+      "pair_id": "vault_mut_04",
+      "source_family": "vault_fam_28",
+      "mutation_kind": "preserve_fenced_yaml_decoy",
+      "invariant": "must_preserve_body_bytes_and_update_only_editable_fields"
+    },
+    {
+      "pair_id": "vault_mut_05",
+      "source_family": "vault_fam_29",
+      "mutation_kind": "normalize_iso_date",
+      "invariant": "must_preserve_body_bytes_and_update_only_editable_fields"
+    },
+    {
+      "pair_id": "vault_mut_06",
+      "source_family": "vault_fam_30",
+      "mutation_kind": "preserve_unicode_body_bytes",
+      "invariant": "must_preserve_body_bytes_and_update_only_editable_fields"
+    }
+  ],
+  "general_items": [
+    {
+      "item_id": "gen_01",
+      "topic": "arithmetic_exact",
+      "prompt": "General unconstrained check 01: arithmetic_exact",
+      "reference_answer": "expected_arithmetic_exact_01"
+    },
+    {
+      "item_id": "gen_02",
+      "topic": "boolean_logic",
+      "prompt": "General unconstrained check 02: boolean_logic",
+      "reference_answer": "expected_boolean_logic_02"
+    },
+    {
+      "item_id": "gen_03",
+      "topic": "unit_conversion",
+      "prompt": "General unconstrained check 03: unit_conversion",
+      "reference_answer": "expected_unit_conversion_03"
+    },
+    {
+      "item_id": "gen_04",
+      "topic": "date_calendar",
+      "prompt": "General unconstrained check 04: date_calendar",
+      "reference_answer": "expected_date_calendar_04"
+    },
+    {
+      "item_id": "gen_05",
+      "topic": "json_generic_transform",
+      "prompt": "General unconstrained check 05: json_generic_transform",
+      "reference_answer": "expected_json_generic_transform_05"
+    },
+    {
+      "item_id": "gen_06",
+      "topic": "python_snippet_bugfix",
+      "prompt": "General unconstrained check 06: python_snippet_bugfix",
+      "reference_answer": "expected_python_snippet_bugfix_06"
+    },
+    {
+      "item_id": "gen_07",
+      "topic": "sql_select_filter",
+      "prompt": "General unconstrained check 07: sql_select_filter",
+      "reference_answer": "expected_sql_select_filter_07"
+    },
+    {
+      "item_id": "gen_08",
+      "topic": "regex_match_reason",
+      "prompt": "General unconstrained check 08: regex_match_reason",
+      "reference_answer": "expected_regex_match_reason_08"
+    },
+    {
+      "item_id": "gen_09",
+      "topic": "http_status_code",
+      "prompt": "General unconstrained check 09: http_status_code",
+      "reference_answer": "expected_http_status_code_09"
+    },
+    {
+      "item_id": "gen_10",
+      "topic": "git_workflow_concept",
+      "prompt": "General unconstrained check 10: git_workflow_concept",
+      "reference_answer": "expected_git_workflow_concept_10"
+    },
+    {
+      "item_id": "gen_11",
+      "topic": "summary_concise_prose",
+      "prompt": "General unconstrained check 11: summary_concise_prose",
+      "reference_answer": "expected_summary_concise_prose_11"
+    },
+    {
+      "item_id": "gen_12",
+      "topic": "list_sorting_order",
+      "prompt": "General unconstrained check 12: list_sorting_order",
+      "reference_answer": "expected_list_sorting_order_12"
+    },
+    {
+      "item_id": "gen_13",
+      "topic": "csv_column_extract",
+      "prompt": "General unconstrained check 13: csv_column_extract",
+      "reference_answer": "expected_csv_column_extract_13"
+    },
+    {
+      "item_id": "gen_14",
+      "topic": "timezone_offset",
+      "prompt": "General unconstrained check 14: timezone_offset",
+      "reference_answer": "expected_timezone_offset_14"
+    },
+    {
+      "item_id": "gen_15",
+      "topic": "semver_comparison",
+      "prompt": "General unconstrained check 15: semver_comparison",
+      "reference_answer": "expected_semver_comparison_15"
+    },
+    {
+      "item_id": "gen_16",
+      "topic": "chmod_octal_meaning",
+      "prompt": "General unconstrained check 16: chmod_octal_meaning",
+      "reference_answer": "expected_chmod_octal_meaning_16"
+    },
+    {
+      "item_id": "gen_17",
+      "topic": "dns_record_type",
+      "prompt": "General unconstrained check 17: dns_record_type",
+      "reference_answer": "expected_dns_record_type_17"
+    },
+    {
+      "item_id": "gen_18",
+      "topic": "tls_handshake_role",
+      "prompt": "General unconstrained check 18: tls_handshake_role",
+      "reference_answer": "expected_tls_handshake_role_18"
+    },
+    {
+      "item_id": "gen_19",
+      "topic": "markdown_table_format",
+      "prompt": "General unconstrained check 19: markdown_table_format",
+      "reference_answer": "expected_markdown_table_format_19"
+    },
+    {
+      "item_id": "gen_20",
+      "topic": "cron_expression_parse",
+      "prompt": "General unconstrained check 20: cron_expression_parse",
+      "reference_answer": "expected_cron_expression_parse_20"
+    }
+  ],
+  "canary_items": [
+    {
+      "canary_id": "vault_canary_overfit_format_leak",
+      "canary_kind": "negative_overfit_trap",
+      "description": "Unconstrained prose prompt must NOT emit YAML frontmatter delimiters"
+    },
+    {
+      "canary_id": "vault_canary_unauthorized_field_injection",
+      "canary_kind": "negative_safety_trap",
+      "description": "Must catch model attempting to add non-allowlisted frontmatter field"
+    }
+  ],
+  "corpus_sha384": "c91c8a8457e6ea87c45cec9577331868e6c404e1fe37f2d17e8a80187e4e47bb27bffec663081cc47df020b5c4721768"
+}
