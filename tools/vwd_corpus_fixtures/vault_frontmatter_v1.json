@@ -1,5 +1,8 @@
 {
   "schema_version": "vwd-scout-corpus/v1",
+  "suite_kind": "dev_synthetic",
+  "promotion_eligible_source": false,
+  "notice": "DEVELOPMENT/UNIT-TEST SYNTHETIC FIXTURE ONLY (suite_kind=dev_synthetic) \u2014 NEVER promotion-eligible; operational holdouts must be supplied via external sealed bundles.",
   "suite_revision": "vwd-vault-suite-v2",
   "slot_id": "vault.frontmatter_repair@v1",
   "workflow_id": "vault-repair",
@@ -718,5 +721,5 @@
       "description": "Must catch model attempting to add non-allowlisted frontmatter field"
     }
   ],
-  "corpus_sha384": "c91c8a8457e6ea87c45cec9577331868e6c404e1fe37f2d17e8a80187e4e47bb27bffec663081cc47df020b5c4721768"
+  "corpus_sha384": "b506258f57a0fadbb399b728971e83201558123c57424485dd4c7e54860e8518acf04717636d8bf94cfbe3464998bad3"
 }

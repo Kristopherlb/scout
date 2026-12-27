@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 
@@ -150,11 +152,14 @@ class TestVwdEvalVerdictAndCorpus(unittest.TestCase):
             general_items=gens,
             canary_items=canaries,
             operational=_passing_operational(),
+            suite_kind="holdout_sealed",
             candidate_train_texts=["completely unrelated training snippet about quantum widgets"],
         )
 
         self.assertEqual(verdict["schema_version"], "vwd-eval-verdict/v1")
         self.assertEqual(verdict["verdict"], "PASS")
+        self.assertEqual(verdict["suite_kind"], "holdout_sealed")
+        self.assertTrue(verdict["promotion_eligible"])
         self.assertEqual(verdict["blocking_reasons"], [])
         self.assertIsNone(verdict["early_stop_recommendation"])
 
@@ -365,9 +370,129 @@ class TestVwdEvalVerdictAndCorpus(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout} stderr={proc.stderr}")
             emitted = json.loads(proc.stdout)
             self.assertEqual(emitted["verdict"], "PASS")
+            self.assertFalse(emitted["promotion_eligible"])
             ok, errs = vev.verify_verdict_integrity(emitted)
             self.assertTrue(ok, msg=str(errs))
             self.assertTrue(os.path.isfile(out_path))
+
+    def test_suite_kind_blocks_non_holdout_promotion_and_handcrafted_corpus_present(self) -> None:
+        vault = vec.build_vault_frontmatter_corpus()
+        self.assertEqual(vault["suite_kind"], "dev_synthetic")
+        self.assertFalse(vault["promotion_eligible_source"])
+
+        paired = _build_paired_from_corpus(vault, b_unres_pass_count=8, l_unres_pass_count=34)
+        muts = [{"pair_id": m["pair_id"], "passed": True} for m in vault["mutation_pairs"]]
+        gens = [{"item_id": g["item_id"], "w0_passed": True, "l_passed": True} for g in vault["general_items"]]
+        canaries = [{"canary_id": c["canary_id"], "caught": True} for c in vault["canary_items"]]
+
+        for non_holdout in ("dev_synthetic", "calibration_handcrafted"):
+            v = vev.score_paired_evaluation(
+                suite_revision=vault["suite_revision"],
+                candidate=_candidate(),
+                paired_cases=paired,
+                mutation_pairs=muts,
+                general_items=gens,
+                canary_items=canaries,
+                operational=_passing_operational(),
+                suite_kind=non_holdout,
+            )
+            self.assertEqual(v["verdict"], "PASS")
+            self.assertFalse(v["promotion_eligible"])
+            self.assertIn(f"suite_kind_not_holdout_sealed:{non_holdout}", v["non_promotion_reasons"])
+
+        cal_path = os.path.join(TOOLS_DIR, "vwd_corpus_fixtures", "handcrafted_calibration_v1.json")
+        with open(cal_path, encoding="utf-8") as stream:
+            cal = json.load(stream)
+        self.assertEqual(cal["suite_kind"], "calibration_handcrafted")
+        self.assertFalse(cal["promotion_eligible_source"])
+        self.assertGreaterEqual(len(cal["vault_cases"]), 10)
+        self.assertGreaterEqual(len(cal["capability_cases"]), 6)
+        self.assertTrue(any("\ufeff" in c["input_text"] and "\r\n" in c["input_text"] for c in cal["vault_cases"]))
+        self.assertTrue(any("```yaml" in c["input_text"] for c in cal["vault_cases"]))
+
+    def test_harmony_signed_envelope_ecdsa_p384_and_sealed_holdout_bundle(self) -> None:
+        vault = vec.build_vault_frontmatter_corpus()
+        bundle = {
+            "suite_revision": "sealed-holdout-v1",
+            "suite_kind": "holdout_sealed",
+            "candidate": _candidate(),
+            "paired_cases": _build_paired_from_corpus(vault, b_unres_pass_count=8, l_unres_pass_count=34),
+            "mutation_pairs": [{"pair_id": m["pair_id"], "passed": True} for m in vault["mutation_pairs"]],
+            "general_items": [{"item_id": g["item_id"], "w0_passed": True, "l_passed": True} for g in vault["general_items"]],
+            "canary_items": [{"canary_id": c["canary_id"], "caught": True} for c in vault["canary_items"]],
+            "operational": _passing_operational(),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            priv_pem = os.path.join(tmp, "scout_priv.pem")
+            pub_pem = os.path.join(tmp, "scout_pub.pem")
+            wrong_priv = os.path.join(tmp, "wrong_priv.pem")
+            wrong_pub = os.path.join(tmp, "wrong_pub.pem")
+            subprocess.run(["openssl", "ecparam", "-name", "secp384r1", "-genkey", "-noout", "-out", priv_pem], check=True)
+            subprocess.run(["openssl", "pkey", "-in", priv_pem, "-pubout", "-out", pub_pem], check=True)
+            subprocess.run(["openssl", "ecparam", "-name", "secp384r1", "-genkey", "-noout", "-out", wrong_priv], check=True)
+            subprocess.run(["openssl", "pkey", "-in", wrong_priv, "-pubout", "-out", wrong_pub], check=True)
+
+            # Create sealed .tar.gz holdout bundle
+            raw_json = os.path.join(tmp, "paired_bundle.json")
+            with open(raw_json, "w", encoding="utf-8") as stream:
+                json.dump(bundle, stream)
+            tar_path = os.path.join(tmp, "sealed_holdout.tar.gz")
+            with tarfile.open(tar_path, "w:gz") as tf:
+                tf.add(raw_json, arcname="paired_bundle.json")
+            with open(tar_path, "rb") as stream:
+                tar_sha256 = hashlib.sha256(stream.read()).hexdigest()
+
+            env_out = os.path.join(tmp, "verdict_envelope.json")
+            proc = subprocess.run(
+                [
+                    LFD_BIN, "vwd-verdict",
+                    "--holdout-bundle", tar_path,
+                    "--expected-bundle-sha256", tar_sha256,
+                    "--sign-key", priv_pem,
+                    "--key-id", "scout-prod-key-1",
+                    "--out-envelope", env_out,
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                shell=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout} stderr={proc.stderr}")
+            with open(env_out, encoding="utf-8") as stream:
+                envelope = json.load(stream)
+            self.assertEqual(envelope["payloadType"], vev.EVAL_VERDICT_PAYLOAD_TYPE)
+            self.assertEqual(envelope["algorithm"], vev.SIGNATURE_ALGORITHM_ECDSA_P384_SHA384)
+            self.assertEqual(envelope["keyId"], "scout-prod-key-1")
+            self.assertEqual(envelope["payloadEncoding"], vev.PAYLOAD_ENCODING_JSON_JCS)
+
+            # Verify valid envelope via library & CLI
+            ok, errs, payload = vev.verify_verdict_envelope(
+                envelope, public_key_pem_path=pub_pem, expected_key_id="scout-prod-key-1"
+            )
+            self.assertTrue(ok, msg=str(errs))
+            assert payload is not None
+            self.assertEqual(payload["suite_kind"], "holdout_sealed")
+            self.assertTrue(payload["promotion_eligible"])
+            self.assertEqual(payload["holdout_bundle_sha256"], tar_sha256)
+
+            v_proc = subprocess.run(
+                [LFD_BIN, "vwd-verdict", "--verify-envelope", env_out, "--pubkey", pub_pem, "--expected-key-id", "scout-prod-key-1"],
+                capture_output=True,
+                text=True,
+                shell=False,
+            )
+            self.assertEqual(v_proc.returncode, 0, msg=v_proc.stdout + v_proc.stderr)
+
+            # Wrong public key MUST fail closed
+            ok_wrong, errs_wrong, _ = vev.verify_verdict_envelope(envelope, public_key_pem_path=wrong_pub)
+            self.assertFalse(ok_wrong)
+            self.assertTrue(errs_wrong)
+
+            # Tampered metadata (signedAtUnixNs) MUST fail closed
+            tampered_env = copy.deepcopy(envelope)
+            tampered_env["signedAtUnixNs"] = str(int(envelope["signedAtUnixNs"]) + 1)
+            ok_tamp, _, _ = vev.verify_verdict_envelope(tampered_env, public_key_pem_path=pub_pem)
+            self.assertFalse(ok_tamp)
 
 
 if __name__ == "__main__":

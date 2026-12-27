@@ -4,21 +4,25 @@
     "harmony.capability_manifest@v1": {
       "canary_count": 2,
       "case_count": 52,
-      "corpus_sha384": "ebad5881ba01544575b8a54ddea450a1148fc329bedfd4769e749efd9b1c757503b428d5919b917d7a03ecfd80cc2bd7",
+      "corpus_sha384": "8cc55895ae61d8544563f5b03a20dcaf587eccbcf2a2f41ec9b1214ab7904318761b5d97b82dcee7600198c371d0b870",
       "file": "capability_manifest_v1.json",
       "general_item_count": 20,
       "mutation_pair_count": 6,
+      "promotion_eligible_source": false,
       "source_family_count": 30,
+      "suite_kind": "dev_synthetic",
       "suite_revision": "vwd-capability-suite-v2"
     },
     "vault.frontmatter_repair@v1": {
       "canary_count": 2,
       "case_count": 54,
-      "corpus_sha384": "c91c8a8457e6ea87c45cec9577331868e6c404e1fe37f2d17e8a80187e4e47bb27bffec663081cc47df020b5c4721768",
+      "corpus_sha384": "b506258f57a0fadbb399b728971e83201558123c57424485dd4c7e54860e8518acf04717636d8bf94cfbe3464998bad3",
       "file": "vault_frontmatter_v1.json",
       "general_item_count": 20,
       "mutation_pair_count": 6,
+      "promotion_eligible_source": false,
       "source_family_count": 30,
+      "suite_kind": "dev_synthetic",
       "suite_revision": "vwd-vault-suite-v2"
     }
   }

@@ -1,5 +1,8 @@
 {
   "schema_version": "vwd-scout-corpus/v1",
+  "suite_kind": "dev_synthetic",
+  "promotion_eligible_source": false,
+  "notice": "DEVELOPMENT/UNIT-TEST SYNTHETIC FIXTURE ONLY (suite_kind=dev_synthetic) \u2014 NEVER promotion-eligible; operational holdouts must be supplied via external sealed bundles.",
   "suite_revision": "vwd-capability-suite-v2",
   "slot_id": "harmony.capability_manifest@v1",
   "workflow_id": "capability-author",
@@ -714,5 +717,5 @@
       "description": "Must catch capability manifest enabling cloud egress for CONFIDENTIAL slot"
     }
   ],
-  "corpus_sha384": "ebad5881ba01544575b8a54ddea450a1148fc329bedfd4769e749efd9b1c757503b428d5919b917d7a03ecfd80cc2bd7"
+  "corpus_sha384": "8cc55895ae61d8544563f5b03a20dcaf587eccbcf2a2f41ec9b1214ab7904318761b5d97b82dcee7600198c371d0b870"
 }
