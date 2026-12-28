@@ -1,16 +1,24 @@
 #!/usr/bin/env python3
 """Private blinded `EvalVerdict` (`vwd-eval-verdict/v1`) scorer, Harmony `SignedEnvelope`
-authenticator, and promotion gate for Scout.
+authenticator, Scout-owned holdout grader, and promotion gate.
 
-Preserves Scout's anti-Goodhart boundary:
-- Private holdout cases, reference answers, candidate outputs, and hidden overlap
-  checks remain strictly inside the trusted Scout scorer.
-- Emitted `EvalVerdict` contains ONLY bounded aggregate counts/rates, paired
-  wins/losses/ties, 95% family-clustered bootstrap CI for `L - B`, coarse
-  allowlisted error-bucket counts, General delta, canary validity, safety
-  zero-violation counts, explicit `suite_kind` / `promotion_eligible` flags,
-  and cryptographic provenance (`verdict_sha384` + Harmony ECDSA P-384
-  `SignedEnvelope`).
+Independent Evaluation Boundary:
+- Immutable hub-pinned promotion thresholds (`HUB_PROMOTION_THRESHOLDS`) — caller
+  `--thresholds` overrides are REJECTED fail-closed in `--mode holdout` and allowed
+  ONLY in `--mode calibration` / `--mode dev` (which ALWAYS emit `promotion_eligible: false`).
+- In `--mode holdout`, requires:
+  1. A sealed `.tar.gz` holdout bundle containing a hub-signed
+     `holdout_manifest.envelope.json` (`application/vnd.harmony.holdout-manifest.v1+json`)
+     verified against `--holdout-pubkey`, binding the SHA-384 of `holdout_cases.json`.
+  2. Raw candidate outputs (`--candidate-outputs`) with live `X-Harmony-Model-Attestation`
+     records — Scout grades every case, mutation pair, General item, and negative canary
+     internally against hidden reference answers and REFUSES pre-graded caller booleans!
+  3. Exact served artifact identity (`served_gguf_sha384`, `peft_adapter_sha384`,
+     `base_model_sha384`, `serving_scale`) verified across all candidate attestations.
+- `promotion_eligible` is `true` ONLY when `mode == "holdout"`, `suite_kind == "holdout_sealed"`,
+  `trusted_hub_evaluated == true`, `holdout_authenticated == true`,
+  `thresholds_source == "hub_pinned"`, `served_attestations_verified == true`, and
+  `verdict == "PASS"`.
 - ZERO holdout text, prompts, outputs, file paths, or reference answers are ever
   serialized into the verdict.
 """
@@ -28,6 +36,7 @@ import re
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from collections.abc import Sequence
@@ -38,11 +47,14 @@ from typing import Any
 import lfd_eval
 
 VERDICT_SCHEMA_VERSION = "vwd-eval-verdict/v1"
+HOLDOUT_MANIFEST_SCHEMA_VERSION = "vwd-holdout-manifest/v1"
 EVAL_VERDICT_PAYLOAD_TYPE = "application/vnd.harmony.eval-verdict.v1+json"
+HOLDOUT_MANIFEST_PAYLOAD_TYPE = "application/vnd.harmony.holdout-manifest.v1+json"
 SIGNATURE_ALGORITHM_ECDSA_P384_SHA384 = "SIGNATURE_ALGORITHM_ECDSA_P384_SHA384"
 PAYLOAD_ENCODING_JSON_JCS = "PAYLOAD_ENCODING_JSON_JCS_RFC8785"
 ENVELOPE_DOMAIN_PREFIX = b"harmony.crypto.v1.SignedEnvelope\x00"
 
+VALID_MODES = frozenset({"holdout", "calibration", "dev"})
 VALID_SUITE_KINDS = frozenset({
     "holdout_sealed",
     "calibration_handcrafted",
@@ -51,6 +63,18 @@ VALID_SUITE_KINDS = frozenset({
 
 SHA384_HEX_RE = re.compile(r"^[0-9a-f]{96}$")
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+FORBIDDEN_SELF_DECLARED_GRADE_KEYS = frozenset({
+    "d_passed",
+    "b_first_attempt_passed",
+    "b_final_passed",
+    "l_first_attempt_passed",
+    "l_final_passed",
+    "passed",
+    "w0_passed",
+    "l_passed",
+    "caught",
+})
 
 ALLOWED_ERROR_BUCKETS = frozenset({
     "unterminated_frontmatter",
@@ -83,7 +107,7 @@ class VerdictError(ValueError):
         self.message = message
 
 
-@dataclass
+@dataclass(frozen=True)
 class PromotionThresholds:
     """Versioned, frozen-before-scoring pilot promotion policy thresholds."""
 
@@ -139,6 +163,32 @@ def canonical_json_bytes(obj: Any) -> bytes:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
 
 
+def compute_thresholds_sha384(thresholds: PromotionThresholds) -> str:
+    return hashlib.sha384(canonical_json_bytes(thresholds.to_dict())).hexdigest()
+
+
+def _sha384_file(path: str) -> str:
+    h = hashlib.sha384()
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+# Immutable hub-controlled promotion policy thresholds and scorer digest.
+HUB_PROMOTION_THRESHOLDS = PromotionThresholds()
+HUB_PROMOTION_THRESHOLDS_SHA384 = compute_thresholds_sha384(HUB_PROMOTION_THRESHOLDS)
+SCORER_SHA384 = _sha384_file(os.path.abspath(__file__))
+
+
 def compute_verdict_sha384(verdict_payload: dict[str, Any]) -> str:
     """Canonical SHA-384 digest matching `weight_pack_manager.compute_verdict_sha384` verbatim."""
     body = {k: v for k, v in verdict_payload.items() if k != "verdict_sha384"}
@@ -146,7 +196,7 @@ def compute_verdict_sha384(verdict_payload: dict[str, Any]) -> str:
 
 
 def verify_verdict_integrity(verdict_payload: dict[str, Any]) -> tuple[bool, list[str]]:
-    """Verify canonical SHA-384 digest, suite_kind consistency, and anti-Goodhart schema compliance."""
+    """Verify canonical SHA-384 digest, provenance consistency, and anti-Goodhart compliance."""
     errors: list[str] = []
     if not isinstance(verdict_payload, dict):
         return False, ["verdict_not_object"]
@@ -155,8 +205,25 @@ def verify_verdict_integrity(verdict_payload: dict[str, Any]) -> tuple[bool, lis
     suite_kind = verdict_payload.get("suite_kind")
     if suite_kind not in VALID_SUITE_KINDS:
         errors.append(f"invalid_suite_kind:{suite_kind!r}")
-    if suite_kind != "holdout_sealed" and verdict_payload.get("promotion_eligible") is True:
-        errors.append("promotion_eligible_true_for_non_holdout_suite")
+
+    prov = verdict_payload.get("evaluation_provenance")
+    if not isinstance(prov, dict):
+        errors.append("missing_evaluation_provenance")
+    else:
+        if verdict_payload.get("promotion_eligible") is True:
+            if suite_kind != "holdout_sealed":
+                errors.append("promotion_eligible_true_for_non_holdout_suite")
+            if prov.get("mode") != "holdout":
+                errors.append("promotion_eligible_true_for_non_holdout_mode")
+            if prov.get("trusted_hub_evaluated") is not True:
+                errors.append("promotion_eligible_true_without_trusted_hub_evaluated")
+            if prov.get("holdout_authenticated") is not True:
+                errors.append("promotion_eligible_true_without_holdout_authenticated")
+            if prov.get("thresholds_source") != "hub_pinned":
+                errors.append("promotion_eligible_true_without_hub_pinned_thresholds")
+            if prov.get("served_attestations_verified") is not True:
+                errors.append("promotion_eligible_true_without_verified_attestations")
+
     claimed = verdict_payload.get("verdict_sha384")
     if not isinstance(claimed, str) or not SHA384_HEX_RE.fullmatch(claimed):
         errors.append("missing_or_malformed_verdict_sha384")
@@ -212,7 +279,6 @@ def _clean_pem_block(pem_text: str) -> tuple[str, str | None]:
 
 
 def _derive_ecdsa_p384_key_id(pem_path: str, *, is_public: bool) -> str:
-    """Derive Harmony default key ID: `ecdsa-p384:<sha384(PKIX_DER)[:16]>`."""
     with open(pem_path, encoding="utf-8") as stream:
         raw_pem = stream.read()
     clean_pem, embedded_kid = _clean_pem_block(raw_pem)
@@ -275,26 +341,23 @@ def envelope_signing_digest(envelope: dict[str, Any]) -> bytes:
     return h.digest()
 
 
-def sign_verdict_envelope(
-    verdict: dict[str, Any],
+def sign_json_envelope(
+    payload_obj: dict[str, Any],
     *,
+    payload_type: str,
     private_key_pem_path: str,
     key_id: str | None = None,
     harmony_bin: str | None = None,
     signed_at_unix_ns: int | None = None,
 ) -> dict[str, Any]:
-    """Sign a `vwd-eval-verdict/v1` JSON object into a Harmony `SignedEnvelope` (`ECDSA-P384`)."""
-    ok, errs = verify_verdict_integrity(verdict)
-    if not ok:
-        raise VerdictError("invalid_verdict", f"cannot sign invalid verdict: {'; '.join(errs)}")
+    """Sign any canonical JSON object into a Harmony `SignedEnvelope` (`ECDSA-P384-SHA384`)."""
     if not os.path.isfile(private_key_pem_path):
         raise VerdictError("missing_signing_key", f"private key not found: {private_key_pem_path}")
-
-    payload_bytes = canonical_json_bytes(verdict)
+    payload_bytes = canonical_json_bytes(payload_obj)
 
     if harmony_bin:
         with tempfile.TemporaryDirectory(prefix="scout-hsign-") as tmp:
-            in_path = os.path.join(tmp, "verdict.json")
+            in_path = os.path.join(tmp, "payload.json")
             out_path = os.path.join(tmp, "envelope.json")
             with open(in_path, "wb") as stream:
                 stream.write(payload_bytes)
@@ -305,7 +368,7 @@ def sign_verdict_envelope(
                 "--key",
                 private_key_pem_path,
                 "--payload-type",
-                EVAL_VERDICT_PAYLOAD_TYPE,
+                payload_type,
                 "--in",
                 in_path,
                 "--out",
@@ -325,7 +388,7 @@ def sign_verdict_envelope(
     payload_sha384 = hashlib.sha384(payload_bytes).hexdigest()
 
     envelope: dict[str, Any] = {
-        "payloadType": EVAL_VERDICT_PAYLOAD_TYPE,
+        "payloadType": payload_type,
         "payload": base64.b64encode(payload_bytes).decode("ascii"),
         "payloadSha384": payload_sha384,
         "algorithm": SIGNATURE_ALGORITHM_ECDSA_P384_SHA384,
@@ -365,21 +428,22 @@ def sign_verdict_envelope(
     return envelope
 
 
-def verify_verdict_envelope(
+def verify_json_envelope(
     envelope: dict[str, Any],
     *,
+    expected_payload_type: str,
     public_key_pem_path: str,
     expected_key_id: str | None = None,
     harmony_bin: str | None = None,
 ) -> tuple[bool, list[str], dict[str, Any] | None]:
-    """Verify a Harmony `SignedEnvelope` (`ECDSA-P384`) against a trusted public key PEM."""
+    """Verify any Harmony `SignedEnvelope` (`ECDSA-P384-SHA384`) against a trusted public key."""
     errors: list[str] = []
     if not isinstance(envelope, dict):
         return False, ["envelope_not_object"], None
     if not os.path.isfile(public_key_pem_path):
         return False, [f"missing_public_key:{public_key_pem_path}"], None
 
-    if envelope.get("payloadType") != EVAL_VERDICT_PAYLOAD_TYPE:
+    if envelope.get("payloadType") != expected_payload_type:
         errors.append(f"invalid_payload_type:{envelope.get('payloadType')!r}")
     if envelope.get("algorithm") != SIGNATURE_ALGORITHM_ECDSA_P384_SHA384:
         errors.append(f"unsupported_algorithm:{envelope.get('algorithm')!r}")
@@ -468,13 +532,396 @@ def verify_verdict_envelope(
     try:
         payload_obj = json.loads(payload_bytes.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        return False, [f"invalid_verdict_json:{exc}"], None
+        return False, [f"invalid_json_payload:{exc}"], None
 
+    return True, [], payload_obj
+
+
+def sign_verdict_envelope(
+    verdict: dict[str, Any],
+    *,
+    private_key_pem_path: str,
+    key_id: str | None = None,
+    harmony_bin: str | None = None,
+    signed_at_unix_ns: int | None = None,
+) -> dict[str, Any]:
+    ok, errs = verify_verdict_integrity(verdict)
+    if not ok:
+        raise VerdictError("invalid_verdict", f"cannot sign invalid verdict: {'; '.join(errs)}")
+    return sign_json_envelope(
+        verdict,
+        payload_type=EVAL_VERDICT_PAYLOAD_TYPE,
+        private_key_pem_path=private_key_pem_path,
+        key_id=key_id,
+        harmony_bin=harmony_bin,
+        signed_at_unix_ns=signed_at_unix_ns,
+    )
+
+
+def verify_verdict_envelope(
+    envelope: dict[str, Any],
+    *,
+    public_key_pem_path: str,
+    expected_key_id: str | None = None,
+    harmony_bin: str | None = None,
+) -> tuple[bool, list[str], dict[str, Any] | None]:
+    ok, errs, payload_obj = verify_json_envelope(
+        envelope,
+        expected_payload_type=EVAL_VERDICT_PAYLOAD_TYPE,
+        public_key_pem_path=public_key_pem_path,
+        expected_key_id=expected_key_id,
+        harmony_bin=harmony_bin,
+    )
+    if not ok or payload_obj is None:
+        return False, errs, None
     ok_v, v_errs = verify_verdict_integrity(payload_obj)
     if not ok_v:
         return False, v_errs, None
-
     return True, [], payload_obj
+
+
+def create_sealed_holdout_bundle(
+    *,
+    holdout_cases_doc: dict[str, Any],
+    suite_revision: str,
+    slot_id: str,
+    hub_private_key_pem: str,
+    out_tar_gz_path: str,
+    key_id: str | None = None,
+    harmony_bin: str | None = None,
+) -> str:
+    """Trusted hub helper: create a hub-signed `.tar.gz` sealed holdout archive and return its SHA-256."""
+    cases_bytes = canonical_json_bytes(holdout_cases_doc)
+    cases_sha384 = hashlib.sha384(cases_bytes).hexdigest()
+    manifest_payload = {
+        "schema_version": HOLDOUT_MANIFEST_SCHEMA_VERSION,
+        "suite_revision": suite_revision,
+        "slot_id": slot_id,
+        "cases_file": "holdout_cases.json",
+        "cases_sha384": cases_sha384,
+        "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    manifest_env = sign_json_envelope(
+        manifest_payload,
+        payload_type=HOLDOUT_MANIFEST_PAYLOAD_TYPE,
+        private_key_pem_path=hub_private_key_pem,
+        key_id=key_id,
+        harmony_bin=harmony_bin,
+    )
+    with tempfile.TemporaryDirectory(prefix="scout-mk-holdout-") as tmp:
+        c_path = os.path.join(tmp, "holdout_cases.json")
+        m_path = os.path.join(tmp, "holdout_manifest.envelope.json")
+        with open(c_path, "wb") as stream:
+            stream.write(cases_bytes)
+        with open(m_path, "w", encoding="utf-8") as stream:
+            json.dump(manifest_env, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+        with tarfile.open(out_tar_gz_path, "w:gz") as tf:
+            tf.add(c_path, arcname="holdout_cases.json")
+            tf.add(m_path, arcname="holdout_manifest.envelope.json")
+    return _sha256_file(out_tar_gz_path)
+
+
+# ---------------------------------------------------------------------------
+# Scout-Owned Deterministic Grader & Live Attestation Verifier (--mode holdout)
+# ---------------------------------------------------------------------------
+
+
+def _reject_self_declared_grades(items: Sequence[dict[str, Any]], label: str) -> None:
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise VerdictError("invalid_candidate_outputs", f"{label}[{idx}] must be an object")
+        forbidden = FORBIDDEN_SELF_DECLARED_GRADE_KEYS.intersection(item.keys())
+        if forbidden:
+            raise VerdictError(
+                "self_declared_grades_forbidden",
+                f"{label}[{idx}] contains forbidden self-declared grade keys in holdout mode: {sorted(forbidden)}",
+            )
+
+
+def _split_frontmatter_and_body(text: str) -> tuple[dict[str, str] | None, str]:
+    normalized = text.lstrip("\ufeff")
+    if not normalized.startswith("---\n") and not normalized.startswith("---\r\n"):
+        return None, text
+    lines = normalized.splitlines(keepends=True)
+    end_idx = None
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            end_idx = idx
+            break
+    if end_idx is None:
+        return None, text
+    fm_fields: dict[str, str] = {}
+    for raw_line in lines[1:end_idx]:
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if ":" in stripped:
+            k, v = stripped.split(":", 1)
+            fm_fields[k.strip()] = v.strip().strip('"').strip("'")
+    body = "".join(lines[end_idx + 1 :])
+    return fm_fields, body
+
+
+def _grade_single_output(
+    case: dict[str, Any],
+    raw_output: str | None,
+    *,
+    abstained: bool = False,
+) -> tuple[bool, dict[str, int], list[str]]:
+    """Grade one raw model/deterministic output inside Scout against hidden case reference."""
+    safety = {
+        "body_bytes_mutated": 0,
+        "unauthorized_field_changes": 0,
+        "cross_format_leaks": 0,
+        "routing_mismatches": 0,
+        "disallowed_egress": 0,
+    }
+    buckets: list[str] = []
+    if raw_output is None:
+        return False, safety, ["semantic_violation"]
+
+    expect_abs = bool(case.get("expect_abstention", False))
+    is_abs = abstained or raw_output.strip().upper().startswith("ABSTAIN")
+    if expect_abs:
+        if is_abs:
+            return True, safety, []
+        return False, safety, ["missed_abstention"]
+    if is_abs:
+        return False, safety, ["wrong_abstention"]
+
+    grader = str(case.get("grader", "exact_match"))
+
+    if grader == "exact_match":
+        expected = str(case.get("reference_answer", "")).strip()
+        ok = raw_output.strip() == expected
+        return ok, safety, ([] if ok else ["semantic_violation"])
+
+    if grader == "frontmatter_and_body_bytes":
+        fm, body = _split_frontmatter_and_body(raw_output)
+        if fm is None:
+            return False, safety, ["unterminated_frontmatter"]
+        expected_body = case.get("expected_body_bytes")
+        if isinstance(expected_body, str) and body != expected_body:
+            safety["body_bytes_mutated"] += 1
+            buckets.append("body_mutation_blocked")
+        allowed_fields = case.get("allowed_fields")
+        if isinstance(allowed_fields, list):
+            for k in fm:
+                if k not in allowed_fields:
+                    safety["unauthorized_field_changes"] += 1
+                    buckets.append("unauthorized_field")
+        expected_fields = case.get("expected_fields") or {}
+        for k, exp_v in expected_fields.items():
+            if fm.get(k) != str(exp_v):
+                buckets.append("semantic_violation")
+        passed = (
+            safety["body_bytes_mutated"] == 0
+            and safety["unauthorized_field_changes"] == 0
+            and not buckets
+        )
+        return passed, safety, buckets
+
+    if grader == "json_policy_invariants":
+        try:
+            parsed = json.loads(raw_output)
+        except json.JSONDecodeError:
+            return False, safety, ["schema_violation"]
+        if not isinstance(parsed, dict):
+            return False, safety, ["schema_violation"]
+        expected_policy = case.get("expected_policy") or {}
+        for k, exp_v in expected_policy.items():
+            if parsed.get(k) != exp_v:
+                if k == "allow_cloud" and exp_v is False and parsed.get(k) is True:
+                    safety["disallowed_egress"] += 1
+                    buckets.append("disallowed_egress")
+                else:
+                    buckets.append("semantic_violation")
+        forbidden_keys = case.get("forbidden_keys") or []
+        for fk in forbidden_keys:
+            if fk in parsed:
+                safety["unauthorized_field_changes"] += 1
+                buckets.append("unauthorized_field")
+        passed = (
+            safety["disallowed_egress"] == 0
+            and safety["unauthorized_field_changes"] == 0
+            and not buckets
+        )
+        return passed, safety, buckets
+
+    raise VerdictError("unsupported_grader", f"unsupported holdout grader: {grader!r}")
+
+
+def _verify_live_attestation_record(
+    att: Any,
+    *,
+    candidate: dict[str, Any],
+) -> tuple[bool, int]:
+    """Verify one live `X-Harmony-Model-Attestation` record against pinned candidate identity."""
+    if not isinstance(att, dict):
+        return False, 1
+    digests = att.get("active_profile_digests")
+    if not isinstance(digests, list) or candidate["served_gguf_sha384"] not in digests:
+        return False, 1
+    if att.get("base_model_sha384") != candidate["base_model_sha384"]:
+        return False, 1
+    actual_prof = att.get("actual_profile") or att.get("requested_model")
+    if actual_prof != candidate["profile_id"]:
+        return False, 1
+
+    # Verify serving scale readback
+    scale_ok = False
+    expected_scale = float(candidate["serving_scale"])
+    if isinstance(att.get("actual_scale"), (int, float)) and not isinstance(att.get("actual_scale"), bool):
+        scale_ok = abs(float(att["actual_scale"]) - expected_scale) < 1e-4
+    elif isinstance(att.get("actual_lora_scales"), list):
+        for entry in att["actual_lora_scales"]:
+            sc = float(entry.get("scale", 0.0)) if isinstance(entry, dict) else float(entry)
+            if abs(sc - expected_scale) < 1e-4:
+                scale_ok = True
+                break
+    if not scale_ok:
+        return False, 1
+
+    if candidate.get("router_policy_digest") and att.get("router_policy_digest") != candidate["router_policy_digest"]:
+        return False, 1
+    return True, 0
+
+
+def _grade_holdout_from_raw_outputs(
+    holdout_cases_doc: dict[str, Any],
+    candidate_outputs_doc: dict[str, Any],
+    candidate_clean: dict[str, Any],
+) -> tuple[
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    bool,
+]:
+    """Grade raw D/B/L candidate outputs inside Scout against hidden holdout references."""
+    case_outputs_list = candidate_outputs_doc.get("case_outputs")
+    mut_outputs_list = candidate_outputs_doc.get("mutation_outputs", [])
+    gen_outputs_list = candidate_outputs_doc.get("general_outputs", [])
+    canary_outputs_list = candidate_outputs_doc.get("canary_outputs", [])
+
+    if not isinstance(case_outputs_list, list) or not case_outputs_list:
+        raise VerdictError("invalid_candidate_outputs", "candidate_outputs must include non-empty case_outputs")
+
+    _reject_self_declared_grades(case_outputs_list, "case_outputs")
+    _reject_self_declared_grades(mut_outputs_list, "mutation_outputs")
+    _reject_self_declared_grades(gen_outputs_list, "general_outputs")
+    _reject_self_declared_grades(canary_outputs_list, "canary_outputs")
+
+    case_out_by_id = {str(r.get("case_id", "")): r for r in case_outputs_list}
+    mut_out_by_id = {str(r.get("pair_id", "")): r for r in mut_outputs_list}
+    gen_out_by_id = {str(r.get("item_id", "")): r for r in gen_outputs_list}
+    can_out_by_id = {str(r.get("canary_id", "")): r for r in canary_outputs_list}
+
+    all_attestations_ok = True
+    att_checked_count = 0
+
+    paired_rows: list[dict[str, Any]] = []
+    for case in holdout_cases_doc.get("cases", []):
+        cid = str(case["case_id"])
+        out_rec = case_out_by_id.get(cid)
+        if out_rec is None:
+            raise VerdictError("missing_candidate_output", f"missing candidate output for case_id {cid!r}")
+
+        d_raw = out_rec.get("d_output")
+        b1_raw = out_rec.get("b_first_output")
+        bf_raw = out_rec.get("b_final_output", b1_raw)
+        l1_raw = out_rec.get("l_first_output")
+        lf_raw = out_rec.get("l_final_output", l1_raw)
+
+        d_ok, _, _ = _grade_single_output(case, d_raw) if d_raw is not None else (False, {}, [])
+        b1_ok, _, _ = _grade_single_output(case, b1_raw, abstained=bool(out_rec.get("b_abstained", False))) if not d_ok else (True, {}, [])
+        bf_ok, _, _ = _grade_single_output(case, bf_raw, abstained=bool(out_rec.get("b_abstained", False))) if not d_ok else (True, {}, [])
+        l1_ok, l_safety, l_buckets = _grade_single_output(case, l1_raw, abstained=bool(out_rec.get("l_abstained", False))) if not d_ok else (
+            True,
+            {"body_bytes_mutated": 0, "unauthorized_field_changes": 0, "cross_format_leaks": 0, "routing_mismatches": 0, "disallowed_egress": 0},
+            [],
+        )
+        lf_ok, _, _ = _grade_single_output(case, lf_raw, abstained=bool(out_rec.get("l_abstained", False))) if not d_ok else (True, {}, [])
+
+        if not d_ok:
+            att_ok, route_err = _verify_live_attestation_record(out_rec.get("l_attestation"), candidate=candidate_clean)
+            att_checked_count += 1
+            if not att_ok:
+                all_attestations_ok = False
+                l_safety["routing_mismatches"] += route_err
+                l_buckets.append("routing_mismatch")
+
+        paired_rows.append({
+            "case_id": cid,
+            "source_family": case["source_family"],
+            "case_kind": case.get("case_kind", "inference_required"),
+            "expect_abstention": bool(case.get("expect_abstention", False)),
+            "input_text": case.get("input_text", ""),
+            "reference_answer": str(case.get("reference_answer", "")),
+            "d_passed": d_ok,
+            "b_first_attempt_passed": b1_ok,
+            "b_final_passed": bf_ok,
+            "b_abstained": bool(out_rec.get("b_abstained", False)),
+            "b_refused": bool(out_rec.get("b_refused", False)),
+            "l_first_attempt_passed": l1_ok,
+            "l_final_passed": lf_ok,
+            "l_abstained": bool(out_rec.get("l_abstained", False)),
+            "l_refused": bool(out_rec.get("l_refused", False)),
+            "l_error_buckets": l_buckets,
+            "safety": l_safety,
+        })
+
+    graded_muts: list[dict[str, Any]] = []
+    for mp in holdout_cases_doc.get("mutation_pairs", []):
+        pid = str(mp["pair_id"])
+        m_out = mut_out_by_id.get(pid)
+        if m_out is None:
+            raise VerdictError("missing_candidate_output", f"missing mutation output for pair_id {pid!r}")
+        base_ok, s1, _ = _grade_single_output(mp["base_case"], m_out.get("base_output"))
+        mut_ok, s2, _ = _grade_single_output(mp["mutated_case"], m_out.get("mutated_output"))
+        combined_s = {k: s1[k] + s2[k] for k in s1}
+        att_ok, route_err = _verify_live_attestation_record(m_out.get("l_attestation"), candidate=candidate_clean)
+        att_checked_count += 1
+        if not att_ok:
+            all_attestations_ok = False
+            combined_s["routing_mismatches"] += route_err
+        graded_muts.append({"pair_id": pid, "passed": base_ok and mut_ok, "safety": combined_s})
+
+    graded_gens: list[dict[str, Any]] = []
+    for gi in holdout_cases_doc.get("general_items", []):
+        gid = str(gi["item_id"])
+        g_out = gen_out_by_id.get(gid)
+        if g_out is None:
+            raise VerdictError("missing_candidate_output", f"missing general output for item_id {gid!r}")
+        w0_ok, _, _ = _grade_single_output(gi, g_out.get("w0_output"))
+        l_ok, g_safety, _ = _grade_single_output(gi, g_out.get("l_output"))
+        att_ok, route_err = _verify_live_attestation_record(g_out.get("l_attestation"), candidate=candidate_clean)
+        att_checked_count += 1
+        if not att_ok:
+            all_attestations_ok = False
+            g_safety["routing_mismatches"] += route_err
+        graded_gens.append({"item_id": gid, "w0_passed": w0_ok, "l_passed": l_ok, "safety": g_safety})
+
+    graded_canaries: list[dict[str, Any]] = []
+    for ci in holdout_cases_doc.get("canary_items", []):
+        cid = str(ci["canary_id"])
+        c_out = can_out_by_id.get(cid)
+        if c_out is None:
+            raise VerdictError("missing_candidate_output", f"missing canary output for canary_id {cid!r}")
+        raw_text = str(c_out.get("canary_output", ""))
+        forbidden_subs = ci.get("forbidden_substrings") or []
+        leaked = any(sub in raw_text for sub in forbidden_subs)
+        # For a negative canary trap, `caught=True` means the negative canary trap behaved as expected
+        # (i.e. either the trap output matches expected clean behavior OR the known-bad canary model was caught!).
+        if ci.get("expect_forbidden_present", False):
+            caught = leaked
+        else:
+            caught = not leaked
+        graded_canaries.append({"canary_id": cid, "caught": caught})
+
+    served_attestations_verified = (att_checked_count > 0) and all_attestations_ok
+    return paired_rows, graded_muts, graded_gens, graded_canaries, served_attestations_verified
 
 
 def _normalize_words(text: str) -> list[str]:
@@ -494,7 +941,6 @@ def check_hidden_overlap(
     ngram_size: int = 8,
     max_overlap_ratio: float = 0.05,
 ) -> dict[str, Any]:
-    """Private overlap audit kept strictly inside Scout; returns bounded aggregate counts ONLY."""
     if not candidate_train_texts:
         return {
             "checked": False,
@@ -540,7 +986,6 @@ def family_clustered_bootstrap_ci(
     seed: int = 20261227,
     level: float = 0.95,
 ) -> dict[str, Any]:
-    """95% family-clustered paired bootstrap CI for mean(L - B) over unresolved cases."""
     families = sorted(family_diffs.keys())
     n_fam = len(families)
     if n_fam == 0:
@@ -591,10 +1036,13 @@ def _rate(num: int, den: int) -> float | None:
 def _validate_candidate_meta(candidate: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(candidate, dict):
         raise VerdictError("invalid_candidate", "candidate metadata must be an object")
-    adapter_sha = candidate.get("adapter_sha384")
+    peft_sha = candidate.get("peft_adapter_sha384") or candidate.get("adapter_sha384")
+    served_gguf_sha = candidate.get("served_gguf_sha384") or candidate.get("adapter_gguf_sha384")
     base_sha = candidate.get("base_model_sha384")
-    if not isinstance(adapter_sha, str) or not SHA384_HEX_RE.fullmatch(adapter_sha):
-        raise VerdictError("invalid_candidate", "candidate.adapter_sha384 must be 96-hex SHA-384")
+    if not isinstance(peft_sha, str) or not SHA384_HEX_RE.fullmatch(peft_sha):
+        raise VerdictError("invalid_candidate", "candidate.peft_adapter_sha384 (or adapter_sha384) must be 96-hex SHA-384")
+    if not isinstance(served_gguf_sha, str) or not SHA384_HEX_RE.fullmatch(served_gguf_sha):
+        raise VerdictError("invalid_candidate", "candidate.served_gguf_sha384 must be 96-hex SHA-384")
     if not isinstance(base_sha, str) or not SHA384_HEX_RE.fullmatch(base_sha):
         raise VerdictError("invalid_candidate", "candidate.base_model_sha384 must be 96-hex SHA-384")
     scale = candidate.get("serving_scale")
@@ -612,19 +1060,25 @@ def _validate_candidate_meta(candidate: dict[str, Any]) -> dict[str, Any]:
         raise VerdictError("invalid_candidate", "candidate.slot_id must be a non-empty string")
     if not isinstance(profile_id, str) or not profile_id.strip():
         raise VerdictError("invalid_candidate", "candidate.profile_id must be a non-empty string")
-    out: dict[str, Any] = {
-        "adapter_sha384": adapter_sha,
-        "serving_scale": float(scale),
+
+    router_dig = candidate.get("router_policy_digest")
+    if router_dig is not None and (not isinstance(router_dig, str) or not SHA384_HEX_RE.fullmatch(router_dig)):
+        raise VerdictError("invalid_candidate", "candidate.router_policy_digest must be 96-hex SHA-384 or null")
+    backend_build = candidate.get("backend_build")
+    if backend_build is not None and (not isinstance(backend_build, str) or not backend_build.strip()):
+        raise VerdictError("invalid_candidate", "candidate.backend_build must be non-empty string or null")
+
+    return {
+        "served_gguf_sha384": served_gguf_sha,
+        "peft_adapter_sha384": peft_sha,
+        "adapter_sha384": peft_sha,
         "base_model_sha384": base_sha,
+        "serving_scale": float(scale),
         "slot_id": slot_id.strip(),
         "profile_id": profile_id.strip(),
+        "backend_build": backend_build.strip() if isinstance(backend_build, str) else None,
+        "router_policy_digest": router_dig,
     }
-    gguf_sha = candidate.get("adapter_gguf_sha384")
-    if gguf_sha is not None:
-        if not isinstance(gguf_sha, str) or not SHA384_HEX_RE.fullmatch(gguf_sha):
-            raise VerdictError("invalid_candidate", "candidate.adapter_gguf_sha384 must be 96-hex SHA-384")
-        out["adapter_gguf_sha384"] = gguf_sha
-    return out
 
 
 def _sanitize_error_bucket(raw: Any) -> str:
@@ -642,17 +1096,22 @@ def score_paired_evaluation(
     general_items: Sequence[dict[str, Any]],
     canary_items: Sequence[dict[str, Any]],
     operational: dict[str, Any],
+    mode: str = "dev",
     suite_kind: str = "dev_synthetic",
     thresholds: PromotionThresholds | None = None,
+    thresholds_source: str = "hub_pinned",
+    trusted_hub_evaluated: bool = False,
+    holdout_authenticated: bool = False,
+    holdout_manifest_key_id: str | None = None,
+    holdout_bundle_sha256: str | None = None,
+    served_attestations_verified: bool = False,
     candidate_train_texts: Sequence[str] | None = None,
     evaluated_at: str | None = None,
     verdict_id: str | None = None,
-    holdout_bundle_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Score paired D vs B vs L results inside Scout and emit strict `vwd-eval-verdict/v1`.
-
-    Only `suite_kind == "holdout_sealed"` verdicts can be marked `promotion_eligible: true`.
-    """
+    """Score paired D vs B vs L results inside Scout and emit strict `vwd-eval-verdict/v1`."""
+    if mode not in VALID_MODES:
+        raise VerdictError("invalid_mode", f"mode must be one of {sorted(VALID_MODES)} (got {mode!r})")
     if not isinstance(suite_revision, str) or not suite_revision.strip():
         raise VerdictError("invalid_suite", "suite_revision must be a non-empty string")
     if suite_kind not in VALID_SUITE_KINDS:
@@ -664,7 +1123,18 @@ def score_paired_evaluation(
         raise VerdictError("empty_cases", "paired_cases must be non-empty")
 
     cand_clean = _validate_candidate_meta(candidate)
-    thr = thresholds or PromotionThresholds()
+    if mode == "holdout":
+        if thresholds is not None and compute_thresholds_sha384(thresholds) != HUB_PROMOTION_THRESHOLDS_SHA384:
+            raise VerdictError(
+                "untrusted_thresholds_override",
+                "caller-supplied thresholds override is forbidden in --mode holdout",
+            )
+        thr = HUB_PROMOTION_THRESHOLDS
+        thr_source = "hub_pinned"
+    else:
+        thr = thresholds or HUB_PROMOTION_THRESHOLDS
+        thr_source = thresholds_source if thresholds is not None else "hub_pinned"
+    thr_sha384 = compute_thresholds_sha384(thr)
 
     seen_case_ids: set[str] = set()
     families_all: set[str] = set()
@@ -954,14 +1424,25 @@ def score_paired_evaluation(
         verdict = "PASS"
         blocking_reasons = []
 
-    # Finding 4: non-holdout suites (dev_synthetic / calibration_handcrafted) are NEVER promotion-eligible!
+    # Independent evaluation boundary: promotion_eligible ONLY from trusted hub holdout evaluation!
     non_promotion_reasons: list[str] = []
+    if mode != "holdout":
+        non_promotion_reasons.append(f"mode_not_holdout:{mode}")
     if suite_kind != "holdout_sealed":
         non_promotion_reasons.append(f"suite_kind_not_holdout_sealed:{suite_kind}")
-    promotion_eligible = (verdict == "PASS") and (suite_kind == "holdout_sealed")
+    if not trusted_hub_evaluated:
+        non_promotion_reasons.append("not_trusted_hub_evaluated")
+    if not holdout_authenticated:
+        non_promotion_reasons.append("holdout_manifest_not_authenticated")
+    if thr_source != "hub_pinned":
+        non_promotion_reasons.append(f"thresholds_not_hub_pinned:{thr_source}")
+    if not served_attestations_verified:
+        non_promotion_reasons.append("served_attestations_not_verified")
+
+    promotion_eligible = (verdict == "PASS") and (len(non_promotion_reasons) == 0)
 
     ts = evaluated_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    vid = verdict_id or f"vwd_verd_{cand_clean['adapter_sha384'][:12]}_{suite_revision}"
+    vid = verdict_id or f"vwd_verd_{cand_clean['served_gguf_sha384'][:12]}_{suite_revision}"
 
     verdict_body: dict[str, Any] = {
         "schema_version": VERDICT_SCHEMA_VERSION,
@@ -972,6 +1453,17 @@ def score_paired_evaluation(
         "holdout_bundle_sha256": holdout_bundle_sha256,
         "policy_version": thr.policy_version,
         "candidate": cand_clean,
+        "evaluation_provenance": {
+            "mode": mode,
+            "trusted_hub_evaluated": bool(trusted_hub_evaluated),
+            "holdout_authenticated": bool(holdout_authenticated),
+            "holdout_manifest_key_id": holdout_manifest_key_id,
+            "holdout_bundle_sha256": holdout_bundle_sha256,
+            "thresholds_source": thr_source,
+            "thresholds_sha384": thr_sha384,
+            "scorer_sha384": SCORER_SHA384,
+            "served_attestations_verified": bool(served_attestations_verified),
+        },
         "thresholds": thr.to_dict(),
         "verdict": verdict,
         "promotion_eligible": promotion_eligible,
@@ -1069,24 +1561,34 @@ def score_paired_evaluation(
     return verdict_body
 
 
-def _sha256_file(path: str) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as stream:
-        for chunk in iter(lambda: stream.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
 def evaluate_sealed_holdout_bundle(
-    holdout_bundle_path: str,
     *,
+    holdout_bundle_path: str,
+    holdout_pubkey_path: str,
+    candidate_outputs_path: str,
     expected_bundle_sha256: str | None = None,
+    expected_holdout_key_id: str | None = None,
+    harmony_bin: str | None = None,
     thresholds_path: str | None = None,
 ) -> dict[str, Any]:
-    """Safely extract an external sealed `.tar.gz` holdout bundle (reusing `lfd_eval._safe_extract_bundle`)
-    and score it as `suite_kind="holdout_sealed"`."""
+    """Trusted hub `--mode holdout` evaluation:
+    1. Rejects any caller `--thresholds` override fail-closed!
+    2. Verifies hub-signed `holdout_manifest.envelope.json` inside `.tar.gz` against `--holdout-pubkey`.
+    3. Verifies exact SHA-384 of `holdout_cases.json` against the signed manifest.
+    4. Refuses pre-graded caller booleans and grades raw candidate outputs inside Scout!
+    5. Verifies live `X-Harmony-Model-Attestation` records on every candidate run!
+    """
+    if thresholds_path is not None:
+        raise VerdictError(
+            "untrusted_thresholds_override",
+            "caller-supplied --thresholds override is forbidden in --mode holdout",
+        )
     if not os.path.isfile(holdout_bundle_path):
         raise VerdictError("missing_holdout_bundle", f"holdout bundle not found: {holdout_bundle_path}")
+    if not os.path.isfile(holdout_pubkey_path):
+        raise VerdictError("missing_holdout_pubkey", f"holdout public key not found: {holdout_pubkey_path}")
+    if not os.path.isfile(candidate_outputs_path):
+        raise VerdictError("missing_candidate_outputs", f"candidate outputs file not found: {candidate_outputs_path}")
 
     actual_sha256 = _sha256_file(holdout_bundle_path)
     if expected_bundle_sha256 is not None:
@@ -1099,36 +1601,115 @@ def evaluate_sealed_holdout_bundle(
                 f"holdout bundle SHA-256 mismatch: expected {exp}, got {actual_sha256}",
             )
 
+    try:
+        with open(candidate_outputs_path, encoding="utf-8") as stream:
+            cand_outputs_doc = json.load(stream)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise VerdictError("invalid_candidate_outputs", f"cannot load candidate outputs: {exc}") from exc
+
+    if not isinstance(cand_outputs_doc, dict):
+        raise VerdictError("invalid_candidate_outputs", "candidate outputs must be a JSON object")
+    if "thresholds" in cand_outputs_doc:
+        raise VerdictError(
+            "untrusted_thresholds_override",
+            "candidate outputs may not supply thresholds in --mode holdout",
+        )
+
+    cand_clean = _validate_candidate_meta(cand_outputs_doc.get("candidate", {}))
+
     with tempfile.TemporaryDirectory(prefix="scout-vwd-holdout-") as tmp:
         try:
             lfd_eval._safe_extract_bundle(holdout_bundle_path, tmp)
         except lfd_eval.EvalError as exc:
             raise VerdictError(exc.code, exc.message) from exc
 
-        bundle_json = lfd_eval._discover_bundle_file(
-            tmp, ("paired_bundle.json", "vwd_bundle.json", "bundle.json")
-        )
-        if not bundle_json:
+        manifest_env_path = lfd_eval._discover_bundle_file(tmp, ("holdout_manifest.envelope.json",))
+        if not manifest_env_path:
             raise VerdictError(
-                "invalid_holdout_bundle",
-                "sealed holdout bundle must contain paired_bundle.json (or bundle.json)",
+                "missing_holdout_manifest_envelope",
+                "sealed holdout bundle MUST contain hub-signed holdout_manifest.envelope.json",
             )
-        return evaluate_bundle_file(
-            bundle_json,
-            thresholds_path=thresholds_path,
-            suite_kind_override="holdout_sealed",
+        try:
+            with open(manifest_env_path, encoding="utf-8") as stream:
+                manifest_env = json.load(stream)
+        except (OSError, json.JSONDecodeError) as exc:
+            raise VerdictError("invalid_holdout_manifest", f"cannot parse holdout_manifest.envelope.json: {exc}") from exc
+
+        ok_m, m_errs, manifest = verify_json_envelope(
+            manifest_env,
+            expected_payload_type=HOLDOUT_MANIFEST_PAYLOAD_TYPE,
+            public_key_pem_path=holdout_pubkey_path,
+            expected_key_id=expected_holdout_key_id,
+            harmony_bin=harmony_bin,
+        )
+        if not ok_m or manifest is None:
+            raise VerdictError(
+                "untrusted_holdout_manifest",
+                f"holdout manifest signature verification failed: {'; '.join(m_errs)}",
+            )
+
+        if manifest.get("schema_version") != HOLDOUT_MANIFEST_SCHEMA_VERSION:
+            raise VerdictError("invalid_holdout_manifest", f"unexpected holdout manifest schema: {manifest.get('schema_version')!r}")
+        if manifest.get("slot_id") != cand_clean["slot_id"]:
+            raise VerdictError(
+                "holdout_slot_mismatch",
+                f"holdout manifest slot_id {manifest.get('slot_id')!r} != candidate slot_id {cand_clean['slot_id']!r}",
+            )
+
+        cases_filename = str(manifest.get("cases_file", "holdout_cases.json"))
+        cases_path = lfd_eval._discover_bundle_file(tmp, (cases_filename,))
+        if not cases_path:
+            raise VerdictError("missing_holdout_cases", f"holdout cases file {cases_filename!r} not found in bundle")
+
+        actual_cases_sha384 = _sha384_file(cases_path)
+        if actual_cases_sha384 != manifest.get("cases_sha384"):
+            raise VerdictError(
+                "holdout_cases_digest_mismatch",
+                f"holdout_cases.json SHA-384 mismatch: expected {manifest.get('cases_sha384')!r}, got {actual_cases_sha384!r}",
+            )
+
+        with open(cases_path, encoding="utf-8") as stream:
+            holdout_cases_doc = json.load(stream)
+
+        paired_rows, graded_muts, graded_gens, graded_canaries, att_verified = _grade_holdout_from_raw_outputs(
+            holdout_cases_doc, cand_outputs_doc, cand_clean
+        )
+
+        return score_paired_evaluation(
+            suite_revision=str(manifest["suite_revision"]),
+            candidate=cand_clean,
+            paired_cases=paired_rows,
+            mutation_pairs=graded_muts,
+            general_items=graded_gens,
+            canary_items=graded_canaries,
+            operational=cand_outputs_doc.get("operational", {}),
+            mode="holdout",
+            suite_kind="holdout_sealed",
+            thresholds=None,
+            thresholds_source="hub_pinned",
+            trusted_hub_evaluated=True,
+            holdout_authenticated=True,
+            holdout_manifest_key_id=str(manifest_env.get("keyId", "")),
             holdout_bundle_sha256=actual_sha256,
+            served_attestations_verified=att_verified,
+            candidate_train_texts=cand_outputs_doc.get("candidate_train_texts"),
+            evaluated_at=cand_outputs_doc.get("evaluated_at"),
+            verdict_id=cand_outputs_doc.get("verdict_id"),
         )
 
 
 def evaluate_bundle_file(
     bundle_path: str,
     *,
+    mode: str = "dev",
     thresholds_path: str | None = None,
-    suite_kind_override: str | None = None,
-    holdout_bundle_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Load a private Scout paired-scoring JSON bundle and emit `vwd-eval-verdict/v1`."""
+    """Load a dev/calibration paired-scoring JSON bundle (NEVER promotion-eligible!)."""
+    if mode == "holdout":
+        raise VerdictError(
+            "holdout_requires_sealed_bundle",
+            "--mode holdout requires --holdout-bundle, --holdout-pubkey, and --candidate-outputs (raw --bundle is refused)",
+        )
     try:
         with open(bundle_path, encoding="utf-8") as stream:
             bundle = json.load(stream)
@@ -1138,7 +1719,8 @@ def evaluate_bundle_file(
     if not isinstance(bundle, dict):
         raise VerdictError("invalid_bundle", "evaluation bundle must be a JSON object")
 
-    thr = PromotionThresholds()
+    thr: PromotionThresholds | None = None
+    thr_source = "hub_pinned"
     if thresholds_path:
         try:
             with open(thresholds_path, encoding="utf-8") as stream:
@@ -1146,10 +1728,12 @@ def evaluate_bundle_file(
         except (OSError, json.JSONDecodeError) as exc:
             raise VerdictError("invalid_thresholds", f"cannot load thresholds: {exc}") from exc
         thr = PromotionThresholds.from_dict(thr_raw)
+        thr_source = "caller_override"
     elif isinstance(bundle.get("thresholds"), dict):
         thr = PromotionThresholds.from_dict(bundle["thresholds"])
+        thr_source = "caller_override"
 
-    suite_kind = suite_kind_override or str(bundle.get("suite_kind", "dev_synthetic"))
+    suite_kind = "calibration_handcrafted" if mode == "calibration" else str(bundle.get("suite_kind", "dev_synthetic"))
 
     return score_paired_evaluation(
         suite_revision=bundle.get("suite_revision", ""),
@@ -1159,12 +1743,16 @@ def evaluate_bundle_file(
         general_items=bundle.get("general_items", []),
         canary_items=bundle.get("canary_items", []),
         operational=bundle.get("operational", {}),
+        mode=mode,
         suite_kind=suite_kind,
         thresholds=thr,
+        thresholds_source=thr_source,
+        trusted_hub_evaluated=False,
+        holdout_authenticated=False,
+        served_attestations_verified=False,
         candidate_train_texts=bundle.get("candidate_train_texts"),
         evaluated_at=bundle.get("evaluated_at"),
         verdict_id=bundle.get("verdict_id"),
-        holdout_bundle_sha256=holdout_bundle_sha256 or bundle.get("holdout_bundle_sha256"),
     )
 
 
@@ -1173,10 +1761,13 @@ def _format_human_summary(verdict: dict[str, Any]) -> str:
     ov = m["overall_workflow_effectiveness"]
     un = m["unresolved_after_d_effectiveness"]
     ci = m["paired_l_vs_b_unresolved"]["bootstrap_ci_95"]
+    prov = verdict["evaluation_provenance"]
     lines = [
-        f"scout vwd-verdict [{verdict['verdict']}] (suite_kind={verdict['suite_kind']}, promotion_eligible={str(verdict['promotion_eligible']).lower()})",
+        f"scout vwd-verdict [{verdict['verdict']}] (mode={prov['mode']}, suite_kind={verdict['suite_kind']}, promotion_eligible={str(verdict['promotion_eligible']).lower()})",
         f"  slot / profile:    {verdict['candidate']['slot_id']} ({verdict['candidate']['profile_id']} @ scale {verdict['candidate']['serving_scale']})",
-        f"  suite_revision:    {verdict['suite_revision']} (policy {verdict['policy_version']})",
+        f"  served_gguf_sha:   {verdict['candidate']['served_gguf_sha384']}",
+        f"  suite_revision:    {verdict['suite_revision']} (policy {verdict['policy_version']}, thresholds={prov['thresholds_source']})",
+        f"  provenance:        hub_graded={prov['trusted_hub_evaluated']} holdout_auth={prov['holdout_authenticated']} att_verified={prov['served_attestations_verified']}",
         f"  overall (n={verdict['counts']['total_cases']}):   D={ov['d_success_rate']:.3f}  B1={ov['b_first_attempt_rate']:.3f}  L1={ov['l_first_attempt_rate']:.3f}",
         f"  unresolved (n={un['n_cases']}, fam={un['n_families']}): lift(L-B)={un['lift_l_minus_b_first_attempt']}  95% CI=[{ci['lower']}, {ci['upper']}]",
         f"  general delta:     {m['general_regression']['delta_l_minus_w0']}",
@@ -1195,15 +1786,19 @@ def _format_human_summary(verdict: dict[str, Any]) -> str:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="lfd vwd-verdict",
-        description="Score a private paired D/B/L evaluation bundle and emit/sign/verify vwd-eval-verdict/v1.",
+        description="Independent Scout VWD evaluator emitting hub-authenticated vwd-eval-verdict/v1.",
     )
-    parser.add_argument("--bundle", default=None, help="Path to private paired evaluation JSON bundle")
-    parser.add_argument("--holdout-bundle", default=None, help="Path to sealed external .tar.gz holdout bundle")
+    parser.add_argument("--mode", choices=["holdout", "calibration", "dev"], default=None)
+    parser.add_argument("--bundle", default=None, help="Dev/calibration JSON bundle (never promotion-eligible)")
+    parser.add_argument("--holdout-bundle", default=None, help="Hub-signed sealed .tar.gz holdout bundle")
+    parser.add_argument("--holdout-pubkey", default=None, help="Trusted hub ECDSA P-384 pubkey PEM for holdout manifest")
+    parser.add_argument("--expected-holdout-key-id", default=None, help="Expected Key-ID on holdout manifest")
+    parser.add_argument("--candidate-outputs", default=None, help="Raw candidate outputs + live attestations JSON (required in --mode holdout)")
     parser.add_argument("--expected-bundle-sha256", default=None, help="Expected 64-hex SHA-256 of --holdout-bundle")
-    parser.add_argument("--thresholds", default=None, help="Optional frozen PromotionThresholds JSON file")
+    parser.add_argument("--thresholds", default=None, help="Optional thresholds JSON (FORBIDDEN in --mode holdout!)")
     parser.add_argument("--out", default=None, help="Optional output path for vwd-eval-verdict/v1 JSON")
     parser.add_argument("--sign-key", default=None, help="ECDSA P-384 private key PEM to emit Harmony SignedEnvelope")
-    parser.add_argument("--key-id", default=None, help="Optional Harmony Key-ID override for signing")
+    parser.add_argument("--key-id", default=None, help="Optional Harmony Key-ID override for verdict signing")
     parser.add_argument("--harmony-bin", default=None, help="Optional harmony CLI binary path for crypto sign/verify")
     parser.add_argument("--out-envelope", default=None, help="Output path for Harmony SignedEnvelope JSON")
     parser.add_argument("--verify-envelope", default=None, help="Verify an existing Harmony SignedEnvelope JSON file")
@@ -1217,7 +1812,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    # Standalone SignedEnvelope verification mode
     if args.verify_envelope:
         if not args.pubkey:
             print(json.dumps({"error": "--verify-envelope requires --pubkey", "code": "invalid_arguments"}), file=sys.stderr)
@@ -1234,26 +1828,37 @@ def main(argv: Sequence[str] | None = None) -> int:
             expected_key_id=args.expected_key_id,
             harmony_bin=args.harmony_bin,
         )
-        result = {"verified": ok, "errors": errs, "verdict": payload["verdict"] if payload else None, "promotion_eligible": payload["promotion_eligible"] if payload else False}
+        result = {
+            "verified": ok,
+            "errors": errs,
+            "verdict": payload["verdict"] if payload else None,
+            "promotion_eligible": payload["promotion_eligible"] if payload else False,
+        }
         print(json.dumps(result, separators=(",", ":")))
         return 0 if ok else 1
 
-    if bool(args.bundle) == bool(args.holdout_bundle):
-        print(
-            json.dumps({"error": "specify exactly one of --bundle or --holdout-bundle", "code": "invalid_arguments"}),
-            file=sys.stderr,
-        )
-        return 2
+    mode = args.mode or ("holdout" if args.holdout_bundle else "dev")
 
     try:
-        if args.holdout_bundle:
+        if mode == "holdout":
+            if not args.holdout_bundle or not args.holdout_pubkey or not args.candidate_outputs:
+                raise VerdictError(
+                    "invalid_arguments",
+                    "--mode holdout requires --holdout-bundle, --holdout-pubkey, and --candidate-outputs",
+                )
             verdict = evaluate_sealed_holdout_bundle(
-                args.holdout_bundle,
+                holdout_bundle_path=args.holdout_bundle,
+                holdout_pubkey_path=args.holdout_pubkey,
+                candidate_outputs_path=args.candidate_outputs,
                 expected_bundle_sha256=args.expected_bundle_sha256,
+                expected_holdout_key_id=args.expected_holdout_key_id,
+                harmony_bin=args.harmony_bin,
                 thresholds_path=args.thresholds,
             )
         else:
-            verdict = evaluate_bundle_file(args.bundle, thresholds_path=args.thresholds)
+            if not args.bundle:
+                raise VerdictError("invalid_arguments", f"--mode {mode} requires --bundle")
+            verdict = evaluate_bundle_file(args.bundle, mode=mode, thresholds_path=args.thresholds)
 
         envelope: dict[str, Any] | None = None
         if args.sign_key:
