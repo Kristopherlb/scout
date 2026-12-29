@@ -564,6 +564,25 @@ class TestF03CompleteLatencyAndSpend(unittest.TestCase):
             self.assertEqual(prd["arms"]["prd"]["tokens"]["eligible_total"], 16000)
             self.assertAlmostEqual(prd["study_totals"]["actual_study_cost_usd"], 0.21)
 
+            # Live-discovered regression: rehearsal grader event must NOT be double-counted with verdict.grader_cost_usd
+            reh_dedup = summarize_study_accounting([{
+                "attempt_id": "reh-1",
+                "arm": "a1",
+                "case_id": "c1",
+                "eligible": False,
+                "is_rehearsal": True,
+                "elapsed_ms": 20.0,
+                "verdict": {"passed": True, "grader_cost_usd": 0.01},
+                "events": [
+                    {"event_id": "r-p", "span_id": "rs-1", "category": "rehearsal", "phase": "inference", "start_ms": 0.0, "end_ms": 15.0,
+                     "usage": {"input_tokens": 300, "output_tokens": 80}, "cost": {"invoice_actual": 0.005}},
+                    {"event_id": "r-g", "span_id": "rs-2", "category": "rehearsal", "phase": "grader", "start_ms": 15.0, "end_ms": 20.0,
+                     "usage": {"status": "unavailable"}, "cost": {"invoice_actual": 0.01}},
+                ],
+            }])
+            self.assertAlmostEqual(reh_dedup["study_totals"]["rehearsal_cost_usd"], 0.015, places=6)
+            self.assertAlmostEqual(reh_dedup["study_totals"]["actual_study_cost_usd"], 0.015, places=6)
+
 
 class TestF04CounterbalancedSchedules(unittest.TestCase):
     def test_f04_counterbalanced_two_and_three_arms_and_resume_preserves_order(self):
