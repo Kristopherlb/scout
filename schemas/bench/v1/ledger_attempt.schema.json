@@ -1,0 +1,22 @@
+{
+  "$id": "https://scout.local/schemas/bench/v1/ledger_attempt.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "schema_version": {
+      "const": "scout.attempt/v1"
+    }
+  },
+  "required": [
+    "schema_version",
+    "run_id",
+    "attempt_id",
+    "arm",
+    "case_id",
+    "status",
+    "eligible",
+    "usage",
+    "verdict"
+  ],
+  "title": "Scout Benchmark Attempt Ledger Record (v1)",
+  "type": "object"
+}

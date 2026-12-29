@@ -1,0 +1,57 @@
+{
+  "$id": "https://scout.local/schemas/bench/v1/env_request.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "connectivity": {
+      "required": [
+        "mode"
+      ],
+      "type": "object"
+    },
+    "isolation_profile": {
+      "enum": [
+        "local",
+        "protected"
+      ],
+      "type": "string"
+    },
+    "limits": {
+      "required": [
+        "cpu",
+        "memory_mb",
+        "disk_mb",
+        "pids"
+      ],
+      "type": "object"
+    },
+    "ownership": {
+      "required": [
+        "run_id",
+        "owner",
+        "ttl_seconds",
+        "created_at"
+      ],
+      "type": "object"
+    },
+    "resources": {
+      "minItems": 1,
+      "type": "array"
+    },
+    "schema_version": {
+      "const": "scout.env-request/v1"
+    }
+  },
+  "required": [
+    "schema_version",
+    "request_id",
+    "idempotency_key",
+    "isolation_profile",
+    "connectivity",
+    "limits",
+    "ownership",
+    "resources"
+  ],
+  "title": "Scout Neutral Environment Request (v1)",
+  "type": "object"
+}
