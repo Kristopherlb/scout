@@ -41,6 +41,8 @@ ALLOWED_EXECUTOR_KINDS = frozenset({"deterministic", "cli_harness"})
 ALLOWED_CACHE_PROFILES = frozenset({"fresh", "warmed"})
 ALLOWED_GRADER_TYPES = frozenset({"builtin_assertions", "external_command"})
 ALLOWED_PROVIDER_IDS = frozenset({"local", "plan-only-graph"})
+ALLOWED_SCHEDULE_STRATEGIES = frozenset({"fixed", "randomized", "counterbalanced"})
+ALLOWED_OUTPUT_PARSERS = frozenset({"none", "codex_jsonl"})
 
 
 def _req_dict(obj: Any, field: str) -> dict[str, Any]:
@@ -372,6 +374,9 @@ def validate_experiment_config(doc: Any) -> dict[str, Any]:
             "repeats",
             "sequential",
             "randomize_order",
+            "schedule_strategy",
+            "directed_cases",
+            "linked_parent_run_id",
             "rehearse_before_run",
             "calibrate_before_run",
             "budgets",
@@ -418,6 +423,21 @@ def validate_experiment_config(doc: Any) -> dict[str, Any]:
         prov = _req_str(root["provider"], "$.provider")
         if prov not in ALLOWED_PROVIDER_IDS:
             raise BenchError("invalid_value", "$.provider", f"unsupported provider {prov!r}", f"Use one of: {', '.join(sorted(ALLOWED_PROVIDER_IDS))}.")
+    if "schedule_strategy" in root and root["schedule_strategy"] is not None:
+        strat = _req_str(root["schedule_strategy"], "$.schedule_strategy")
+        if strat not in ALLOWED_SCHEDULE_STRATEGIES:
+            raise BenchError(
+                "invalid_value",
+                "$.schedule_strategy",
+                f"unsupported schedule_strategy {strat!r}",
+                f"Use one of: {', '.join(sorted(ALLOWED_SCHEDULE_STRATEGIES))}.",
+            )
+    if "directed_cases" in root and root["directed_cases"] is not None:
+        dc = _req_list(root["directed_cases"], "$.directed_cases")
+        for i, item in enumerate(dc):
+            _req_str(item, f"$.directed_cases[{i}]")
+    if "linked_parent_run_id" in root and root["linked_parent_run_id"] is not None:
+        _req_str(root["linked_parent_run_id"], "$.linked_parent_run_id")
 
     arms = _req_list(root["arms"], "$.arms", min_len=1)
     arm_names: set[str] = set()
@@ -430,14 +450,19 @@ def validate_experiment_config(doc: Any) -> dict[str, Any]:
             optional=(
                 "cache_profile",
                 "tool_grants",
+                "required_tools",
+                "rehearsal_command",
                 "model_id",
                 "effort",
                 "parameters",
                 "budget_seconds",
                 "max_retries",
+                "retry_backoff_seconds",
                 "env_allowlist",
                 "network_egress",
                 "usage_mode",
+                "require_metering",
+                "allow_retrospective_cost_estimate",
             ),
         )
         aname = _req_str(aobj["name"], f"$.arms[{i}].name")
@@ -445,7 +470,22 @@ def validate_experiment_config(doc: Any) -> dict[str, Any]:
             raise BenchError("duplicate_id", f"$.arms[{i}].name", f"duplicate arm name {aname!r}", "Give each experimental arm a unique name.")
         arm_names.add(aname)
         ex = _req_dict(aobj["executor"], f"$.arms[{i}].executor")
-        _check_keys(ex, f"$.arms[{i}].executor", required=("kind", "command"), optional=("timeout_seconds", "sandbox", "usage_file", "pricing_key", "authorized_paid", "max_cost_usd"))
+        _check_keys(
+            ex,
+            f"$.arms[{i}].executor",
+            required=("kind", "command"),
+            optional=(
+                "timeout_seconds",
+                "sandbox",
+                "usage_file",
+                "pricing_key",
+                "authorized_paid",
+                "max_cost_usd",
+                "output_parser",
+                "allow_retrospective_cost_estimate",
+                "codex_home_mode",
+            ),
+        )
         ekind = _req_str(ex["kind"], f"$.arms[{i}].executor.kind")
         if ekind not in ALLOWED_EXECUTOR_KINDS:
             raise BenchError("invalid_value", f"$.arms[{i}].executor.kind", f"unsupported executor kind {ekind!r}", f"Use one of: {', '.join(sorted(ALLOWED_EXECUTOR_KINDS))}.")
@@ -454,12 +494,26 @@ def validate_experiment_config(doc: Any) -> dict[str, Any]:
             _req_str(tok, f"$.arms[{i}].executor.command[{j}]")
         if "timeout_seconds" in ex:
             _req_num(ex["timeout_seconds"], f"$.arms[{i}].executor.timeout_seconds", minimum=0.1)
+        if "output_parser" in ex and ex["output_parser"] is not None:
+            op = _req_str(ex["output_parser"], f"$.arms[{i}].executor.output_parser")
+            if op not in ALLOWED_OUTPUT_PARSERS:
+                raise BenchError("invalid_value", f"$.arms[{i}].executor.output_parser", f"unsupported output_parser {op!r}", f"Use one of: {', '.join(sorted(ALLOWED_OUTPUT_PARSERS))}.")
         if "cache_profile" in aobj:
             cp = _req_str(aobj["cache_profile"], f"$.arms[{i}].cache_profile")
             if cp not in ALLOWED_CACHE_PROFILES:
                 raise BenchError("invalid_value", f"$.arms[{i}].cache_profile", f"unsupported cache_profile {cp!r}", "Use 'fresh' or 'warmed'.")
         if "max_retries" in aobj:
             _req_int(aobj["max_retries"], f"$.arms[{i}].max_retries", minimum=0, maximum=10)
+        if "retry_backoff_seconds" in aobj and aobj["retry_backoff_seconds"] is not None:
+            _req_num(aobj["retry_backoff_seconds"], f"$.arms[{i}].retry_backoff_seconds", minimum=0.0)
+        if "required_tools" in aobj and aobj["required_tools"] is not None:
+            rt = _req_list(aobj["required_tools"], f"$.arms[{i}].required_tools")
+            for j, tok in enumerate(rt):
+                _req_str(tok, f"$.arms[{i}].required_tools[{j}]")
+        if "rehearsal_command" in aobj and aobj["rehearsal_command"] is not None:
+            rc = _req_list(aobj["rehearsal_command"], f"$.arms[{i}].rehearsal_command", min_len=1)
+            for j, tok in enumerate(rc):
+                _req_str(tok, f"$.arms[{i}].rehearsal_command[{j}]")
 
     if "baseline_arm" in root and root["baseline_arm"] is not None:
         base = _req_str(root["baseline_arm"], "$.baseline_arm")
@@ -472,14 +526,27 @@ def validate_experiment_config(doc: Any) -> dict[str, Any]:
             b,
             "$.budgets",
             required=(),
-            optional=("max_cost_usd", "max_tokens", "max_attempts", "max_calls", "max_wall_seconds", "max_memory_mb", "estimated_cost_usd_range"),
+            optional=(
+                "max_cost_usd",
+                "rehearsal_max_cost_usd",
+                "hard_cost_cap",
+                "max_tokens",
+                "max_attempts",
+                "max_dispatches",
+                "max_calls",
+                "max_wall_seconds",
+                "max_memory_mb",
+                "estimated_cost_usd_range",
+            ),
         )
-        for key in ("max_cost_usd", "max_wall_seconds"):
+        for key in ("max_cost_usd", "rehearsal_max_cost_usd", "max_wall_seconds"):
             if key in b and b[key] is not None:
                 _req_num(b[key], f"$.budgets.{key}", minimum=0.0)
-        for key in ("max_tokens", "max_attempts", "max_calls", "max_memory_mb"):
+        for key in ("max_tokens", "max_attempts", "max_dispatches", "max_calls", "max_memory_mb"):
             if key in b and b[key] is not None:
                 _req_int(b[key], f"$.budgets.{key}", minimum=1)
+        if "hard_cost_cap" in b and b["hard_cost_cap"] is not None:
+            _req_bool(b["hard_cost_cap"], "$.budgets.hard_cost_cap")
 
     return root
 

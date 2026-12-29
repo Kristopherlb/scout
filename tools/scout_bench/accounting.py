@@ -1017,41 +1017,72 @@ def evaluate_budget_guard(
     observed_calls: int,
     observed_wall_seconds: float,
     pricing_known: bool,
+    observed_dispatches: int = 0,
+    unknown_cost_dispatches: int = 0,
+    scope: str = "study",
+    require_enforceable_cost: bool = False,
 ) -> dict[str, Any]:
-    """Check pre-dispatch budgets; halt cleanly and note unguaranteed dollar caps."""
+    """Check pre-dispatch budgets; halt cleanly and distinguish enforceable vs retrospective caps."""
     budgets = budgets or {}
     breached: list[str] = []
     warnings: list[str] = []
 
     max_cost = budgets.get("max_cost_usd")
+    if scope == "rehearsal" and budgets.get("rehearsal_max_cost_usd") is not None:
+        reh_cap = float(budgets["rehearsal_max_cost_usd"])
+        max_cost = reh_cap if max_cost is None else min(float(max_cost), reh_cap)
+
+    hard_cost_cap = bool(budgets.get("hard_cost_cap", False) or require_enforceable_cost)
     if max_cost is not None:
-        if not pricing_known:
-            warnings.append(
-                "Pricing is unavailable for one or more arms; a hard dollar cap "
-                "cannot be guaranteed. Enforcing attempt, call, and time budgets."
-            )
-        elif observed_cost_usd is not None and observed_cost_usd >= float(max_cost):
-            breached.append(f"max_cost_usd reached ({observed_cost_usd:.6f} >= {float(max_cost):.6f})")
+        cap_val = float(max_cost)
+        if cap_val <= 0.0:
+            breached.append(f"max_cost_usd exhausted ({observed_cost_usd or 0.0:.6f} >= {cap_val:.6f})")
+        elif not pricing_known or unknown_cost_dispatches > 0:
+            if hard_cost_cap:
+                breached.append(
+                    "unenforceable_cost_cap: unknown pricing/usage cannot guarantee max_cost_usd"
+                )
+            else:
+                warnings.append(
+                    "Pricing is unavailable for one or more arms; a hard dollar cap "
+                    "cannot be guaranteed. Enforcing attempt, call, and time budgets."
+                )
+        if observed_cost_usd is not None and observed_cost_usd >= cap_val and cap_val > 0.0:
+            breached.append(f"max_cost_usd reached ({observed_cost_usd:.6f} >= {cap_val:.6f})")
+    elif require_enforceable_cost:
+        breached.append("unenforceable_cost_cap: max_cost_usd is required for billable dispatch")
 
     max_tokens = budgets.get("max_tokens")
     if max_tokens is not None and observed_tokens is not None and observed_tokens >= int(max_tokens):
         breached.append(f"max_tokens reached ({observed_tokens} >= {int(max_tokens)})")
 
     max_attempts = budgets.get("max_attempts")
-    if max_attempts is not None and observed_attempts >= int(max_attempts):
+    if scope != "rehearsal" and max_attempts is not None and observed_attempts >= int(max_attempts):
         breached.append(f"max_attempts reached ({observed_attempts} >= {int(max_attempts)})")
+
+    max_dispatches = budgets.get("max_dispatches")
+    if max_dispatches is not None and observed_dispatches >= int(max_dispatches):
+        breached.append(f"max_dispatches reached ({observed_dispatches} >= {int(max_dispatches)})")
 
     max_calls = budgets.get("max_calls")
     if max_calls is not None and observed_calls >= int(max_calls):
         breached.append(f"max_calls reached ({observed_calls} >= {int(max_calls)})")
 
     max_wall = budgets.get("max_wall_seconds")
-    if max_wall is not None and observed_wall_seconds >= float(max_wall):
-        breached.append(f"max_wall_seconds reached ({observed_wall_seconds:.3f} >= {float(max_wall):.3f})")
+    remaining_wall_seconds: float | None = None
+    if max_wall is not None:
+        remaining_wall_seconds = max(0.0, round(float(max_wall) - float(observed_wall_seconds), 6))
+        if observed_wall_seconds >= float(max_wall):
+            breached.append(f"max_wall_seconds reached ({observed_wall_seconds:.3f} >= {float(max_wall):.3f})")
 
+    enforceable_ceiling = bool(
+        max_cost is not None and pricing_known and unknown_cost_dispatches == 0
+    )
     return {
         "allow_dispatch": len(breached) == 0,
         "breached": breached,
         "warnings": warnings,
-        "hard_dollar_cap_guaranteed": bool(max_cost is not None and pricing_known),
+        "hard_dollar_cap_guaranteed": enforceable_ceiling,
+        "cost_enforcement_mode": "enforceable_ceiling" if enforceable_ceiling else "retrospective_estimate",
+        "remaining_wall_seconds": remaining_wall_seconds,
     }
