@@ -4,7 +4,6 @@
 import json
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
 import threading
@@ -18,10 +17,8 @@ if TOOLS_DIR not in sys.path:
 
 from scout_bench.bundle import pack_bundle, verify_bundle  # noqa: E402
 from scout_bench.engine import (  # noqa: E402
-    calibrate_suite,
     clean_run,
     conform_suite,
-    generate_cases,
     report_run,
     resume_run,
     run_experiment,

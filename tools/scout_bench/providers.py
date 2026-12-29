@@ -23,15 +23,14 @@ import json
 import os
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from collections.abc import Sequence
+from typing import Any
 
 from . import ENV_PLAN_SCHEMA_VERSION
 from .errors import BenchError
-from .isolation import mark_private_directory
 from .schemas import validate_env_request
 
 _LOCAL_SERVICE_SERVER_CODE = """
@@ -78,10 +77,10 @@ def _parse_iso_utc(ts: str) -> float:
     return dt.timestamp()
 
 
-def _topo_sort_resources(resources: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _topo_sort_resources(resources: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
     by_id = {r["id"]: r for r in resources}
     visited: set[str] = set()
-    ordered: List[Dict[str, Any]] = []
+    ordered: list[dict[str, Any]] = []
 
     def visit(rid: str) -> None:
         if rid in visited:
@@ -114,7 +113,7 @@ def _tree_digest(path: str) -> str:
     return digest.hexdigest()
 
 
-def _verify_plan_fingerprint(plan: Dict[str, Any], expected_provider_id: str) -> None:
+def _verify_plan_fingerprint(plan: dict[str, Any], expected_provider_id: str) -> None:
     if not isinstance(plan, dict) or plan.get("schema_version") != ENV_PLAN_SCHEMA_VERSION:
         raise BenchError(
             "invalid_plan",
@@ -148,7 +147,7 @@ def _verify_plan_fingerprint(plan: Dict[str, Any], expected_provider_id: str) ->
         )
 
 
-def _check_lease_not_expired(ownership: Dict[str, Any], now_epoch: Optional[float] = None) -> float:
+def _check_lease_not_expired(ownership: dict[str, Any], now_epoch: float | None = None) -> float:
     created_epoch = _parse_iso_utc(ownership["created_at"])
     expires_epoch = created_epoch + int(ownership["ttl_seconds"])
     now = time.time() if now_epoch is None else float(now_epoch)
@@ -219,12 +218,12 @@ class LocalProvider:
 
     def __init__(self, *, qualified_protected_host: bool = False) -> None:
         self.qualified_protected_host = qualified_protected_host
-        self._procs: Dict[int, subprocess.Popen[bytes]] = {}
+        self._procs: dict[int, subprocess.Popen[bytes]] = {}
 
-    def plan(self, request: Dict[str, Any]) -> Dict[str, Any]:
+    def plan(self, request: dict[str, Any]) -> dict[str, Any]:
         req = validate_env_request(request)
         ordered = _topo_sort_resources(req["resources"])
-        unresolved: List[Dict[str, str]] = []
+        unresolved: list[dict[str, str]] = []
         if req["isolation_profile"] == "protected" and not self.qualified_protected_host:
             unresolved.append({
                 "capability": "protected_isolation_boundary",
@@ -237,8 +236,8 @@ class LocalProvider:
                     "reason": f"local provider does not support capability {cap!r}",
                 })
 
-        planned_resources: List[Dict[str, Any]] = []
-        side_effects: List[str] = []
+        planned_resources: list[dict[str, Any]] = []
+        side_effects: list[str] = []
         for res in ordered:
             role = res["role"]
             rid = res["id"]
@@ -270,7 +269,7 @@ class LocalProvider:
                 })
                 side_effects.append(f"create isolated workload directory and bindings.json for {rid}")
 
-        plan_body: Dict[str, Any] = {
+        plan_body: dict[str, Any] = {
             "schema_version": ENV_PLAN_SCHEMA_VERSION,
             "provider_id": self.provider_id,
             "mode": "local_realize",
@@ -301,13 +300,13 @@ class LocalProvider:
 
     def apply(
         self,
-        plan: Dict[str, Any],
+        plan: dict[str, Any],
         *,
         state_root: str,
-        source_base_dir: Optional[str] = None,
-        now_epoch: Optional[float] = None,
-        fail_after_resource: Optional[str] = None,
-    ) -> Dict[str, Any]:
+        source_base_dir: str | None = None,
+        now_epoch: float | None = None,
+        fail_after_resource: str | None = None,
+    ) -> dict[str, Any]:
         _verify_plan_fingerprint(plan, self.provider_id)
         if plan.get("unresolved_capabilities"):
             caps = ", ".join(c["capability"] for c in plan["unresolved_capabilities"])
@@ -343,10 +342,10 @@ class LocalProvider:
 
         os.makedirs(lease_dir, mode=0o700, exist_ok=True)
         owner_token = canonical_sha256({"lease_id": lease_id, "run_id": req["ownership"]["run_id"]})[:24]
-        realized: Dict[str, Dict[str, Any]] = {}
-        owned_pids: List[Dict[str, Any]] = []
-        spawned_procs: List[subprocess.Popen[bytes]] = []
-        owned_paths: List[str] = [lease_dir]
+        realized: dict[str, dict[str, Any]] = {}
+        owned_pids: list[dict[str, Any]] = []
+        spawned_procs: list[subprocess.Popen[bytes]] = []
+        owned_paths: list[str] = [lease_dir]
 
         ordered = _topo_sort_resources(req["resources"])
         try:
@@ -461,7 +460,7 @@ class LocalProvider:
                 elif role == "workload":
                     wl_dir = os.path.join(lease_dir, "workloads", rid)
                     os.makedirs(wl_dir, mode=0o700, exist_ok=True)
-                    bindings: Dict[str, Any] = {}
+                    bindings: dict[str, Any] = {}
                     for dep_id in res.get("depends_on") or ():
                         dep_info = realized[dep_id]
                         if dep_info["role"] == "dataset":
@@ -542,9 +541,9 @@ class LocalProvider:
             stream.write("\n")
         return lease
 
-    def check_readiness(self, lease: Dict[str, Any], *, now_epoch: Optional[float] = None) -> Dict[str, Any]:
+    def check_readiness(self, lease: dict[str, Any], *, now_epoch: float | None = None) -> dict[str, Any]:
         _check_lease_not_expired(lease["ownership"], now_epoch=now_epoch)
-        observations: List[Dict[str, Any]] = []
+        observations: list[dict[str, Any]] = []
         all_ready = True
         for rid, info in sorted(lease["resources"].items()):
             role = info["role"]
@@ -585,9 +584,9 @@ class LocalProvider:
                 all_ready = all_ready and ok
         return {"ready": all_ready, "observations": observations}
 
-    def reset(self, lease: Dict[str, Any]) -> Dict[str, Any]:
+    def reset(self, lease: dict[str, Any]) -> dict[str, Any]:
         """Reset workload directories back to their initial snapshot digests."""
-        digests: Dict[str, str] = {}
+        digests: dict[str, str] = {}
         for rid, info in sorted(lease["resources"].items()):
             if info["role"] != "workload":
                 continue
@@ -600,7 +599,7 @@ class LocalProvider:
             digests[rid] = _tree_digest(wl_dir)
         return {"lease_id": lease["lease_id"], "reset_state_digests": digests}
 
-    def destroy(self, lease: Dict[str, Any], *, dry_run: bool = False) -> Dict[str, Any]:
+    def destroy(self, lease: dict[str, Any], *, dry_run: bool = False) -> dict[str, Any]:
         """Idempotently destroy ONLY resources owned by this lease."""
         pids = lease.get("owned_pids") or []
         paths = lease.get("owned_paths") or []
@@ -614,8 +613,8 @@ class LocalProvider:
                 "status": "preview",
             }
 
-        stopped: List[int] = []
-        residuals: List[Dict[str, Any]] = []
+        stopped: list[int] = []
+        residuals: list[dict[str, Any]] = []
         for entry in pids:
             pid = int(entry["pid"])
             proc = self._procs.pop(pid, None)
@@ -629,7 +628,7 @@ class LocalProvider:
             else:
                 residuals.append({"kind": "pid", "value": pid, "reason": "process survived SIGKILL"})
 
-        removed: List[str] = []
+        removed: list[str] = []
         for path in paths:
             if not os.path.exists(path):
                 continue
@@ -675,16 +674,16 @@ class PlanOnlyGraphAdapter:
 
     provider_id = "plan-only-graph"
 
-    def plan(self, request: Dict[str, Any]) -> Dict[str, Any]:
+    def plan(self, request: dict[str, Any]) -> dict[str, Any]:
         req = validate_env_request(request)
         ordered = _topo_sort_resources(req["resources"])
 
-        graph_nodes: List[Dict[str, Any]] = []
-        bindings: List[Dict[str, Any]] = []
-        intents: List[Dict[str, Any]] = []
-        policy_checks: List[Dict[str, Any]] = []
-        unresolved: List[Dict[str, str]] = []
-        planned_resources: List[Dict[str, Any]] = []
+        graph_nodes: list[dict[str, Any]] = []
+        bindings: list[dict[str, Any]] = []
+        intents: list[dict[str, Any]] = []
+        policy_checks: list[dict[str, Any]] = []
+        unresolved: list[dict[str, str]] = []
+        planned_resources: list[dict[str, Any]] = []
 
         if req["isolation_profile"] == "protected":
             unresolved.append({
@@ -767,7 +766,7 @@ class PlanOnlyGraphAdapter:
             "created_at": req["ownership"]["created_at"],
         }
 
-        plan_body: Dict[str, Any] = {
+        plan_body: dict[str, Any] = {
             "schema_version": ENV_PLAN_SCHEMA_VERSION,
             "provider_id": self.provider_id,
             "mode": "plan_only",
@@ -801,7 +800,7 @@ class PlanOnlyGraphAdapter:
         plan_body["plan_fingerprint"] = canonical_sha256(plan_body)
         return plan_body
 
-    def apply(self, plan: Dict[str, Any], *, now_epoch: Optional[float] = None, **_kwargs: Any) -> Dict[str, Any]:
+    def apply(self, plan: dict[str, Any], *, now_epoch: float | None = None, **_kwargs: Any) -> dict[str, Any]:
         _verify_plan_fingerprint(plan, self.provider_id)
         _check_lease_not_expired(plan["request"]["ownership"], now_epoch=now_epoch)
         if plan["request"]["isolation_profile"] == "protected":
@@ -821,7 +820,7 @@ class PlanOnlyGraphAdapter:
             details={"actual_infrastructure": False, "supported_operations": ["plan"]},
         )
 
-    def destroy(self, lease: Dict[str, Any], *, dry_run: bool = False) -> Dict[str, Any]:
+    def destroy(self, lease: dict[str, Any], *, dry_run: bool = False) -> dict[str, Any]:
         raise BenchError(
             "unsupported_operation",
             "provider.destroy",

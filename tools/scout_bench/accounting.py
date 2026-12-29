@@ -18,7 +18,8 @@ from __future__ import annotations
 
 import math
 import random
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from collections.abc import Sequence
+from typing import Any
 
 METRIC_STATUSES = frozenset({"measured", "derived", "estimated", "unavailable"})
 SPEND_CATEGORIES = frozenset({"participant", "setup", "rehearsal", "grading", "training"})
@@ -42,12 +43,12 @@ def metric(
     units: str,
     source: str,
     status: str,
-    note: Optional[str] = None,
-) -> Dict[str, Any]:
+    note: str | None = None,
+) -> dict[str, Any]:
     """Attach required provenance (`source`, `units`, `status`) to any metric."""
     if status not in METRIC_STATUSES:
         raise ValueError(f"invalid metric status: {status!r}")
-    out: Dict[str, Any] = {
+    out: dict[str, Any] = {
         "value": None if status == "unavailable" else value,
         "units": units,
         "source": source,
@@ -58,7 +59,7 @@ def metric(
     return out
 
 
-def merge_intervals(intervals: Sequence[Tuple[float, float]]) -> float:
+def merge_intervals(intervals: Sequence[tuple[float, float]]) -> float:
     """Compute wall-clock union duration of possibly overlapping [start, end] spans."""
     cleaned = sorted((float(s), float(e)) for s, e in intervals if e >= s)
     if not cleaned:
@@ -75,7 +76,7 @@ def merge_intervals(intervals: Sequence[Tuple[float, float]]) -> float:
     return round(total, 6)
 
 
-def normalize_token_usage(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+def normalize_token_usage(raw: dict[str, Any] | None) -> dict[str, Any]:
     """Normalize provider token counts without double-counting cache or reasoning.
 
     Preserves `raw_counts`. Missing usage returns `status: "unavailable"` with
@@ -105,7 +106,7 @@ def normalize_token_usage(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     in_mode = str(raw.get("input_accounting_mode") or "inclusive")
     out_mode = str(raw.get("output_accounting_mode") or "inclusive")
 
-    def _opt_int(key: str) -> Optional[int]:
+    def _opt_int(key: str) -> int | None:
         v = raw.get(key)
         if v is None or isinstance(v, bool):
             return None
@@ -190,13 +191,13 @@ def normalize_token_usage(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 def price_usage(
-    normalized_tokens: Dict[str, Any],
+    normalized_tokens: dict[str, Any],
     *,
-    cost_record: Optional[Dict[str, Any]] = None,
-    pricing_entry: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
+    cost_record: dict[str, Any] | None = None,
+    pricing_entry: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Compute monetary spend by channel without summing alternative pricing bases."""
-    channels: Dict[str, Optional[float]] = {ch: None for ch in COST_CHANNELS}
+    channels: dict[str, float | None] = {ch: None for ch in COST_CHANNELS}
     fixed_tool_usd = 0.0
     if isinstance(cost_record, dict):
         if cost_record.get("fixed_tool_usd") is not None:
@@ -245,8 +246,8 @@ def price_usage(
         channels["published_rate_equivalent"] = round(derived, 8)
 
     # Select canonical primary monetary value WITHOUT summing alternative channels.
-    primary_channel: Optional[str] = None
-    primary_usd: Optional[float] = None
+    primary_channel: str | None = None
+    primary_usd: float | None = None
     status = "unavailable"
     for ch, st in (
         ("invoice_actual", "measured"),
@@ -271,10 +272,10 @@ def price_usage(
 
 
 def reconcile_event_tree(
-    events: Sequence[Dict[str, Any]],
+    events: Sequence[dict[str, Any]],
     *,
-    pricing_snapshot: Optional[Dict[str, Dict[str, Any]]] = None,
-) -> Dict[str, Any]:
+    pricing_snapshot: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Deduplicate streamed events and aggregate ONLY leaf billable spans.
 
     Rules enforced:
@@ -290,8 +291,8 @@ def reconcile_event_tree(
     pricing_snapshot = pricing_snapshot or {}
 
     # Step 1: Deduplicate by event_id while preserving order of last update
-    deduped_by_id: Dict[str, Dict[str, Any]] = {}
-    anonymous: List[Dict[str, Any]] = []
+    deduped_by_id: dict[str, dict[str, Any]] = {}
+    anonymous: list[dict[str, Any]] = []
     duplicate_count = 0
     for ev in events:
         if not isinstance(ev, dict):
@@ -312,7 +313,7 @@ def reconcile_event_tree(
         if isinstance(ev.get("parent_span_id"), str) and ev.get("parent_span_id")
     }
 
-    leaf_events: List[Dict[str, Any]] = []
+    leaf_events: list[dict[str, Any]] = []
     skipped_aggregates = 0
     for ev in unique_events:
         sid = ev.get("span_id")
@@ -338,21 +339,21 @@ def reconcile_event_tree(
     cost_sum = 0.0
     cost_known_calls = 0
     cost_unknown_calls = 0
-    cost_channels_sum: Dict[str, float] = {}
+    cost_channels_sum: dict[str, float] = {}
 
-    intervals: List[Tuple[float, float]] = []
+    intervals: list[tuple[float, float]] = []
     accumulated_ms = 0.0
-    phase_ms: Dict[str, float] = {}
+    phase_ms: dict[str, float] = {}
 
     peak_context = None
     context_limit = None
     repeated_prefix_total = 0
     compactions_total = 0
-    attribution_totals: Dict[str, int] = {}
+    attribution_totals: dict[str, int] = {}
 
     cpu_seconds_sum = 0.0
     cpu_known = False
-    peak_memory_mb: Optional[float] = None
+    peak_memory_mb: float | None = None
     disk_mb_sum = 0.0
     disk_known = False
     energy_kwh_sum = 0.0
@@ -361,10 +362,10 @@ def reconcile_event_tree(
     amortization_usd_sum = 0.0
     amortization_known = False
 
-    by_category_cost: Dict[str, Optional[float]] = {}
-    by_category_tokens: Dict[str, Optional[int]] = {}
-    by_category_unknown_cost: Dict[str, int] = {}
-    by_category_unknown_tokens: Dict[str, int] = {}
+    by_category_cost: dict[str, float | None] = {}
+    by_category_tokens: dict[str, int | None] = {}
+    by_category_unknown_cost: dict[str, int] = {}
+    by_category_unknown_tokens: dict[str, int] = {}
 
     for ev in leaf_events:
         cat = str(ev.get("category") or "participant")
@@ -547,11 +548,11 @@ def _percentile(sorted_vals: Sequence[float], q: float) -> float:
     return round(float(sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * frac), 6)
 
 
-def summarize_latency_samples(samples_ms: Sequence[float]) -> Dict[str, Any]:
+def summarize_latency_samples(samples_ms: Sequence[float]) -> dict[str, Any]:
     """Summarize latency respecting PRD descriptive percentile floors (5 / 40 / 200)."""
     clean = sorted(float(x) for x in samples_ms if isinstance(x, (int, float)) and not isinstance(x, bool))
     n = len(clean)
-    out: Dict[str, Any] = {
+    out: dict[str, Any] = {
         "n": n,
         "samples_ms": [round(x, 3) for x in clean] if n <= 20 else None,
         "mean_ms": round(sum(clean) / n, 3) if n > 0 else None,
@@ -571,13 +572,13 @@ def summarize_latency_samples(samples_ms: Sequence[float]) -> Dict[str, Any]:
 
 
 def compute_break_even(
-    setup_effort_seconds: Optional[float],
-    recurring_saved_seconds: Optional[float],
-    setup_cost_usd: Optional[float] = None,
-    recurring_saved_usd: Optional[float] = None,
-) -> Dict[str, Any]:
+    setup_effort_seconds: float | None,
+    recurring_saved_seconds: float | None,
+    setup_cost_usd: float | None = None,
+    recurring_saved_usd: float | None = None,
+) -> dict[str, Any]:
     """Compute effort and monetary break-even separately; refuse nonpositive denominators."""
-    def _ratio(num: Optional[float], den: Optional[float]) -> Dict[str, Any]:
+    def _ratio(num: float | None, den: float | None) -> dict[str, Any]:
         if num is None or den is None:
             return {"tasks_to_break_even": None, "status": "unavailable", "reason": "unmeasured numerator or denominator"}
         if den <= 0.0:
@@ -591,20 +592,20 @@ def compute_break_even(
 
 
 def _clustered_bootstrap_diff_ci(
-    pairs_by_cluster: Dict[str, List[float]],
+    pairs_by_cluster: dict[str, list[float]],
     *,
     seed: int = 42,
     resamples: int = 500,
-) -> Optional[Dict[str, Any]]:
+) -> dict[str, Any] | None:
     clusters = sorted(pairs_by_cluster.keys())
     if len(clusters) < 2:
         return None
     rng = random.Random(seed)
-    means: List[float] = []
+    means: list[float] = []
     k = len(clusters)
     for _ in range(resamples):
         picked = [clusters[rng.randrange(k)] for _ in range(k)]
-        vals: List[float] = []
+        vals: list[float] = []
         for cid in picked:
             vals.extend(pairs_by_cluster[cid])
         if vals:
@@ -621,14 +622,14 @@ def _clustered_bootstrap_diff_ci(
 
 
 def summarize_study_accounting(
-    attempts: Sequence[Dict[str, Any]],
+    attempts: Sequence[dict[str, Any]],
     *,
-    non_participant_events: Sequence[Dict[str, Any]] = (),
-    baseline_arm: Optional[str] = None,
-    pricing_snapshot: Optional[Dict[str, Dict[str, Any]]] = None,
-    setup_effort_seconds: Optional[float] = None,
-    setup_cost_usd: Optional[float] = None,
-) -> Dict[str, Any]:
+    non_participant_events: Sequence[dict[str, Any]] = (),
+    baseline_arm: str | None = None,
+    pricing_snapshot: dict[str, dict[str, Any]] | None = None,
+    setup_effort_seconds: float | None = None,
+    setup_cost_usd: float | None = None,
+) -> dict[str, Any]:
     """Compute full M1 arm + study accounting from persisted attempt records.
 
     Exact adherence to PRD Section 6:
@@ -639,8 +640,8 @@ def summarize_study_accounting(
       while retaining actual totals.
     - Separate participant, setup, rehearsal, grading, training spend -> study total.
     """
-    arms_map: Dict[str, List[Dict[str, Any]]] = {}
-    all_reconciled_attempts: List[Dict[str, Any]] = []
+    arms_map: dict[str, list[dict[str, Any]]] = {}
+    all_reconciled_attempts: list[dict[str, Any]] = []
 
     study_participant_tokens_known = 0
     study_participant_tokens_any = False
@@ -745,7 +746,7 @@ def summarize_study_accounting(
             study_training_cost = round(study_training_cost + float(np_cost["training"]), 8)
             study_training_any = True
 
-    arm_summaries: Dict[str, Dict[str, Any]] = {}
+    arm_summaries: dict[str, dict[str, Any]] = {}
     for arm_name, items in sorted(arms_map.items()):
         eligible = [a for a in items if a.get("eligible", True) and not a.get("is_rehearsal", False)]
         invalid = [a for a in items if not a.get("eligible", True) or a.get("is_rehearsal", False)]
@@ -770,8 +771,8 @@ def summarize_study_accounting(
 
         elig_wall_sec_sum = 0.0
         elig_accum_sec_sum = 0.0
-        success_latencies_ms: List[float] = []
-        failure_latencies_ms: List[float] = []
+        success_latencies_ms: list[float] = []
+        failure_latencies_ms: list[float] = []
         interventions_total = 0
         avoidable_rescues = 0
 
@@ -882,7 +883,7 @@ def summarize_study_accounting(
     # Compute paired incremental value against baseline arm when >= 2 arms exist
     arm_names = sorted(arm_summaries.keys())
     base_name = baseline_arm if baseline_arm in arm_summaries else (arm_names[0] if arm_names else None)
-    paired_comparisons: Dict[str, Any] = {}
+    paired_comparisons: dict[str, Any] = {}
     if base_name is not None and len(arm_names) >= 2:
         base_by_pair = {
             (a.get("pair_id") or a.get("case_id")): a
@@ -898,13 +899,13 @@ def summarize_study_accounting(
                 if a.get("eligible", True) and not a.get("is_rehearsal", False)
             }
             shared_keys = sorted(set(base_by_pair.keys()) & set(other_by_pair.keys()))
-            both_pass_time_diffs_s: List[float] = []
+            both_pass_time_diffs_s: list[float] = []
             unmatched_count = 0
-            quality_diffs: List[float] = []
-            cluster_quality: Dict[str, List[float]] = {}
-            money_diffs: List[float] = []
-            token_diffs: List[int] = []
-            intervention_diffs: List[int] = []
+            quality_diffs: list[float] = []
+            cluster_quality: dict[str, list[float]] = {}
+            money_diffs: list[float] = []
+            token_diffs: list[int] = []
+            intervention_diffs: list[int] = []
 
             for k in shared_keys:
                 ba = base_by_pair[k]
@@ -1008,19 +1009,19 @@ def summarize_study_accounting(
 
 
 def evaluate_budget_guard(
-    budgets: Optional[Dict[str, Any]],
+    budgets: dict[str, Any] | None,
     *,
-    observed_cost_usd: Optional[float],
-    observed_tokens: Optional[int],
+    observed_cost_usd: float | None,
+    observed_tokens: int | None,
     observed_attempts: int,
     observed_calls: int,
     observed_wall_seconds: float,
     pricing_known: bool,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Check pre-dispatch budgets; halt cleanly and note unguaranteed dollar caps."""
     budgets = budgets or {}
-    breached: List[str] = []
-    warnings: List[str] = []
+    breached: list[str] = []
+    warnings: list[str] = []
 
     max_cost = budgets.get("max_cost_usd")
     if max_cost is not None:

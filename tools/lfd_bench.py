@@ -12,7 +12,8 @@ import argparse
 import json
 import os
 import sys
-from typing import Any, List, Optional, Sequence
+from collections.abc import Sequence
+from typing import Any
 
 TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 if TOOLS_DIR not in sys.path:
@@ -72,12 +73,12 @@ def _emit(
     *,
     as_json: bool,
     command: str,
-    target: Optional[str],
+    target: str | None,
     status: str,
-    stage: Optional[str],
+    stage: str | None,
     artifacts: Any,
-    errors: Optional[List[Any]] = None,
-    next_actions: Optional[List[str]] = None,
+    errors: list[Any] | None = None,
+    next_actions: list[str] | None = None,
     human_text: str = "",
 ) -> None:
     if as_json:
@@ -190,7 +191,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     as_json = "--json" in (argv if argv is not None else sys.argv[1:])
     verb = "bench"
     try:

@@ -11,7 +11,8 @@ from __future__ import annotations
 import json
 import os
 import re
-from typing import Any, Dict, List, Optional, Sequence, Set
+from collections.abc import Sequence
+from typing import Any
 
 from . import (
     ATTEMPT_SCHEMA_VERSION,
@@ -42,7 +43,7 @@ ALLOWED_GRADER_TYPES = frozenset({"builtin_assertions", "external_command"})
 ALLOWED_PROVIDER_IDS = frozenset({"local", "plan-only-graph"})
 
 
-def _req_dict(obj: Any, field: str) -> Dict[str, Any]:
+def _req_dict(obj: Any, field: str) -> dict[str, Any]:
     if not isinstance(obj, dict):
         raise BenchError("invalid_type", field, "must be a mapping/object", f"Provide a JSON/YAML object for {field}.")
     return obj
@@ -58,7 +59,7 @@ def _req_str(obj: Any, field: str, *, allow_empty: bool = False) -> str:
     return obj
 
 
-def _req_int(obj: Any, field: str, *, minimum: Optional[int] = None, maximum: Optional[int] = None) -> int:
+def _req_int(obj: Any, field: str, *, minimum: int | None = None, maximum: int | None = None) -> int:
     if isinstance(obj, bool) or not isinstance(obj, int):
         raise BenchError("invalid_type", field, "must be an integer", f"Set {field} to an integer.")
     if minimum is not None and obj < minimum:
@@ -68,7 +69,7 @@ def _req_int(obj: Any, field: str, *, minimum: Optional[int] = None, maximum: Op
     return obj
 
 
-def _req_num(obj: Any, field: str, *, minimum: Optional[float] = None, maximum: Optional[float] = None) -> float:
+def _req_num(obj: Any, field: str, *, minimum: float | None = None, maximum: float | None = None) -> float:
     if isinstance(obj, bool) or not isinstance(obj, (int, float)):
         raise BenchError("invalid_type", field, "must be numeric", f"Set {field} to a number.")
     val = float(obj)
@@ -87,7 +88,7 @@ def _req_bool(obj: Any, field: str) -> bool:
     return obj
 
 
-def _req_list(obj: Any, field: str, *, min_len: int = 0) -> List[Any]:
+def _req_list(obj: Any, field: str, *, min_len: int = 0) -> list[Any]:
     if not isinstance(obj, list):
         raise BenchError("invalid_type", field, "must be a list", f"Provide a list for {field}.")
     if len(obj) < min_len:
@@ -100,7 +101,7 @@ def _req_list(obj: Any, field: str, *, min_len: int = 0) -> List[Any]:
     return obj
 
 
-def _check_keys(obj: Dict[str, Any], field: str, required: Sequence[str], optional: Sequence[str] = ()) -> None:
+def _check_keys(obj: dict[str, Any], field: str, required: Sequence[str], optional: Sequence[str] = ()) -> None:
     req_set = set(required)
     allowed_set = req_set | set(optional)
     missing = sorted(req_set - set(obj.keys()))
@@ -141,7 +142,7 @@ def _check_safe_relpath(relpath: str, field: str) -> str:
     return val
 
 
-def validate_suite_manifest(doc: Any, *, suite_dir: Optional[str] = None) -> Dict[str, Any]:
+def validate_suite_manifest(doc: Any, *, suite_dir: str | None = None) -> dict[str, Any]:
     """Validate a `scout.suite/v1` manifest WITHOUT executing any package code."""
     root = _req_dict(doc, "$")
     _check_keys(
@@ -192,7 +193,7 @@ def validate_suite_manifest(doc: Any, *, suite_dir: Optional[str] = None) -> Dic
         _req_str(item, f"$.compatible_scout_versions[{i}]")
 
     req_features = _req_list(root["required_features"], "$.required_features")
-    unsupported: List[str] = []
+    unsupported: list[str] = []
     for i, feat in enumerate(req_features):
         name = _req_str(feat, f"$.required_features[{i}]")
         if name not in SUPPORTED_FEATURES:
@@ -242,7 +243,7 @@ def validate_suite_manifest(doc: Any, *, suite_dir: Optional[str] = None) -> Dic
         _check_safe_relpath(rf, f"$.input_schema.required_files[{i}]")
 
     families = _req_list(root["task_families"], "$.task_families", min_len=1)
-    seen_families: Set[str] = set()
+    seen_families: set[str] = set()
     for i, fam in enumerate(families):
         fobj = _req_dict(fam, f"$.task_families[{i}]")
         _check_keys(
@@ -358,7 +359,7 @@ def validate_suite_manifest(doc: Any, *, suite_dir: Optional[str] = None) -> Dic
     return root
 
 
-def validate_experiment_config(doc: Any) -> Dict[str, Any]:
+def validate_experiment_config(doc: Any) -> dict[str, Any]:
     """Validate a `scout.experiment/v1` comparison configuration."""
     root = _req_dict(doc, "$")
     _check_keys(
@@ -419,7 +420,7 @@ def validate_experiment_config(doc: Any) -> Dict[str, Any]:
             raise BenchError("invalid_value", "$.provider", f"unsupported provider {prov!r}", f"Use one of: {', '.join(sorted(ALLOWED_PROVIDER_IDS))}.")
 
     arms = _req_list(root["arms"], "$.arms", min_len=1)
-    arm_names: Set[str] = set()
+    arm_names: set[str] = set()
     for i, arm in enumerate(arms):
         aobj = _req_dict(arm, f"$.arms[{i}]")
         _check_keys(
@@ -483,7 +484,7 @@ def validate_experiment_config(doc: Any) -> Dict[str, Any]:
     return root
 
 
-def validate_env_request(doc: Any) -> Dict[str, Any]:
+def validate_env_request(doc: Any) -> dict[str, Any]:
     """Validate a provider-neutral `scout.env-request/v1` resource request."""
     root = _req_dict(doc, "$")
     _check_keys(
@@ -537,7 +538,7 @@ def validate_env_request(doc: Any) -> Dict[str, Any]:
         raise BenchError("invalid_value", "$.ownership.created_at", "must be ISO-8601 UTC", "Use e.g. '2026-01-01T00:00:00Z'.")
 
     resources = _req_list(root["resources"], "$.resources", min_len=1)
-    ids: Set[str] = set()
+    ids: set[str] = set()
     for i, res in enumerate(resources):
         robj = _req_dict(res, f"$.resources[{i}]")
         _check_keys(
@@ -555,7 +556,7 @@ def validate_env_request(doc: Any) -> Dict[str, Any]:
             raise BenchError("invalid_value", f"$.resources[{i}].role", f"unsupported role {role!r}", f"Use one of: {', '.join(sorted(ALLOWED_RESOURCE_ROLES))}.")
 
     # Validate depends_on references and acyclicity
-    deps_map: Dict[str, List[str]] = {}
+    deps_map: dict[str, list[str]] = {}
     for i, res in enumerate(resources):
         rid = res["id"]
         deps = res.get("depends_on") or []
@@ -571,8 +572,8 @@ def validate_env_request(doc: Any) -> Dict[str, Any]:
                 )
         deps_map[rid] = list(deps)
 
-    visiting: Set[str] = set()
-    visited: Set[str] = set()
+    visiting: set[str] = set()
+    visited: set[str] = set()
 
     def dfs(node: str) -> None:
         if node in visiting:
@@ -596,7 +597,7 @@ def validate_env_request(doc: Any) -> Dict[str, Any]:
     return root
 
 
-def get_schemas() -> Dict[str, Dict[str, Any]]:
+def get_schemas() -> dict[str, dict[str, Any]]:
     """Return discoverable Draft 2020-12 JSON Schema documents for M1 contracts."""
     return {
         "suite.schema.json": {
@@ -741,10 +742,10 @@ def get_schemas() -> Dict[str, Dict[str, Any]]:
     }
 
 
-def export_schemas(out_dir: str) -> List[str]:
+def export_schemas(out_dir: str) -> list[str]:
     """Write all discoverable JSON schemas to `out_dir`."""
     os.makedirs(out_dir, exist_ok=True)
-    written: List[str] = []
+    written: list[str] = []
     for filename, schema in sorted(get_schemas().items()):
         path = os.path.join(out_dir, filename)
         with open(path, "w", encoding="utf-8") as stream:
@@ -754,7 +755,7 @@ def export_schemas(out_dir: str) -> List[str]:
     return written
 
 
-def scaffold_suite(dest_dir: str, suite_id: str) -> Dict[str, Any]:
+def scaffold_suite(dest_dir: str, suite_id: str) -> dict[str, Any]:
     """Create a minimal, conformant external benchmark suite scaffold at `dest_dir`."""
     if not NAME_RE.fullmatch(suite_id):
         raise BenchError(

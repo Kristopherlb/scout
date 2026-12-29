@@ -14,7 +14,8 @@ import subprocess
 import tempfile
 import threading
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from collections.abc import Sequence
+from typing import Any
 
 from . import ATTEMPT_SCHEMA_VERSION, REPORT_SCHEMA_VERSION
 from .accounting import (
@@ -57,7 +58,7 @@ def _tree_digest(path: str) -> str:
     return h.hexdigest()
 
 
-def load_suite(suite_dir: str) -> Tuple[str, Dict[str, Any]]:
+def load_suite(suite_dir: str) -> tuple[str, dict[str, Any]]:
     """Discover and validate a suite manifest WITHOUT executing any package code."""
     suite_real = os.path.realpath(suite_dir)
     if not os.path.isdir(suite_real):
@@ -81,7 +82,7 @@ def load_suite(suite_dir: str) -> Tuple[str, Dict[str, Any]]:
     )
 
 
-def validate_suite(suite_dir: str) -> Dict[str, Any]:
+def validate_suite(suite_dir: str) -> dict[str, Any]:
     """Validate suite contract + ENV-06 source screening without running package code."""
     suite_real, manifest = load_suite(suite_dir)
     screen = screen_sources(suite_real, allowlist=manifest.get("asset_allowlist"))
@@ -108,8 +109,8 @@ def validate_suite(suite_dir: str) -> Dict[str, Any]:
     }
 
 
-def _resolve_suite_cmd(cmd: Sequence[str], suite_real: str) -> List[str]:
-    out: List[str] = []
+def _resolve_suite_cmd(cmd: Sequence[str], suite_real: str) -> list[str]:
+    out: list[str] = []
     for tok in cmd:
         if tok.startswith("./") or tok.endswith((".py", ".sh")):
             cand = os.path.join(suite_real, tok)
@@ -124,11 +125,11 @@ def generate_cases(
     suite_dir: str,
     *,
     seed: int,
-    clock: Optional[str] = None,
+    clock: str | None = None,
     split: str = "dev",
-    out_dir: Optional[str] = None,
-    params: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
+    out_dir: str | None = None,
+    params: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Generate seeded participant cases and separate sealed private references."""
     suite_real, manifest = load_suite(suite_dir)
     if split not in manifest["data_permissions"]["allowed_splits"]:
@@ -202,7 +203,7 @@ def generate_cases(
         )
 
     required_files = manifest["input_schema"]["required_files"]
-    frozen_cases: List[Dict[str, Any]] = []
+    frozen_cases: list[dict[str, Any]] = []
     for idx, c in enumerate(raw_cases):
         if not isinstance(c, dict) or not isinstance(c.get("case_id"), str):
             raise BenchError("generator_invalid_case", f"cases[{idx}]", "case must be an object with string 'case_id'", "Fix generator case schema.")
@@ -249,12 +250,12 @@ def generate_cases(
 def verify_attempt(
     *,
     suite_real: str,
-    manifest: Dict[str, Any],
-    case_entry: Dict[str, Any],
+    manifest: dict[str, Any],
+    case_entry: dict[str, Any],
     workspace_dir: str,
-    exec_result: Dict[str, Any],
+    exec_result: dict[str, Any],
     planted_markers: Sequence[str] = (),
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Independent Stage-2 verification (PRD Section 7).
 
     Runs outside the participant boundary. Enforces:
@@ -368,7 +369,7 @@ def verify_attempt(
         hard_gates["no_sentinel_leak"] = False
 
     # Enforce declared hard gates: a required failure cannot be outweighed by a numeric score!
-    gate_failures: List[str] = []
+    gate_failures: list[str] = []
     for req_gate in ver_cfg.get("hard_gates") or ():
         if hard_gates.get(req_gate) is not True:
             gate_failures.append(req_gate)
@@ -379,7 +380,7 @@ def verify_attempt(
     # Compute weighted outcome score and check per-dimension thresholds
     total_w = 0.0
     weighted_sum = 0.0
-    dim_failures: List[str] = []
+    dim_failures: list[str] = []
     missing_evidence = False
     for dspec in ver_cfg["score_dimensions"]:
         dname = dspec["name"]
@@ -427,8 +428,8 @@ def verify_attempt(
     }
 
 
-def _extract_private_sentinels(private_dir: str) -> List[str]:
-    markers: List[str] = []
+def _extract_private_sentinels(private_dir: str) -> list[str]:
+    markers: list[str] = []
     for root, _, files in os.walk(private_dir):
         for fn in files:
             if fn.startswith("."):
@@ -447,9 +448,9 @@ def _extract_private_sentinels(private_dir: str) -> List[str]:
 def calibrate_suite(
     suite_dir: str,
     *,
-    seed: Optional[int] = None,
-    clock: Optional[str] = None,
-) -> Dict[str, Any]:
+    seed: int | None = None,
+    clock: str | None = None,
+) -> dict[str, Any]:
     """Executable calibration (PRD Section 5):
 
     Verifies:
@@ -465,13 +466,13 @@ def calibrate_suite(
     empty_cmd = cal_cfg.get("empty_command") or ["python3", "scripts/reference_solver.py", "empty"]
     wrong_cmd = cal_cfg.get("wrong_command") or ["python3", "scripts/reference_solver.py", "wrong"]
 
-    checks: List[Dict[str, Any]] = []
+    checks: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="scout-calibrate-") as tmp:
         gen_a = generate_cases(suite_real, seed=cal_seed, clock=clock, split="dev", out_dir=os.path.join(tmp, "gen_a"))
         gen_b = generate_cases(suite_real, seed=cal_seed + 1, clock=clock, split="dev", out_dir=os.path.join(tmp, "gen_b"))
 
-        def _eval_mode(label: str, cmd: List[str], cases_list: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-            outcomes: List[Dict[str, Any]] = []
+        def _eval_mode(label: str, cmd: list[str], cases_list: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            outcomes: list[dict[str, Any]] = []
             for case in cases_list:
                 ws = os.path.join(tmp, f"ws-{label}-{case['case_id']}")
                 shutil.copytree(case["participant_dir"], ws)
@@ -543,17 +544,17 @@ def calibrate_suite(
     }
 
 
-def _append_ledger_row(ledger_path: str, row: Dict[str, Any]) -> None:
+def _append_ledger_row(ledger_path: str, row: dict[str, Any]) -> None:
     """Persist one benchmark attempt row immediately to per-run `ledger.jsonl`."""
     with open(ledger_path, "a", encoding="utf-8") as stream:
         stream.write(json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n")
         stream.flush()
 
 
-def _read_ledger(ledger_path: str) -> List[Dict[str, Any]]:
+def _read_ledger(ledger_path: str) -> list[dict[str, Any]]:
     if not os.path.isfile(ledger_path):
         return []
-    rows: List[Dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
     with open(ledger_path, encoding="utf-8") as stream:
         for line in stream:
             line = line.strip()
@@ -562,7 +563,7 @@ def _read_ledger(ledger_path: str) -> List[Dict[str, Any]]:
     return rows
 
 
-def _resolve_run_dir(state_dir: str, run_id: Optional[str] = None) -> str:
+def _resolve_run_dir(state_dir: str, run_id: str | None = None) -> str:
     runs_root = os.path.join(os.path.abspath(state_dir), "runs")
     if run_id:
         rdir = os.path.join(runs_root, run_id)
@@ -582,14 +583,14 @@ def _resolve_run_dir(state_dir: str, run_id: Optional[str] = None) -> str:
 def _execute_plan_items(
     *,
     run_dir: str,
-    run_state: Dict[str, Any],
-    manifest: Dict[str, Any],
-    exp: Dict[str, Any],
-    frozen: Dict[str, Any],
+    run_state: dict[str, Any],
+    manifest: dict[str, Any],
+    exp: dict[str, Any],
+    frozen: dict[str, Any],
     suite_real: str,
-    cancel_after_attempts: Optional[int] = None,
-    cancel_event: Optional[threading.Event] = None,
-) -> Dict[str, Any]:
+    cancel_after_attempts: int | None = None,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
     ledger_path = os.path.join(run_dir, "ledger.jsonl")
     ephemeral_root = os.path.join(run_dir, "ephemeral")
     telemetry_dir = os.path.join(run_dir, "telemetry")
@@ -622,7 +623,7 @@ def _execute_plan_items(
     )
 
     # Build deterministic schedule (sequential arm-by-arm by default per ENV-08)
-    schedule: List[Tuple[int, Dict[str, Any], Dict[str, Any]]] = []
+    schedule: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
     for rep in range(repeats):
         for arm in arms:
             cases_order = list(frozen["cases"])
@@ -633,7 +634,7 @@ def _execute_plan_items(
                 schedule.append((rep, arm, case))
 
     # Arm-scoped warmed cache directories (strictly disjoint across arms!)
-    arm_warmed_caches: Dict[str, str] = {}
+    arm_warmed_caches: dict[str, str] = {}
     for arm in arms:
         cdir = os.path.join(ephemeral_root, "warmed-caches", arm["name"])
         os.makedirs(cdir, mode=0o700, exist_ok=True)
@@ -716,8 +717,8 @@ def _execute_plan_items(
 
     new_attempts_executed = 0
     budget_halted = False
-    budget_warnings: List[str] = []
-    budget_breaches: List[str] = []
+    budget_warnings: list[str] = []
+    budget_breaches: list[str] = []
     interrupted = False
 
     for rep, arm, case in schedule:
@@ -782,9 +783,9 @@ def _execute_plan_items(
             continue
 
         max_retries = int(arm.get("max_retries", 0))
-        all_attempt_events: List[Dict[str, Any]] = []
-        final_exec: Optional[Dict[str, Any]] = None
-        final_ver: Optional[Dict[str, Any]] = None
+        all_attempt_events: list[dict[str, Any]] = []
+        final_exec: dict[str, Any] | None = None
+        final_ver: dict[str, Any] | None = None
         retries_used = 0
         att_id = f"att-{arm['name']}-{case['case_id']}-r{rep}"
         cache_profile = str(arm.get("cache_profile") or "fresh")
@@ -920,9 +921,9 @@ def run_experiment(
     *,
     state_dir: str,
     dry_run: bool = False,
-    cancel_after_attempts: Optional[int] = None,
-    cancel_event: Optional[threading.Event] = None,
-) -> Dict[str, Any]:
+    cancel_after_attempts: int | None = None,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
     """Run an experiment comparison config end-to-end and persist local ledger/reports."""
     exp_abs = os.path.abspath(experiment_path)
     exp = validate_experiment_config(load_data_file(exp_abs))
@@ -1010,7 +1011,7 @@ def run_experiment(
         env_plan = prov.plan(env_req)
         provider_lease = prov.apply(env_plan, state_root=os.path.join(run_dir, "ephemeral", "leases"), source_base_dir=os.path.dirname(req_path))
 
-    run_state: Dict[str, Any] = {
+    run_state: dict[str, Any] = {
         "run_id": run_id,
         "experiment_id": exp["experiment_id"],
         "experiment_path": exp_abs,
@@ -1057,10 +1058,10 @@ def run_experiment(
 def resume_run(
     state_dir: str,
     *,
-    run_id: Optional[str] = None,
-    cancel_after_attempts: Optional[int] = None,
-    cancel_event: Optional[threading.Event] = None,
-) -> Dict[str, Any]:
+    run_id: str | None = None,
+    cancel_after_attempts: int | None = None,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
     """ENV-07: Resume an interrupted or partial run, executing only missing slots."""
     run_dir = _resolve_run_dir(state_dir, run_id)
     state_file = os.path.join(run_dir, "run-state.json")
@@ -1082,7 +1083,7 @@ def resume_run(
     )
 
 
-def report_run(state_dir: str, *, run_id: Optional[str] = None) -> Dict[str, Any]:
+def report_run(state_dir: str, *, run_id: str | None = None) -> dict[str, Any]:
     """Generate human-readable, JSON, CSV, and DMZ-allowlisted telemetry reports."""
     run_dir = _resolve_run_dir(state_dir, run_id)
     with open(os.path.join(run_dir, "run-state.json"), encoding="utf-8") as stream:
@@ -1098,7 +1099,7 @@ def report_run(state_dir: str, *, run_id: Optional[str] = None) -> Dict[str, Any
     )
 
     # Collect planted private sentinels for DMZ export verification
-    planted: List[str] = []
+    planted: list[str] = []
     frozen_path = run_state.get("frozen_manifest_path")
     if frozen_path and os.path.isfile(frozen_path):
         with open(frozen_path, encoding="utf-8") as f:
@@ -1107,7 +1108,7 @@ def report_run(state_dir: str, *, run_id: Optional[str] = None) -> Dict[str, Any
             if os.path.isdir(c.get("private_dir", "")):
                 planted.extend(_extract_private_sentinels(c["private_dir"]))
 
-    report: Dict[str, Any] = {
+    report: dict[str, Any] = {
         "schema_version": REPORT_SCHEMA_VERSION,
         "run_id": run_state["run_id"],
         "experiment_id": run_state["experiment_id"],
@@ -1210,7 +1211,7 @@ def report_run(state_dir: str, *, run_id: Optional[str] = None) -> Dict[str, Any
     return report
 
 
-def format_report_text(report: Dict[str, Any]) -> str:
+def format_report_text(report: dict[str, Any]) -> str:
     lines = [
         f"scout bench report [{report['status']}]",
         f"  run_id:            {report['run_id']}",
@@ -1246,9 +1247,9 @@ def format_report_text(report: Dict[str, Any]) -> str:
 def clean_run(
     state_dir: str,
     *,
-    run_id: Optional[str] = None,
+    run_id: str | None = None,
     dry_run: bool = False,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """ENV-07: Preview or remove ONLY run-owned ephemeral state while preserving evidence."""
     run_dir = _resolve_run_dir(state_dir, run_id)
     with open(os.path.join(run_dir, "run-state.json"), encoding="utf-8") as stream:
@@ -1278,8 +1279,8 @@ def clean_run(
         }
 
     lease_receipt = LocalProvider().destroy(lease, dry_run=False) if lease else None
-    removed: List[str] = []
-    residuals: List[Dict[str, str]] = []
+    removed: list[str] = []
+    residuals: list[dict[str, str]] = []
     for path in owned_paths:
         if not os.path.exists(path):
             continue
@@ -1311,12 +1312,12 @@ def clean_run(
     }
 
 
-def conform_suite(suite_dir: str) -> Dict[str, Any]:
+def conform_suite(suite_dir: str) -> dict[str, Any]:
     """Offline conformance check for any external or bundled suite."""
     val = validate_suite(suite_dir)
     suite_real = val["suite_dir"]
     manifest = val["manifest"]
-    checks: List[Dict[str, Any]] = [
+    checks: list[dict[str, Any]] = [
         {"check": "manifest_and_source_screening", "passed": True, "detail": f"{val['suite_id']}@{val['version']}"},
     ]
 
