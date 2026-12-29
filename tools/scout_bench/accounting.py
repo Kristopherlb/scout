@@ -885,16 +885,16 @@ def summarize_study_accounting(
     base_name = baseline_arm if baseline_arm in arm_summaries else (arm_names[0] if arm_names else None)
     paired_comparisons: dict[str, Any] = {}
     if base_name is not None and len(arm_names) >= 2:
-        base_by_pair = {
-            (a.get("pair_id") or a.get("case_id")): a
+        base_by_pair: dict[str, dict[str, Any]] = {
+            str(a.get("pair_id") or a.get("case_id") or ""): a
             for a in arms_map[base_name]
             if a.get("eligible", True) and not a.get("is_rehearsal", False)
         }
         for other_name in arm_names:
             if other_name == base_name:
                 continue
-            other_by_pair = {
-                (a.get("pair_id") or a.get("case_id")): a
+            other_by_pair: dict[str, dict[str, Any]] = {
+                str(a.get("pair_id") or a.get("case_id") or ""): a
                 for a in arms_map[other_name]
                 if a.get("eligible", True) and not a.get("is_rehearsal", False)
             }

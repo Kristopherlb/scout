@@ -23,7 +23,7 @@ import socket
 import subprocess
 import sys
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from . import TELEMETRY_EXPORT_SCHEMA_VERSION
@@ -156,7 +156,7 @@ def _probe_sandbox_exec() -> tuple[str, str]:
         return "degraded", f"sandbox-exec probe failed: {exc}"
 
 
-def discover_credential_refs(environ: dict[str, str] | None = None) -> list[str]:
+def discover_credential_refs(environ: Mapping[str, str] | None = None) -> list[str]:
     """Return ONLY environment variable names matching credential patterns (never values)."""
     env = environ if environ is not None else os.environ
     refs: list[str] = []
@@ -513,7 +513,7 @@ def screen_sources(
 
 
 def scrub_participant_env(
-    base_env: dict[str, str] | None = None,
+    base_env: Mapping[str, str] | None = None,
     *,
     attempt_home: str,
     attempt_tmp: str,
