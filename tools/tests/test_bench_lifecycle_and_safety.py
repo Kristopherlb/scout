@@ -406,6 +406,7 @@ class TestBenchLifecycleAndSafety(unittest.TestCase):
                     "      kind: cli_harness\n"
                     "      command: [python3, ./scripts/reference_solver.py, reference]\n"
                     "  - name: custom-failing-arm\n"
+                    "    rehearsal_command: [python3, ./scripts/reference_solver.py, reference]\n"
                     "    executor:\n"
                     "      kind: deterministic\n"
                     "      command: [python3, ./scripts/reference_solver.py, wrong]\n"
