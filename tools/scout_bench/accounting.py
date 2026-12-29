@@ -710,10 +710,14 @@ def summarize_study_accounting(
             study_training_cost = round(study_training_cost + float(cat_cost["training"]), 8)
             study_training_any = True
 
-        # Also incorporate explicit grader_cost_usd on verdict if not already in events
+        # Also incorporate explicit grader_cost_usd on verdict ONLY if no grader span event was already recorded
         verdict = attempt.get("verdict") or {}
+        has_grader_event = any(
+            isinstance(ev, dict) and (ev.get("phase") == "grader" or ev.get("category") == "grading")
+            for ev in (attempt.get("events") or ())
+        )
         if isinstance(verdict, dict) and verdict.get("grader_cost_usd") is not None:
-            if cat_cost.get("grading") is None:
+            if cat_cost.get("grading") is None and not has_grader_event:
                 gc = float(verdict["grader_cost_usd"])
                 if is_eligible_attempt:
                     study_grading_cost = round(study_grading_cost + gc, 8)
