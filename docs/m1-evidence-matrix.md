@@ -26,3 +26,14 @@ requirement to executable commands in this repository.
 | ENV-06 | `TestBenchLifecycleAndSafety.test_env06_contaminated_sources_rejected` |
 | ENV-07 | `TestBenchLifecycleAndSafety.test_env04_and_env07_cross_run_cache_separation_midpair_resume_and_clean` |
 | ENV-08 | `TestBenchLifecycleAndSafety.test_env08_budget_stop_and_selective_memory_blocking` |
+
+## 3. M1 Closeout Remediation Map (F01–F06)
+
+| Finding | Scope | Regression Proof |
+| --- | --- | --- |
+| F01 (P0) | Per-arm verifiable rehearsal, persisted arm-config receipts, zero counted dispatches on partial/failed rehearsal, unqualified comparison when rehearsal disabled | `tools.tests.test_bench_m1_regressions.TestF01RehearsalProtectsEveryArm` |
+| F02 (P0) | Durable pre-dispatch budget enforcement across rehearsal, retries, grader charges, deadlines, unfinished reservations, and non-attempt-only paid CLI caps | `tools.tests.test_bench_m1_regressions.TestF02BudgetsAtEveryDispatch` |
+| F03 (P1) | Complete monotonic latency across failed tries + backoff + grading, summed effort vs wall time, per-try grader charges, consistent JSON/CSV/summary/paired diffs | `tools.tests.test_bench_m1_regressions.TestF03CompleteLatencyAndSpend` |
+| F04 (P1) | Precomputed frozen fixed/randomized/counterbalanced schedules (AB/BA & Latin square), residual imbalance reporting, directed phase separation, preserved resume order | `tools.tests.test_bench_m1_regressions.TestF04CounterbalancedSchedules` |
+| F05 (P1) | Immutable resume pins across suite, verifier, generator, executor scripts, schedule, participant inputs, and private references; clean relocation and idempotent duplicate resume | `tools.tests.test_bench_m1_regressions.TestF05ImmutableResumeBinding` |
+| F06 (P1) | Credential-free Codex JSONL usage parser + opt-in `bin/lfd bench smoke-harness` reporting `BLOCKED` when real-host auth/budget prerequisites are absent | `tools.tests.test_bench_m1_regressions.TestF06RealHarnessAdapterAndSmokeContract` |
