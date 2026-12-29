@@ -40,6 +40,7 @@ from scout_bench.engine import (  # noqa: E402
     validate_suite,
 )
 from scout_bench.errors import BenchError  # noqa: E402
+from scout_bench.executors import smoke_check_harness  # noqa: E402
 from scout_bench.isolation import doctor_host  # noqa: E402
 from scout_bench.providers import get_provider  # noqa: E402
 from scout_bench.schemas import (  # noqa: E402
@@ -187,6 +188,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_conf = sub.add_parser("conform", help="Run offline suite conformance verification")
     p_conf.add_argument("suite_dir", help="Path to suite directory")
     p_conf.add_argument("--json", action="store_true", dest="as_json")
+
+    p_smk = sub.add_parser("smoke-harness", help="Opt-in real-host agent CLI readiness check (reports BLOCKED if missing)")
+    p_smk.add_argument("--harness", required=True, help="Harness name (e.g. codex, claude, gemini)")
+    p_smk.add_argument("--binary", default=None, help="Explicit executable path for harness")
+    p_smk.add_argument("--codex-home", default=None, help="Scoped CODEX_HOME directory to check for auth.json")
+    p_smk.add_argument("--budget-usd", type=float, default=None, help="Approved spend ceiling in USD")
+    p_smk.add_argument("--subscription-authorized", action="store_true", help="Assert authorized subscription access")
+    p_smk.add_argument("--json", action="store_true", dest="as_json")
 
     return parser
 
@@ -403,6 +412,32 @@ def main(argv: Sequence[str] | None = None) -> int:
                 lines.append(f"  {'PASS' if c['passed'] else 'FAIL'}  {c['check']}: {c['detail']}")
             _emit(as_json=as_json, command=verb, target=res["suite_id"], status="ok" if res["conformant"] else "failed", stage="conformance", artifacts=res, human_text="\n".join(lines))
             return EXIT_SUCCESS if res["conformant"] else EXIT_FAILURE
+
+        if args.verb == "smoke-harness":
+            res = smoke_check_harness(
+                harness=args.harness,
+                binary=args.binary,
+                codex_home=args.codex_home,
+                budget_usd=args.budget_usd,
+                subscription_authorized=args.subscription_authorized,
+            )
+            lines = [f"smoke-harness [{res['harness']}]: {res['status'].upper()}"]
+            for c in res["checks"]:
+                lines.append(f"  {'PASS' if c['passed'] else 'BLOCKED'}  {c['check']}: {c['detail']}")
+            for b in res["blockers"]:
+                lines.append(f"  blocker: {b}")
+            code = EXIT_SUCCESS if res["status"] == "ready" else EXIT_INFRASTRUCTURE
+            _emit(
+                as_json=as_json,
+                command=verb,
+                target=res["harness"],
+                status=res["status"],
+                stage="smoke_harness",
+                artifacts=res,
+                errors=[{"code": "harness_blocked", "message": b} for b in res["blockers"]],
+                human_text="\n".join(lines),
+            )
+            return code
 
         raise BenchError("unknown_verb", "verb", f"unknown bench subcommand {args.verb!r}", "Run `bin/lfd bench --help`.")
 
