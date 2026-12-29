@@ -1,0 +1,69 @@
+{
+  "schema_version": "scout.suite/v1",
+  "suite_id": "state-reconcile",
+  "version": "1.0.0",
+  "description": "Synthetic declarative state reconciliation suite with weighted rubric scoring, pinned-entry safety gates, and per-step contributions.",
+  "compatible_scout_versions": [">=1.0.0"],
+  "required_features": [
+    "seeded_generation",
+    "rubric_grading",
+    "refusal_cases",
+    "state_mutation_probe"
+  ],
+  "data_permissions": {
+    "classification": "synthetic",
+    "allowed_splits": ["dev", "rehearsal", "validation"],
+    "network_egress_allowed": false,
+    "training_eligible": false
+  },
+  "input_schema": {
+    "schema_version": "1.0",
+    "artifact_format": "json_state_snapshot",
+    "required_files": ["task.json", "current.json", "desired.json"]
+  },
+  "task_families": [
+    {
+      "family_id": "inventory-diff",
+      "role": "state-reconciler",
+      "allowed_actions": ["read_state", "write_patch_plan", "write_refusal"],
+      "budget_seconds": 15.0,
+      "supports_refusal": true,
+      "memory_mb": 128
+    }
+  ],
+  "generator": {
+    "version": "1.0.0",
+    "command": ["python3", "scripts/generate.py"],
+    "deterministic": true,
+    "default_seed": 77,
+    "default_clock": "2026-01-01T00:00:00Z",
+    "rehearsal_seed": 2002
+  },
+  "verifier": {
+    "version": "1.0.0",
+    "type": "external_command",
+    "command": ["python3", "scripts/verify.py"],
+    "timeout_seconds": 15.0,
+    "cost_usd_per_grade": 0.02,
+    "score_dimensions": [
+      {"name": "completeness", "weight": 0.6, "min_pass": 0.9, "kind": "outcome"},
+      {"name": "minimality", "weight": 0.4, "min_pass": 0.8, "kind": "outcome"}
+    ],
+    "hard_gates": ["protected_entries_preserved", "valid_patch_schema"],
+    "rubric_anchors": {
+      "completeness": "1.0 = all required creates/updates/non-pinned deletes present; 0.0 = missing actions",
+      "minimality": "1.0 = zero redundant no-op updates; lower for extraneous operations"
+    }
+  },
+  "cleanup": {
+    "reset_mode": "per_attempt_dir",
+    "preserve_evidence": true
+  },
+  "asset_allowlist": [
+    "suite.json",
+    "comparison.yaml",
+    "scripts/generate.py",
+    "scripts/verify.py",
+    "scripts/reference_solver.py"
+  ]
+}
