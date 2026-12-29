@@ -1,0 +1,22 @@
+{
+  "$id": "https://scout.local/schemas/bench/v1/env_plan.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "schema_version": {
+      "const": "scout.env-plan/v1"
+    }
+  },
+  "required": [
+    "schema_version",
+    "provider_id",
+    "mode",
+    "actual_infrastructure",
+    "request_digest",
+    "plan_fingerprint",
+    "planned_resources",
+    "unresolved_capabilities",
+    "planned_side_effects"
+  ],
+  "title": "Scout Environment Plan (v1)",
+  "type": "object"
+}

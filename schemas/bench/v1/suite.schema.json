@@ -1,0 +1,124 @@
+{
+  "$id": "https://scout.local/schemas/bench/v1/suite.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "asset_allowlist": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "calibration": {
+      "type": "object"
+    },
+    "cleanup": {
+      "required": [
+        "reset_mode",
+        "preserve_evidence"
+      ],
+      "type": "object"
+    },
+    "compatible_scout_versions": {
+      "items": {
+        "type": "string"
+      },
+      "minItems": 1,
+      "type": "array"
+    },
+    "data_permissions": {
+      "required": [
+        "classification",
+        "allowed_splits",
+        "network_egress_allowed",
+        "training_eligible"
+      ],
+      "type": "object"
+    },
+    "description": {
+      "minLength": 1,
+      "type": "string"
+    },
+    "environment_template": {
+      "type": "object"
+    },
+    "generator": {
+      "required": [
+        "version",
+        "command",
+        "deterministic"
+      ],
+      "type": "object"
+    },
+    "input_schema": {
+      "required": [
+        "schema_version",
+        "artifact_format",
+        "required_files"
+      ],
+      "type": "object"
+    },
+    "metadata": {
+      "type": "object"
+    },
+    "required_features": {
+      "items": {
+        "enum": [
+          "cache_profiles",
+          "cli_harness_executor",
+          "deterministic_executor",
+          "deterministic_grading",
+          "local_provider",
+          "paired_comparison",
+          "plan_only_provider",
+          "refusal_cases",
+          "rubric_grading",
+          "seeded_generation",
+          "state_mutation_probe"
+        ],
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "schema_version": {
+      "const": "scout.suite/v1"
+    },
+    "suite_id": {
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+      "type": "string"
+    },
+    "task_families": {
+      "minItems": 1,
+      "type": "array"
+    },
+    "verifier": {
+      "required": [
+        "version",
+        "type",
+        "score_dimensions",
+        "hard_gates"
+      ],
+      "type": "object"
+    },
+    "version": {
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(?:-[A-Za-z0-9.-]+)?$",
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema_version",
+    "suite_id",
+    "version",
+    "description",
+    "compatible_scout_versions",
+    "required_features",
+    "data_permissions",
+    "input_schema",
+    "task_families",
+    "generator",
+    "verifier",
+    "cleanup"
+  ],
+  "title": "Scout Benchmark Suite Manifest (v1)",
+  "type": "object"
+}

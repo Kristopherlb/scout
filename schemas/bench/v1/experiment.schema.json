@@ -1,0 +1,45 @@
+{
+  "$id": "https://scout.local/schemas/bench/v1/experiment.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "arms": {
+      "minItems": 1,
+      "type": "array"
+    },
+    "budgets": {
+      "type": "object"
+    },
+    "experiment_id": {
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+      "type": "string"
+    },
+    "profile": {
+      "enum": [
+        "local",
+        "protected"
+      ],
+      "type": "string"
+    },
+    "schema_version": {
+      "const": "scout.experiment/v1"
+    },
+    "seed": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "suite_path": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema_version",
+    "experiment_id",
+    "suite_path",
+    "profile",
+    "seed",
+    "arms"
+  ],
+  "title": "Scout Benchmark Experiment Comparison (v1)",
+  "type": "object"
+}

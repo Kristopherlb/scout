@@ -1,0 +1,18 @@
+{
+  "$id": "https://scout.local/schemas/bench/v1/telemetry_export.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "schema_version": {
+      "const": "scout.telemetry-export/v1"
+    }
+  },
+  "required": [
+    "schema_version",
+    "run_id",
+    "trust_profile",
+    "allowlisted_metrics",
+    "blocked_fields"
+  ],
+  "title": "Scout Allowlisted Telemetry Export (v1)",
+  "type": "object"
+}

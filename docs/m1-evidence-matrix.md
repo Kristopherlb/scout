@@ -1,0 +1,28 @@
+# Scout M1 Verification & Evidence Matrix
+
+This map ties each Milestone 1 Definition-of-Done gate and ENV-01–08
+requirement to executable commands in this repository.
+
+## 1. Definition-of-Done Gate Evidence Map
+
+| Gate | Requirement | Executable Proof Command |
+| --- | --- | --- |
+| **Core portability** | Clean relocated install validates and runs suites without private checkout or second host; macOS & Linux reported separately | `python3 -m unittest tools.tests.test_bench_cli.TestBenchCLIAndRelocation.test_clean_install_relocation_and_unattended_reset -v` |
+| **Domain independence** | Two distinct synthetic suites (`record-transform` CSV/exact-match + `state-reconcile` JSON/rubric) plus a 3rd external suite authored outside Scout without modifying core | `bin/lfd bench conform examples/suites/record_transform && bin/lfd bench conform examples/suites/state_reconcile && python3 -m unittest tools.tests.test_bench_lifecycle_and_safety.TestBenchLifecycleAndSafety.test_third_external_suite_outside_scout_custom_arms_executor_switch_and_independent_grading -v` |
+| **Real execution** | Deterministic executor and real authorized CLI harness via the same contracts, testing both measured and unavailable usage (never substituting 0) | `bin/lfd bench run --experiment examples/suites/record_transform/comparison.yaml && bin/lfd bench run --experiment examples/suites/state_reconcile/comparison.yaml` |
+| **Economics & resilience** | ENV-01–08, exact PRD arithmetic example, missing costs/telemetry, overlapping spans, budget stop, mid-pair resume, cancellation, owned cleanup | `python3 -m unittest tools.tests.test_bench_accounting tools.tests.test_bench_lifecycle_and_safety -v` |
+| **Existing controls** | Legacy protected sandbox, calibration, audit, activation, VWD signed verdict vectors, standards, zero-deps, public hygiene, and walkthrough still pass; local profile cannot promote or activate | `python3 tools/check_standards.py all && python3 tools/ci_checks.py all && python3 tools/ci_checks.py public-release && bin/lfd walkthrough --json && bin/lfd test` |
+| **Future provider** | Neutral `scout.env-request/v1` planned across `local` and `plan-only-graph`, plus drift, insufficient isolation, expired lease, idempotency, partial cleanup, and `unsupported_operation` for `apply` | `bin/lfd bench plan --request examples/env-requests/neutral-lab-request.yaml --provider local && bin/lfd bench plan --request examples/env-requests/neutral-lab-request.yaml --provider plan-only-graph && python3 -m unittest tools.tests.test_bench_providers -v` |
+
+## 2. ENV-01–08 Coverage Map
+
+| ID | Verification Test |
+| --- | --- |
+| ENV-01 | `TestBenchLifecycleAndSafety.test_env01_relocatable_bundle_tamper_rejection_and_rebuild_identity` |
+| ENV-02 | `TestBenchLifecycleAndSafety.test_env02_doctor_hides_secret_values_and_reports_profiles_honestly` |
+| ENV-03 | `TestBenchLifecycleAndSafety.test_env03_broken_telemetry_fails_rehearsal_preflight` |
+| ENV-04 | `TestBenchLifecycleAndSafety.test_env04_and_env07_cross_run_cache_separation_midpair_resume_and_clean` + `TestProviderInterchangeability.test_local_provider_realize_readiness_reset_idempotency_and_owned_destroy` |
+| ENV-05 | `TestBenchLifecycleAndSafety.test_safety_negatives_preflight_dmz_env_scrub_cancellation_and_no_promotion` + `TestM1Accounting.test_missing_usage_and_cost_never_substitute_zero` |
+| ENV-06 | `TestBenchLifecycleAndSafety.test_env06_contaminated_sources_rejected` |
+| ENV-07 | `TestBenchLifecycleAndSafety.test_env04_and_env07_cross_run_cache_separation_midpair_resume_and_clean` |
+| ENV-08 | `TestBenchLifecycleAndSafety.test_env08_budget_stop_and_selective_memory_blocking` |

@@ -1,0 +1,19 @@
+{
+  "$id": "https://scout.local/schemas/bench/v1/bundle.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "schema_version": {
+      "const": "scout.bundle/v1"
+    }
+  },
+  "required": [
+    "schema_version",
+    "bundle_id",
+    "suite_id",
+    "suite_version",
+    "files",
+    "bundle_digest"
+  ],
+  "title": "Scout Self-Contained Development Bundle Manifest (v1)",
+  "type": "object"
+}
