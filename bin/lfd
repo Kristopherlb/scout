@@ -23,6 +23,7 @@ case "$CMD" in
   walkthrough) exec python3 "$HUB_ROOT/tools/lfd_walkthrough.py" --hub-root "$HUB_ROOT" "$@" ;;
   eval)        exec python3 "$HUB_ROOT/tools/lfd_eval.py" "$@" ;;
   vwd-verdict) exec python3 "$HUB_ROOT/tools/vwd_eval_verdict.py" "$@" ;;
+  bench)       exec python3 "$HUB_ROOT/tools/lfd_bench.py" --hub-root "$HUB_ROOT" "$@" ;;
   canaries)    exec bash "$HUB_ROOT/ops/generate-canaries.sh" "$HUB_ROOT/targets/${1:?usage: lfd canaries <target>}" ;;
   test)        exec python3 -m unittest discover -s "$HUB_ROOT/tools/tests" -v ;;
   help)
@@ -45,6 +46,10 @@ lfd — LFD eval hub
                                     (--json emits harmony.eval.scout schema)
   lfd vwd-verdict --bundle PATH     score private paired D/B/L bundle and emit
                                     signed vwd-eval-verdict/v1 JSON
+  lfd bench <verb> ...              reusable local evaluation pipeline (doctor,
+                                    init, schemas, validate, generate, calibrate,
+                                    plan, bundle, verify-bundle, run, report,
+                                    resume, clean, conform)
   lfd canaries <target>             embed fresh canaries in a target's holdout
   lfd review <target> [--k N]       human spot-check: random holdout cases,
                                     expected vs candidate output (hub-side only)

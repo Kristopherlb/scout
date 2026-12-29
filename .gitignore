@@ -7,3 +7,4 @@ __pycache__/
 dashboard/index.html
 targets/*/runs/
 targets/*/.lint-findings.txt
+.scout-bench-state/

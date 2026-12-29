@@ -1,0 +1,434 @@
+#!/usr/bin/env python3
+"""Scout M1 CLI entry point (`bin/lfd bench <verb>`).
+
+Compatible with Scout's version-1 JSON envelope (`tools/lfd_interface.py`) and
+exit codes: 0 success, 1 gate/conformance failure, 2 invalid input/contract,
+3 pending/partial result, 4 infrastructure/isolation failure.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from typing import Any, List, Optional, Sequence
+
+TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
+if TOOLS_DIR not in sys.path:
+    sys.path.insert(0, TOOLS_DIR)
+
+import lfd_interface  # noqa: E402
+from scout_bench import (  # noqa: E402
+    EXIT_FAILURE,
+    EXIT_INFRASTRUCTURE,
+    EXIT_INVALID,
+    EXIT_PENDING,
+    EXIT_SUCCESS,
+)
+from scout_bench.bundle import pack_bundle, verify_bundle  # noqa: E402
+from scout_bench.engine import (  # noqa: E402
+    calibrate_suite,
+    clean_run,
+    conform_suite,
+    format_report_text,
+    generate_cases,
+    report_run,
+    resume_run,
+    run_experiment,
+    validate_suite,
+)
+from scout_bench.errors import BenchError  # noqa: E402
+from scout_bench.isolation import doctor_host  # noqa: E402
+from scout_bench.providers import get_provider  # noqa: E402
+from scout_bench.schemas import (  # noqa: E402
+    export_schemas,
+    get_schemas,
+    scaffold_suite,
+    validate_env_request,
+)
+from scout_bench.yaml_loader import load_data_file  # noqa: E402
+
+
+class _StructuredParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:  # type: ignore[override]
+        raise BenchError(
+            "invalid_arguments",
+            "cli",
+            message,
+            "Run `bin/lfd bench --help` for valid subcommands and options.",
+            exit_code=EXIT_INVALID,
+        )
+
+
+def _default_state_dir(hub_root: str) -> str:
+    env_dir = os.environ.get("SCOUT_BENCH_STATE_DIR", "").strip()
+    if env_dir:
+        return env_dir
+    return os.path.join(os.path.abspath(hub_root), ".scout-bench-state")
+
+
+def _emit(
+    *,
+    as_json: bool,
+    command: str,
+    target: Optional[str],
+    status: str,
+    stage: Optional[str],
+    artifacts: Any,
+    errors: Optional[List[Any]] = None,
+    next_actions: Optional[List[str]] = None,
+    human_text: str = "",
+) -> None:
+    if as_json:
+        doc = lfd_interface.envelope(
+            command=command,
+            target=target,
+            status=status,
+            stage=stage,
+            artifacts=artifacts if isinstance(artifacts, list) else [artifacts],
+            errors=errors or [],
+            next_actions=next_actions or [],
+        )
+        print(json.dumps(doc, indent=2, sort_keys=True))
+    else:
+        if human_text:
+            print(human_text)
+        for err in errors or ():
+            msg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
+            print(f"error: {msg}", file=sys.stderr)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = _StructuredParser(
+        prog="lfd bench",
+        description="Scout M1 reusable local evaluation pipeline.",
+    )
+    parser.add_argument("--hub-root", default=os.path.join(TOOLS_DIR, ".."))
+    sub = parser.add_subparsers(dest="verb", required=True)
+
+    p_doc = sub.add_parser("doctor", help="Discover host capabilities and isolation status")
+    p_doc.add_argument("--profile", default="local", choices=["local", "protected"])
+    p_doc.add_argument("--state-dir", default=None)
+    p_doc.add_argument("--json", action="store_true", dest="as_json")
+
+    p_sch = sub.add_parser("schemas", help="List or export versioned M1 JSON schemas")
+    p_sch.add_argument("--out", default=None, help="Directory to write schema files")
+    p_sch.add_argument("--json", action="store_true", dest="as_json")
+
+    p_init = sub.add_parser("init", help="Scaffold a minimal conformant external suite")
+    p_init.add_argument("dest", help="Destination directory for new suite")
+    p_init.add_argument("--name", default=None, help="Suite identifier (defaults to directory basename)")
+    p_init.add_argument("--json", action="store_true", dest="as_json")
+
+    p_val = sub.add_parser("validate", help="Safely discover and validate a suite without running package code")
+    p_val.add_argument("suite_dir", help="Path to suite directory")
+    p_val.add_argument("--json", action="store_true", dest="as_json")
+
+    p_gen = sub.add_parser("generate", help="Generate seeded immutable participant cases and sealed private refs")
+    p_gen.add_argument("suite_dir", help="Path to suite directory")
+    p_gen.add_argument("--seed", type=int, required=True)
+    p_gen.add_argument("--clock", default=None)
+    p_gen.add_argument("--split", default="dev")
+    p_gen.add_argument("--out", default=None)
+    p_gen.add_argument("--json", action="store_true", dest="as_json")
+
+    p_cal = sub.add_parser("calibrate", help="Run executable calibration checks on a suite")
+    p_cal.add_argument("suite_dir", help="Path to suite directory")
+    p_cal.add_argument("--seed", type=int, default=None)
+    p_cal.add_argument("--clock", default=None)
+    p_cal.add_argument("--json", action="store_true", dest="as_json")
+
+    p_plan = sub.add_parser("plan", help="Plan a neutral environment request against a provider")
+    p_plan.add_argument("--request", required=True, help="Path to scout.env-request/v1 JSON/YAML file")
+    p_plan.add_argument("--provider", default="local", choices=["local", "plan-only-graph"])
+    p_plan.add_argument("--out", default=None, help="Optional output file for the generated plan JSON")
+    p_plan.add_argument("--json", action="store_true", dest="as_json")
+
+    p_bun = sub.add_parser("bundle", help="Pack a self-contained relocatable development bundle (ENV-01)")
+    p_bun.add_argument("suite_dir", help="Path to suite directory")
+    p_bun.add_argument("--out", required=True, help="Output bundle directory")
+    p_bun.add_argument("--experiment", default=None, help="Optional experiment comparison config to include")
+    p_bun.add_argument("--candidate-ref", default=None)
+    p_bun.add_argument("--json", action="store_true", dest="as_json")
+
+    p_vb = sub.add_parser("verify-bundle", help="Verify a relocatable development bundle's digests and paths")
+    p_vb.add_argument("bundle_dir", help="Path to bundle directory")
+    p_vb.add_argument("--expected-digest", default=None)
+    p_vb.add_argument("--json", action="store_true", dest="as_json")
+
+    p_run = sub.add_parser("run", help="Run an experiment comparison config")
+    p_run.add_argument("--experiment", required=True, help="Path to scout.experiment/v1 JSON/YAML file")
+    p_run.add_argument("--state-dir", default=None)
+    p_run.add_argument("--dry-run", action="store_true")
+    p_run.add_argument("--json", action="store_true", dest="as_json")
+
+    p_rep = sub.add_parser("report", help="Render structured and human-readable report for a run")
+    p_rep.add_argument("--last", action="store_true")
+    p_rep.add_argument("--run-id", default=None)
+    p_rep.add_argument("--state-dir", default=None)
+    p_rep.add_argument("--format", default="text", choices=["text", "json", "csv"])
+    p_rep.add_argument("--json", action="store_true", dest="as_json")
+
+    p_res = sub.add_parser("resume", help="Resume an interrupted run (missing slots only)")
+    p_res.add_argument("--last", action="store_true")
+    p_res.add_argument("--run-id", default=None)
+    p_res.add_argument("--state-dir", default=None)
+    p_res.add_argument("--json", action="store_true", dest="as_json")
+
+    p_cln = sub.add_parser("clean", help="Preview or clean owned ephemeral run resources while preserving evidence")
+    p_cln.add_argument("--last", action="store_true")
+    p_cln.add_argument("--run-id", default=None)
+    p_cln.add_argument("--state-dir", default=None)
+    p_cln.add_argument("--dry-run", action="store_true")
+    p_cln.add_argument("--json", action="store_true", dest="as_json")
+
+    p_conf = sub.add_parser("conform", help="Run offline suite conformance verification")
+    p_conf.add_argument("suite_dir", help="Path to suite directory")
+    p_conf.add_argument("--json", action="store_true", dest="as_json")
+
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    as_json = "--json" in (argv if argv is not None else sys.argv[1:])
+    verb = "bench"
+    try:
+        parser = build_parser()
+        args = parser.parse_args(argv)
+        verb = f"bench.{args.verb}"
+        as_json = bool(getattr(args, "as_json", False))
+        hub_root = os.path.abspath(args.hub_root)
+
+        if args.verb == "doctor":
+            state_dir = args.state_dir or _default_state_dir(hub_root)
+            res = doctor_host(profile=args.profile, state_dir=state_dir)
+            lines = [f"scout bench doctor [profile={res['profile']}, status={res['overall_status']}]"]
+            for cap in res["capabilities"]:
+                lines.append(f"  {cap['status']:>9}  {cap['name']}: {cap['detail']}")
+            lines.append(f"  cred refs: {', '.join(res['credential_references']) or '(none)'}")
+            code = EXIT_SUCCESS if res["overall_status"] != "blocked" else EXIT_INFRASTRUCTURE
+            _emit(
+                as_json=as_json,
+                command=verb,
+                target=res["profile"],
+                status="ok" if code == 0 else "blocked",
+                stage="doctor",
+                artifacts=res,
+                human_text="\n".join(lines),
+            )
+            return code
+
+        if args.verb == "schemas":
+            if args.out:
+                written = export_schemas(args.out)
+                payload = {"exported_dir": os.path.abspath(args.out), "files": written}
+                _emit(as_json=as_json, command=verb, target=args.out, status="ok", stage="exported", artifacts=payload, human_text="\n".join(written))
+            else:
+                schemas = get_schemas()
+                payload = {"schemas": sorted(schemas.keys()), "definitions": schemas}
+                _emit(as_json=as_json, command=verb, target=None, status="ok", stage="listed", artifacts=payload, human_text="\n".join(sorted(schemas.keys())))
+            return EXIT_SUCCESS
+
+        if args.verb == "init":
+            suite_id = args.name or os.path.basename(os.path.abspath(args.dest)).lower().replace("_", "-")
+            manifest = scaffold_suite(args.dest, suite_id)
+            _emit(
+                as_json=as_json,
+                command=verb,
+                target=suite_id,
+                status="ok",
+                stage="scaffolded",
+                artifacts={"dest": os.path.abspath(args.dest), "manifest": manifest},
+                human_text=f"scaffolded suite {suite_id!r} at {os.path.abspath(args.dest)}",
+            )
+            return EXIT_SUCCESS
+
+        if args.verb == "validate":
+            info = validate_suite(args.suite_dir)
+            _emit(
+                as_json=as_json,
+                command=verb,
+                target=info["suite_id"],
+                status="ok",
+                stage="validated",
+                artifacts=info,
+                human_text=f"valid suite {info['suite_id']}@{info['version']} ({info['screened_files']} screened files, digest={info['suite_digest'][:16]})",
+            )
+            return EXIT_SUCCESS
+
+        if args.verb == "generate":
+            frozen = generate_cases(
+                args.suite_dir,
+                seed=args.seed,
+                clock=args.clock,
+                split=args.split,
+                out_dir=args.out,
+            )
+            _emit(
+                as_json=as_json,
+                command=verb,
+                target=frozen["suite_id"],
+                status="ok",
+                stage="generated",
+                artifacts=frozen,
+                human_text=f"generated {len(frozen['cases'])} case(s) for {frozen['suite_id']} (seed={frozen['seed']}, digest={frozen['logical_case_digest'][:16]}) at {frozen['out_dir']}",
+            )
+            return EXIT_SUCCESS
+
+        if args.verb == "calibrate":
+            cal = calibrate_suite(args.suite_dir, seed=args.seed, clock=args.clock)
+            lines = [f"calibration [{cal['suite_id']}@{cal['suite_version']}]: {'PASS' if cal['passed'] else 'FAIL'}"]
+            for c in cal["checks"]:
+                lines.append(f"  {'PASS' if c['passed'] else 'FAIL'}  {c['check']}: {c['detail']}")
+            _emit(
+                as_json=as_json,
+                command=verb,
+                target=cal["suite_id"],
+                status="ok" if cal["passed"] else "failed",
+                stage="calibrated",
+                artifacts=cal,
+                human_text="\n".join(lines),
+            )
+            return EXIT_SUCCESS if cal["passed"] else EXIT_FAILURE
+
+        if args.verb == "plan":
+            req = validate_env_request(load_data_file(args.request))
+            prov = get_provider(args.provider)
+            plan = prov.plan(req)
+            if args.out:
+                with open(args.out, "w", encoding="utf-8") as stream:
+                    json.dump(plan, stream, indent=2, sort_keys=True)
+                    stream.write("\n")
+            lines = [
+                f"env plan [provider={plan['provider_id']}, mode={plan['mode']}, actual_infra={plan['actual_infrastructure']}]",
+                f"  plan_fingerprint: {plan['plan_fingerprint']}",
+                f"  resources:        {len(plan['planned_resources'])}",
+                f"  unresolved:       {len(plan['unresolved_capabilities'])}",
+            ]
+            _emit(as_json=as_json, command=verb, target=req["request_id"], status="ok", stage="planned", artifacts=plan, human_text="\n".join(lines))
+            return EXIT_SUCCESS
+
+        if args.verb == "bundle":
+            bm = pack_bundle(
+                args.suite_dir,
+                args.out,
+                experiment_path=args.experiment,
+                candidate_ref=args.candidate_ref,
+            )
+            _emit(
+                as_json=as_json,
+                command=verb,
+                target=bm["bundle_id"],
+                status="ok",
+                stage="bundled",
+                artifacts=bm,
+                human_text=f"bundle {bm['bundle_id']} created at {os.path.abspath(args.out)} (digest={bm['bundle_digest']})",
+            )
+            return EXIT_SUCCESS
+
+        if args.verb == "verify-bundle":
+            res = verify_bundle(args.bundle_dir, expected_digest=args.expected_digest)
+            _emit(
+                as_json=as_json,
+                command=verb,
+                target=res["bundle_id"],
+                status="ok",
+                stage="verified",
+                artifacts=res,
+                human_text=f"verified bundle {res['bundle_id']} ({res['file_count']} files, digest={res['bundle_digest']})",
+            )
+            return EXIT_SUCCESS
+
+        if args.verb == "run":
+            state_dir = args.state_dir or _default_state_dir(hub_root)
+            rep = run_experiment(args.experiment, state_dir=state_dir, dry_run=args.dry_run)
+            if args.dry_run:
+                _emit(
+                    as_json=as_json,
+                    command=verb,
+                    target=rep["experiment_id"],
+                    status="ok",
+                    stage="dry_run",
+                    artifacts=rep,
+                    human_text=f"dry-run {rep['experiment_id']}: suite={rep['suite_id']} arms={rep['arms']} seed={rep['seed']} est_cost={rep['estimated_cost_usd_range']}",
+                )
+                return EXIT_SUCCESS
+            code = EXIT_SUCCESS if rep["status"] == "completed" else EXIT_PENDING
+            _emit(
+                as_json=as_json,
+                command=verb,
+                target=rep["run_id"],
+                status="ok" if code == 0 else rep["status"],
+                stage=rep["status"],
+                artifacts=rep,
+                human_text=format_report_text(rep),
+            )
+            return code
+
+        if args.verb == "report":
+            state_dir = args.state_dir or _default_state_dir(hub_root)
+            rep = report_run(state_dir, run_id=args.run_id)
+            if args.format == "csv" and not as_json:
+                print(rep["csv"], end="")
+                return EXIT_SUCCESS
+            if args.format == "json" or as_json:
+                _emit(as_json=True, command=verb, target=rep["run_id"], status="ok", stage="reported", artifacts=rep)
+                return EXIT_SUCCESS
+            _emit(as_json=False, command=verb, target=rep["run_id"], status="ok", stage="reported", artifacts=rep, human_text=format_report_text(rep))
+            return EXIT_SUCCESS
+
+        if args.verb == "resume":
+            state_dir = args.state_dir or _default_state_dir(hub_root)
+            rep = resume_run(state_dir, run_id=args.run_id)
+            code = EXIT_SUCCESS if rep["status"] == "completed" else EXIT_PENDING
+            _emit(as_json=as_json, command=verb, target=rep["run_id"], status="ok" if code == 0 else rep["status"], stage=rep["status"], artifacts=rep, human_text=format_report_text(rep))
+            return code
+
+        if args.verb == "clean":
+            state_dir = args.state_dir or _default_state_dir(hub_root)
+            res = clean_run(state_dir, run_id=args.run_id, dry_run=args.dry_run)
+            if res["dry_run"]:
+                text = f"clean dry-run [{res['run_id']}]: would remove {len(res['would_remove_paths'])} ephemeral path(s), preserve {len(res['would_preserve_evidence'])} evidence artifact(s)"
+            else:
+                text = f"clean [{res['run_id']}]: status={res['status']}, removed={len(res['removed_paths'])}, preserved={len(res['preserved_evidence'])}, residuals={len(res['residuals'])}"
+            _emit(as_json=as_json, command=verb, target=res["run_id"], status="ok" if not res.get("residuals") else "error", stage=res["status"], artifacts=res, human_text=text)
+            return EXIT_SUCCESS if not res.get("residuals") else EXIT_INFRASTRUCTURE
+
+        if args.verb == "conform":
+            res = conform_suite(args.suite_dir)
+            lines = [f"conformance [{res['suite_id']}@{res['suite_version']}]: {'PASS' if res['conformant'] else 'FAIL'}"]
+            for c in res["checks"]:
+                lines.append(f"  {'PASS' if c['passed'] else 'FAIL'}  {c['check']}: {c['detail']}")
+            _emit(as_json=as_json, command=verb, target=res["suite_id"], status="ok" if res["conformant"] else "failed", stage="conformance", artifacts=res, human_text="\n".join(lines))
+            return EXIT_SUCCESS if res["conformant"] else EXIT_FAILURE
+
+        raise BenchError("unknown_verb", "verb", f"unknown bench subcommand {args.verb!r}", "Run `bin/lfd bench --help`.")
+
+    except BenchError as exc:
+        _emit(
+            as_json=as_json,
+            command=verb,
+            target=None,
+            status="error",
+            stage="rejected",
+            artifacts=[],
+            errors=[exc.to_dict()],
+            next_actions=[exc.correction],
+        )
+        return exc.exit_code
+    except OSError as exc:
+        _emit(
+            as_json=as_json,
+            command=verb,
+            target=None,
+            status="error",
+            stage="infrastructure_error",
+            artifacts=[],
+            errors=[{"code": "infrastructure_failure", "field": "host", "reason": str(exc), "correction": "Check filesystem and process permissions.", "message": str(exc)}],
+        )
+        return EXIT_INFRASTRUCTURE
+
+
+if __name__ == "__main__":
+    sys.exit(main())
