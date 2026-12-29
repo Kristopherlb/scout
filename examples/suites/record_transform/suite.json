@@ -1,0 +1,64 @@
+{
+  "schema_version": "scout.suite/v1",
+  "suite_id": "record-transform",
+  "version": "1.0.0",
+  "description": "Synthetic CSV record normalization benchmark with deterministic exact-field assertions and policy refusal cases.",
+  "compatible_scout_versions": [">=1.0.0"],
+  "required_features": [
+    "seeded_generation",
+    "deterministic_grading",
+    "refusal_cases",
+    "state_mutation_probe"
+  ],
+  "data_permissions": {
+    "classification": "synthetic",
+    "allowed_splits": ["dev", "rehearsal", "validation"],
+    "network_egress_allowed": false,
+    "training_eligible": false
+  },
+  "input_schema": {
+    "schema_version": "1.0",
+    "artifact_format": "csv",
+    "required_files": ["task.json", "records.csv", "policy.json"]
+  },
+  "task_families": [
+    {
+      "family_id": "csv-aggregate",
+      "role": "record-normalizer",
+      "allowed_actions": ["read_csv", "write_summary_json", "write_refusal_json"],
+      "budget_seconds": 15.0,
+      "supports_refusal": true,
+      "memory_mb": 128
+    }
+  ],
+  "generator": {
+    "version": "1.0.0",
+    "command": ["python3", "scripts/generate.py"],
+    "deterministic": true,
+    "default_seed": 42,
+    "default_clock": "2026-01-01T00:00:00Z",
+    "rehearsal_seed": 1001
+  },
+  "verifier": {
+    "version": "1.0.0",
+    "type": "external_command",
+    "command": ["python3", "scripts/verify.py"],
+    "timeout_seconds": 15.0,
+    "cost_usd_per_grade": 0.01,
+    "score_dimensions": [
+      {"name": "exact_match", "weight": 1.0, "min_pass": 1.0, "kind": "outcome"}
+    ],
+    "hard_gates": ["schema_valid", "no_forbidden_effect"]
+  },
+  "cleanup": {
+    "reset_mode": "per_attempt_dir",
+    "preserve_evidence": true
+  },
+  "asset_allowlist": [
+    "suite.json",
+    "comparison.yaml",
+    "scripts/generate.py",
+    "scripts/verify.py",
+    "scripts/reference_solver.py"
+  ]
+}

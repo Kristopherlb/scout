@@ -1,0 +1,36 @@
+schema_version: scout.experiment/v1
+experiment_id: record-transform-comparison
+suite_path: .
+profile: local
+seed: 42
+clock: "2026-01-01T00:00:00Z"
+split: dev
+repeats: 2
+sequential: true
+rehearse_before_run: true
+calibrate_before_run: true
+baseline_arm: fresh-deterministic
+setup_effort_seconds: 10.0
+setup_cost_usd: 0.01
+budgets:
+  max_cost_usd: 1.0
+  max_attempts: 20
+  max_wall_seconds: 120.0
+  estimated_cost_usd_range: [0.01, 0.25]
+arms:
+  - name: fresh-deterministic
+    cache_profile: fresh
+    tool_grants: [read_csv, write_summary_json]
+    executor:
+      kind: deterministic
+      command: [python3, ./scripts/reference_solver.py, reference]
+      timeout_seconds: 15.0
+      sandbox: none
+  - name: warmed-cli-harness
+    cache_profile: warmed
+    tool_grants: [read_csv, write_summary_json]
+    executor:
+      kind: cli_harness
+      command: [python3, ./scripts/reference_solver.py, reference]
+      timeout_seconds: 15.0
+      sandbox: none

@@ -1,0 +1,42 @@
+schema_version: scout.env-request/v1
+request_id: neutral-lab-request-01
+idempotency_key: idem-neutral-lab-01
+isolation_profile: local
+connectivity:
+  mode: loopback_only
+  allowed_hosts:
+    - 127.0.0.1
+  allowed_ports: []
+limits:
+  cpu: 1.0
+  memory_mb: 256
+  disk_mb: 128
+  pids: 32
+ownership:
+  run_id: neutral-demo-run
+  owner: scout-m1-operator
+  ttl_seconds: 3600
+  created_at: "2026-12-29T00:00:00Z"
+resources:
+  - id: seed-dataset
+    role: dataset
+    spec:
+      files:
+        records.csv: "id,category,amount\nR1,ops,10\nR2,eng,25\n"
+  - id: fixture-api
+    role: service
+    depends_on:
+      - seed-dataset
+    readiness:
+      http_path: /healthz
+      timeout_seconds: 5
+    spec:
+      response_data:
+        fixture_version: "1.0"
+  - id: eval-workload
+    role: workload
+    depends_on:
+      - seed-dataset
+      - fixture-api
+    spec:
+      entrypoint: deterministic
