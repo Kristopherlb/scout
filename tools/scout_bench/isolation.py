@@ -23,7 +23,8 @@ import socket
 import subprocess
 import sys
 import tempfile
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from collections.abc import Sequence
+from typing import Any
 
 from . import TELEMETRY_EXPORT_SCHEMA_VERSION
 from .errors import BenchError
@@ -86,7 +87,7 @@ FORBIDDEN_TELEMETRY_KEY_FRAGMENTS = (
 )
 
 
-def _memory_total_mb() -> Optional[int]:
+def _memory_total_mb() -> int | None:
     try:
         if hasattr(os, "sysconf") and "SC_PAGE_SIZE" in os.sysconf_names and "SC_PHYS_PAGES" in os.sysconf_names:
             pages = os.sysconf("SC_PHYS_PAGES")
@@ -98,7 +99,7 @@ def _memory_total_mb() -> Optional[int]:
     return None
 
 
-def _probe_loopback_port() -> Tuple[bool, str]:
+def _probe_loopback_port() -> tuple[bool, str]:
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     cli = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
@@ -115,7 +116,7 @@ def _probe_loopback_port() -> Tuple[bool, str]:
         srv.close()
 
 
-def _probe_docker() -> Tuple[str, str]:
+def _probe_docker() -> tuple[str, str]:
     docker_bin = shutil.which("docker")
     if not docker_bin:
         return "blocked", "docker binary not installed"
@@ -134,7 +135,7 @@ def _probe_docker() -> Tuple[str, str]:
         return "blocked", f"docker probe failed: {exc}"
 
 
-def _probe_sandbox_exec() -> Tuple[str, str]:
+def _probe_sandbox_exec() -> tuple[str, str]:
     if platform.system() != "Darwin":
         return "blocked", "sandbox-exec is macOS-only"
     sb = shutil.which("sandbox-exec")
@@ -155,10 +156,10 @@ def _probe_sandbox_exec() -> Tuple[str, str]:
         return "degraded", f"sandbox-exec probe failed: {exc}"
 
 
-def discover_credential_refs(environ: Optional[Dict[str, str]] = None) -> List[str]:
+def discover_credential_refs(environ: dict[str, str] | None = None) -> list[str]:
     """Return ONLY environment variable names matching credential patterns (never values)."""
     env = environ if environ is not None else os.environ
-    refs: List[str] = []
+    refs: list[str] = []
     for key, val in sorted(env.items()):
         if not val:
             continue
@@ -167,7 +168,7 @@ def discover_credential_refs(environ: Optional[Dict[str, str]] = None) -> List[s
     return refs
 
 
-def doctor_host(profile: str = "local", state_dir: Optional[str] = None) -> Dict[str, Any]:
+def doctor_host(profile: str = "local", state_dir: str | None = None) -> dict[str, Any]:
     """ENV-02: Discover host capabilities by status without printing any secret values."""
     if profile not in ("local", "protected"):
         raise BenchError(
@@ -187,7 +188,7 @@ def doctor_host(profile: str = "local", state_dir: Optional[str] = None) -> Dict
 
     check_dir = os.path.abspath(state_dir) if state_dir else tempfile.gettempdir()
     writable_ok = False
-    disk_free_mb: Optional[int] = None
+    disk_free_mb: int | None = None
     try:
         os.makedirs(check_dir, exist_ok=True)
         probe_path = os.path.join(check_dir, f".scout-doctor-{os.getpid()}")
@@ -277,11 +278,11 @@ def preflight_trust_check(
     private_dir: str,
     network_policy: str,
     allowed_export_fields: Sequence[str],
-    candidate_uid: Optional[int] = None,
-    evaluator_uid: Optional[int] = None,
+    candidate_uid: int | None = None,
+    evaluator_uid: int | None = None,
     sandbox_backend: str = "auto",
     provider_claim_only: bool = False,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Pre-dispatch trust verification (PRD Section 3, Test 1).
 
     Verifies candidate identity, requested profile, effective principal,
@@ -317,7 +318,7 @@ def preflight_trust_check(
         if any(frag in f.lower() for frag in FORBIDDEN_TELEMETRY_KEY_FRAGMENTS)
     ]
 
-    checks: List[Dict[str, Any]] = [
+    checks: list[dict[str, Any]] = [
         {"check": "candidate_identity", "passed": True, "detail": candidate_id},
         {"check": "storage_boundary_disjoint", "passed": boundary_ok, "detail": "private dir disjoint from participant workspace" if boundary_ok else "private dir overlaps participant workspace"},
         {"check": "export_allowlist_safe", "passed": len(forbidden_exports) == 0, "detail": "clean" if not forbidden_exports else f"disallowed fields: {forbidden_exports}"},
@@ -348,7 +349,7 @@ def preflight_trust_check(
 
     if requested_profile == "protected":
         # Protected evaluation: fail closed, NEVER fall back to local development.
-        blockers: List[str] = []
+        blockers: list[str] = []
         if not distinct_principal:
             blockers.append(f"same-principal execution (candidate_uid={c_uid}, evaluator_uid={e_uid}) cannot qualify as protected isolation")
         if network_policy != "none":
@@ -416,9 +417,9 @@ def mark_private_directory(path: str) -> None:
 def screen_sources(
     source_dir: str,
     *,
-    allowlist: Optional[Sequence[str]] = None,
+    allowlist: Sequence[str] | None = None,
     planted_markers: Sequence[str] = (),
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """ENV-06: Screen participant sources before indexing/execution.
 
     Rejects hidden worktrees, answer keys, previous reports, eval/holdout dirs,
@@ -429,9 +430,9 @@ def screen_sources(
     if not os.path.isdir(root_real):
         raise BenchError("missing_source_dir", "source_dir", f"directory does not exist: {source_dir}", "Provide an existing directory to screen.")
 
-    violations: List[Dict[str, str]] = []
-    allowed_files: List[str] = []
-    allow_set: Optional[Set[str]] = None
+    violations: list[dict[str, str]] = []
+    allowed_files: list[str] = []
+    allow_set: set[str] | None = None
     if allowlist is not None:
         allow_set = {p.replace("\\", "/").lstrip("./") for p in allowlist}
 
@@ -512,15 +513,15 @@ def screen_sources(
 
 
 def scrub_participant_env(
-    base_env: Optional[Dict[str, str]] = None,
+    base_env: dict[str, str] | None = None,
     *,
     attempt_home: str,
     attempt_tmp: str,
     attempt_cache: str,
     allowlist: Sequence[str] = (),
-    extra_env: Optional[Dict[str, str]] = None,
+    extra_env: dict[str, str] | None = None,
     private_paths: Sequence[str] = (),
-) -> Dict[str, str]:
+) -> dict[str, str]:
     """Build a minimal scrubbed environment for participant execution.
 
     Strips inherited secrets, credential variables, and any value referencing
@@ -528,7 +529,7 @@ def scrub_participant_env(
     """
     src = dict(base_env if base_env is not None else os.environ)
     allow_set = set(allowlist)
-    priv_variants: List[str] = []
+    priv_variants: list[str] = []
     for p in private_paths:
         if not p:
             continue
@@ -549,7 +550,7 @@ def scrub_participant_env(
         return False
 
     safe_defaults = ("PATH", "LANG", "LC_ALL", "TERM", "TZ", "PYTHONUTF8")
-    env: Dict[str, str] = {}
+    env: dict[str, str] = {}
     for key in safe_defaults:
         if key in src:
             env[key] = src[key]
@@ -584,8 +585,8 @@ def scrub_participant_env(
     return env
 
 
-def _scan_obj_for_markers(obj: Any, planted_markers: Sequence[str], path: str = "$") -> List[str]:
-    hits: List[str] = []
+def _scan_obj_for_markers(obj: Any, planted_markers: Sequence[str], path: str = "$") -> list[str]:
+    hits: list[str] = []
     if isinstance(obj, str):
         if SENTINEL_RE.search(obj):
             hits.append(f"{path}: matched sentinel/canary pattern")
@@ -602,11 +603,11 @@ def _scan_obj_for_markers(obj: Any, planted_markers: Sequence[str], path: str = 
 
 
 def export_telemetry(
-    record: Dict[str, Any],
+    record: dict[str, Any],
     *,
     planted_markers: Sequence[str] = (),
     extra_allowlist: Sequence[str] = (),
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Pre-egress allowlisted telemetry serializer with synthetic sentinel scanning.
 
     Drops any non-allowlisted or disclosing field; scans every permitted field
@@ -618,9 +619,9 @@ def export_telemetry(
         if not any(frag in k.lower() for frag in FORBIDDEN_TELEMETRY_KEY_FRAGMENTS)
     }
 
-    allowlisted_metrics: Dict[str, Any] = {}
-    blocked_fields: List[Dict[str, str]] = []
-    sentinel_hits: List[str] = []
+    allowlisted_metrics: dict[str, Any] = {}
+    blocked_fields: list[dict[str, str]] = []
+    sentinel_hits: list[str] = []
 
     for key, val in sorted(record.items()):
         if key not in allowed_keys or any(frag in key.lower() for frag in FORBIDDEN_TELEMETRY_KEY_FRAGMENTS):

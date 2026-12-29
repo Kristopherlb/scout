@@ -21,7 +21,8 @@ import subprocess
 import tempfile
 import threading
 import time
-from typing import Any, Dict, List, Optional, Sequence
+from collections.abc import Sequence
+from typing import Any
 
 from .errors import BenchError
 from .isolation import scrub_participant_env
@@ -108,8 +109,8 @@ def _resolve_command_tokens(
     workspace_dir: str,
     case_id: str,
     arm_name: str,
-) -> List[str]:
-    resolved: List[str] = []
+) -> list[str]:
+    resolved: list[str] = []
     for tok in command:
         val = (
             tok.replace("{suite_dir}", suite_dir)
@@ -132,7 +133,7 @@ def _resolve_command_tokens(
 
 def run_attempt_executor(
     *,
-    arm_config: Dict[str, Any],
+    arm_config: dict[str, Any],
     attempt_id: str,
     case_id: str,
     suite_dir: str,
@@ -142,10 +143,10 @@ def run_attempt_executor(
     attempt_cache: str,
     private_paths: Sequence[str],
     budget_seconds: float,
-    experiment_budgets: Optional[Dict[str, Any]] = None,
-    cancel_event: Optional[threading.Event] = None,
-    telemetry_dir: Optional[str] = None,
-) -> Dict[str, Any]:
+    experiment_budgets: dict[str, Any] | None = None,
+    cancel_event: threading.Event | None = None,
+    telemetry_dir: str | None = None,
+) -> dict[str, Any]:
     """Execute one attempt using either `deterministic` or `cli_harness` executor."""
     ex = arm_config["executor"]
     kind = ex["kind"]
@@ -213,7 +214,7 @@ def run_attempt_executor(
         private_paths=private_paths,
     )
 
-    seatbelt_profile_file: Optional[str] = None
+    seatbelt_profile_file: str | None = None
     exec_cmd = cmd
     applied_sandbox = "none"
     if sandbox_pref in ("seatbelt", "auto") and platform.system() == "Darwin" and shutil.which("sandbox-exec"):
@@ -242,7 +243,7 @@ def run_attempt_executor(
 
     t0 = time.monotonic()
     status = "completed"
-    returncode: Optional[int] = None
+    returncode: int | None = None
     stdout_text = ""
     stderr_text = ""
     cancelled = False
@@ -296,8 +297,8 @@ def run_attempt_executor(
     elapsed_ms = round((time.monotonic() - t0) * 1000.0, 3)
 
     # Collect usage events from declared usage channel (never substitute 0 for missing)
-    events: List[Dict[str, Any]] = []
-    telemetry_fault: Optional[str] = None
+    events: list[dict[str, Any]] = []
+    telemetry_fault: str | None = None
     if usage_mode == "broken_telemetry":
         telemetry_fault = "configured telemetry channel failed health check"
     elif os.path.isfile(usage_out_path):

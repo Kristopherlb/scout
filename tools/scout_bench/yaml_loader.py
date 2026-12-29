@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from typing import Any, List, Tuple
+from typing import Any
 
 from .errors import BenchError
 
@@ -41,7 +41,7 @@ def _strip_comment(line: str) -> str:
     return line
 
 
-def _split_key_value(text: str) -> Tuple[str, str, bool]:
+def _split_key_value(text: str) -> tuple[str, str, bool]:
     in_single = False
     in_double = False
     escaped = False
@@ -115,9 +115,9 @@ def _parse_scalar(raw: str, source: str, lineno: int) -> Any:
     return val
 
 
-def _split_flow_items(inner: str) -> List[str]:
-    items: List[str] = []
-    buf: List[str] = []
+def _split_flow_items(inner: str) -> list[str]:
+    items: list[str] = []
+    buf: list[str] = []
     depth = 0
     in_single = False
     in_double = False
@@ -185,7 +185,7 @@ def parse_yaml_or_json(text: str, source: str = "<input>") -> Any:
                 "Fix the JSON syntax error at the indicated line.",
             ) from exc
 
-    lines: List[Tuple[int, int, str]] = []
+    lines: list[tuple[int, int, str]] = []
     for lineno, raw_line in enumerate(text.splitlines(), start=1):
         if "\t" in raw_line[: len(raw_line) - len(raw_line.lstrip(" \t"))]:
             raise BenchError(
@@ -210,14 +210,14 @@ def parse_yaml_or_json(text: str, source: str = "<input>") -> Any:
             "Provide a valid JSON or YAML object.",
         )
 
-    def parse_block(index: int, min_indent: int) -> Tuple[Any, int]:
+    def parse_block(index: int, min_indent: int) -> tuple[Any, int]:
         lineno, indent, content = lines[index]
         if content.startswith("- ") or content == "-":
             return parse_list(index, indent)
         return parse_mapping(index, indent)
 
-    def parse_list(index: int, base_indent: int) -> Tuple[List[Any], int]:
-        result: List[Any] = []
+    def parse_list(index: int, base_indent: int) -> tuple[list[Any], int]:
+        result: list[Any] = []
         while index < len(lines):
             lineno, indent, content = lines[index]
             if indent < base_indent:
@@ -295,7 +295,7 @@ def parse_yaml_or_json(text: str, source: str = "<input>") -> Any:
                 index += 1
         return result, index
 
-    def parse_mapping(index: int, base_indent: int) -> Tuple[dict[str, Any], int]:
+    def parse_mapping(index: int, base_indent: int) -> tuple[dict[str, Any], int]:
         result: dict[str, Any] = {}
         while index < len(lines):
             lineno, indent, content = lines[index]
@@ -365,7 +365,7 @@ def load_data_file(path: str) -> Any:
             "Provide an existing path to a JSON or YAML file.",
         )
     try:
-        with open(path, "r", encoding="utf-8") as stream:
+        with open(path, encoding="utf-8") as stream:
             text = stream.read()
     except (OSError, UnicodeDecodeError) as exc:
         raise BenchError(

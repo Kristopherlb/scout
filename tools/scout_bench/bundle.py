@@ -14,7 +14,7 @@ import hashlib
 import json
 import os
 import shutil
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 from . import BUNDLE_SCHEMA_VERSION
 from .errors import BenchError
@@ -36,7 +36,7 @@ def _canonical_sha256(doc: Any) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _load_suite_manifest_file(suite_dir: str) -> Tuple[str, Dict[str, Any]]:
+def _load_suite_manifest_file(suite_dir: str) -> tuple[str, dict[str, Any]]:
     for name in ("suite.json", "suite.yaml", "suite.yml"):
         candidate = os.path.join(suite_dir, name)
         if os.path.isfile(candidate):
@@ -54,10 +54,10 @@ def pack_bundle(
     suite_dir: str,
     out_dir: str,
     *,
-    experiment_path: Optional[str] = None,
-    candidate_ref: Optional[str] = None,
-    created_at: Optional[str] = None,
-) -> Dict[str, Any]:
+    experiment_path: str | None = None,
+    candidate_ref: str | None = None,
+    created_at: str | None = None,
+) -> dict[str, Any]:
     """Build a self-contained, relocatable development bundle at `out_dir`."""
     suite_real = os.path.realpath(suite_dir)
     manifest_name, manifest = _load_suite_manifest_file(suite_real)
@@ -92,7 +92,7 @@ def pack_bundle(
     export_schemas(os.path.join(out_real, "schemas"))
 
     # Copy and normalize experiment config with relative suite_path="suite"
-    exp_rel_path: Optional[str] = None
+    exp_rel_path: str | None = None
     if experiment_path:
         exp_doc = validate_experiment_config(load_data_file(experiment_path))
         normalized_exp = dict(exp_doc)
@@ -103,7 +103,7 @@ def pack_bundle(
             stream.write("\n")
 
     # Compute sorted relative file inventory & SHA-256 digests
-    file_entries: List[Dict[str, Any]] = []
+    file_entries: list[dict[str, Any]] = []
     for root, dirs, files in os.walk(out_real):
         dirs.sort()
         for fname in sorted(files):
@@ -126,7 +126,7 @@ def pack_bundle(
     bundle_digest = _canonical_sha256(identity_material)
     bundle_id = f"{manifest['suite_id']}-{manifest['version']}-{bundle_digest[:12]}"
 
-    bundle_manifest: Dict[str, Any] = {
+    bundle_manifest: dict[str, Any] = {
         "schema_version": BUNDLE_SCHEMA_VERSION,
         "bundle_id": bundle_id,
         "suite_id": manifest["suite_id"],
@@ -156,7 +156,7 @@ def pack_bundle(
     return bundle_manifest
 
 
-def verify_bundle(bundle_dir: str, *, expected_digest: Optional[str] = None) -> Dict[str, Any]:
+def verify_bundle(bundle_dir: str, *, expected_digest: str | None = None) -> dict[str, Any]:
     """Verify a relocatable bundle's manifest, relative paths, and per-file SHA-256 digests."""
     bundle_real = os.path.realpath(bundle_dir)
     manifest_path = os.path.join(bundle_real, "bundle-manifest.json")

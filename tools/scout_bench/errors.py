@@ -7,7 +7,7 @@ internals.
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+from typing import Any
 
 
 class BenchError(ValueError):
@@ -21,7 +21,7 @@ class BenchError(ValueError):
         correction: str,
         *,
         exit_code: int = 2,
-        details: Optional[Dict[str, Any]] = None,
+        details: dict[str, Any] | None = None,
     ) -> None:
         self.code = code
         self.field = field
@@ -31,8 +31,8 @@ class BenchError(ValueError):
         self.details = details or {}
         super().__init__(f"{code} [{field}]: {reason}. Fix: {correction}")
 
-    def to_dict(self) -> Dict[str, Any]:
-        payload: Dict[str, Any] = {
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
             "code": self.code,
             "field": self.field,
             "reason": self.reason,
