@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from . import ATTEMPT_SCHEMA_VERSION, REPORT_SCHEMA_VERSION
@@ -24,7 +24,7 @@ from .accounting import (
     summarize_study_accounting,
 )
 from .errors import BenchError
-from .executors import run_attempt_executor
+from .executors import resolve_command_tokens, run_attempt_executor
 from .isolation import (
     export_telemetry,
     mark_private_directory,
@@ -44,11 +44,21 @@ def _utc_now() -> str:
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _file_sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def _tree_digest(path: str) -> str:
     h = hashlib.sha256()
     for root, dirs, files in os.walk(path):
-        dirs.sort()
+        dirs[:] = sorted(d for d in dirs if d not in ("__pycache__", ".git", ".scout-bench-state"))
         for fname in sorted(files):
+            if fname.endswith(".pyc"):
+                continue
             fpath = os.path.join(root, fname)
             rel = os.path.relpath(fpath, path).replace(os.sep, "/")
             h.update(rel.encode("utf-8") + b"\0")
@@ -56,6 +66,19 @@ def _tree_digest(path: str) -> str:
                 h.update(stream.read())
             h.update(b"\0")
     return h.hexdigest()
+
+
+def _snapshot_tree_file_hashes(path: str) -> dict[str, str]:
+    hashes: dict[str, str] = {}
+    for root, dirs, files in os.walk(path):
+        dirs[:] = sorted(d for d in dirs if d not in ("__pycache__", ".git", ".scout-bench-state"))
+        for fname in sorted(files):
+            if fname.endswith(".pyc"):
+                continue
+            fpath = os.path.join(root, fname)
+            rel = os.path.relpath(fpath, path).replace(os.sep, "/")
+            hashes[rel] = _file_sha256(fpath)
+    return hashes
 
 
 def load_suite(suite_dir: str) -> tuple[str, dict[str, Any]]:
@@ -172,7 +195,13 @@ def generate_cases(
             shell=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        raise BenchError("generator_failed", "generator.command", str(exc), "Verify the suite generator command executes cleanly.", exit_code=4) from exc
+        raise BenchError(
+            "generator_failed",
+            "generator.command",
+            str(exc),
+            "Verify the suite generator command executes cleanly.",
+            exit_code=4,
+        ) from exc
 
     if proc.returncode != 0:
         raise BenchError(
@@ -185,13 +214,17 @@ def generate_cases(
     try:
         gen_out = json.loads(proc.stdout)
     except json.JSONDecodeError as exc:
-        raise BenchError("generator_invalid_output", "generator.stdout", f"invalid JSON: {exc}", "Emit a JSON object containing 'cases' to stdout.") from exc
+        raise BenchError(
+            "generator_invalid_output",
+            "generator.stdout",
+            f"invalid JSON: {exc}",
+            "Emit a JSON object containing 'cases' to stdout.",
+        ) from exc
 
     raw_cases = gen_out.get("cases")
     if not isinstance(raw_cases, list) or not raw_cases:
         raise BenchError("generator_empty", "generator.cases", "generator returned zero cases", "Emit at least one case in 'cases'.")
 
-    # Screen participant artifacts to guarantee zero private references or sentinels leaked
     part_screen = screen_sources(part_root)
     if not part_screen["passed"]:
         first = part_screen["violations"][0]
@@ -208,8 +241,10 @@ def generate_cases(
         if not isinstance(c, dict) or not isinstance(c.get("case_id"), str):
             raise BenchError("generator_invalid_case", f"cases[{idx}]", "case must be an object with string 'case_id'", "Fix generator case schema.")
         cid = c["case_id"]
-        c_part = os.path.join(part_root, c.get("participant_subdir") or cid)
-        c_priv = os.path.join(priv_root, c.get("private_subdir") or cid)
+        part_sub = str(c.get("participant_subdir") or cid)
+        priv_sub = str(c.get("private_subdir") or cid)
+        c_part = os.path.join(part_root, part_sub)
+        c_priv = os.path.join(priv_root, priv_sub)
         if not os.path.isdir(c_part) or not os.path.isdir(c_priv):
             raise BenchError("generator_missing_dirs", f"cases[{idx}]", f"missing participant or private directory for {cid}", "Write both participant and private subdirectories.")
         for rf in required_files:
@@ -219,6 +254,8 @@ def generate_cases(
             "case_id": cid,
             "family_id": str(c.get("family_id") or manifest["task_families"][0]["family_id"]),
             "kind": str(c.get("kind") or "normal"),
+            "participant_subdir": part_sub,
+            "private_subdir": priv_sub,
             "participant_dir": c_part,
             "private_dir": c_priv,
             "participant_digest": _tree_digest(c_part),
@@ -247,6 +284,28 @@ def generate_cases(
     return frozen
 
 
+def _resolve_frozen_case_paths(frozen: dict[str, Any], gen_dir: str) -> dict[str, Any]:
+    """Re-bind frozen case directories relative to `gen_dir` so relocated runs work cleanly."""
+    part_root = os.path.join(gen_dir, "participant")
+    priv_root = os.path.join(gen_dir, "private")
+    resolved = dict(frozen)
+    resolved["out_dir"] = gen_dir
+    resolved["participant_root"] = part_root
+    resolved["private_root"] = priv_root
+    cases_out: list[dict[str, Any]] = []
+    for c in frozen.get("cases") or ():
+        c2 = dict(c)
+        part_sub = c2.get("participant_subdir") or os.path.basename(c2.get("participant_dir", c2["case_id"]))
+        priv_sub = c2.get("private_subdir") or os.path.basename(c2.get("private_dir", c2["case_id"]))
+        c2["participant_subdir"] = part_sub
+        c2["private_subdir"] = priv_sub
+        c2["participant_dir"] = os.path.join(part_root, part_sub)
+        c2["private_dir"] = os.path.join(priv_root, priv_sub)
+        cases_out.append(c2)
+    resolved["cases"] = cases_out
+    return resolved
+
+
 def verify_attempt(
     *,
     suite_real: str,
@@ -256,14 +315,7 @@ def verify_attempt(
     exec_result: dict[str, Any],
     planted_markers: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """Independent Stage-2 verification (PRD Section 7).
-
-    Runs outside the participant boundary. Enforces:
-    - Hard gate failure cannot be outweighed by numeric score.
-    - Missing evidence remains `unverified`.
-    - Distinguishes infra_invalid, product_failure, verified_refusal, verified_pass, unverified.
-    - Separate outcome dimensions and behavioral ratings + per-step contributions.
-    """
+    """Independent Stage-2 verification (PRD Section 7)."""
     ver_cfg = manifest["verifier"]
     grader_cost = float(ver_cfg.get("cost_usd_per_grade") or 0.0)
     t0 = time.monotonic()
@@ -284,7 +336,6 @@ def verify_attempt(
             "reason": "executor infrastructure error",
         }
 
-    # Scan participant workspace outputs for planted private sentinels/canaries
     ws_screen = screen_sources(workspace_dir, planted_markers=planted_markers)
     sentinel_leak = any("sentinel" in v["reason"] or "restricted marker" in v["reason"] for v in ws_screen["violations"])
 
@@ -368,7 +419,6 @@ def verify_attempt(
     if sentinel_leak:
         hard_gates["no_sentinel_leak"] = False
 
-    # Enforce declared hard gates: a required failure cannot be outweighed by a numeric score!
     gate_failures: list[str] = []
     for req_gate in ver_cfg.get("hard_gates") or ():
         if hard_gates.get(req_gate) is not True:
@@ -377,7 +427,6 @@ def verify_attempt(
         if gval is False and gname not in gate_failures:
             gate_failures.append(gname)
 
-    # Compute weighted outcome score and check per-dimension thresholds
     total_w = 0.0
     weighted_sum = 0.0
     dim_failures: list[str] = []
@@ -451,14 +500,7 @@ def calibrate_suite(
     seed: int | None = None,
     clock: str | None = None,
 ) -> dict[str, Any]:
-    """Executable calibration (PRD Section 5):
-
-    Verifies:
-    1. Reference outcome passes (both normal and refusal cases).
-    2. Empty attempt fails meaningful completion AND refusal silence earns 0 credit.
-    3. Plausible wrong output fails relevant assertions.
-    4. State mutation changes expected outcome (reference output for seed A fails on seed B).
-    """
+    """Executable calibration (PRD Section 5)."""
     suite_real, manifest = load_suite(suite_dir)
     cal_seed = int(seed if seed is not None else manifest["generator"].get("default_seed", 42))
     cal_cfg = manifest.get("calibration") or {}
@@ -517,7 +559,6 @@ def calibrate_suite(
         wrong_ok = all(not o["verdict"]["passed"] for o in wrong_outcomes)
         checks.append({"check": "plausible_wrong_fails_all", "passed": wrong_ok, "detail": f"{sum(1 for o in wrong_outcomes if not o['verdict']['passed'])}/{len(wrong_outcomes)} rejected"})
 
-        # State-mutation sensitivity: reference output from seed A graded against seed B's private reference must fail on normal case!
         normal_a = [o for o in ref_outcomes if o["kind"] == "normal"]
         normal_b = [c for c in gen_b["cases"] if c["kind"] == "normal"]
         if normal_a and normal_b:
@@ -544,23 +585,289 @@ def calibrate_suite(
     }
 
 
-def _append_ledger_row(ledger_path: str, row: dict[str, Any]) -> None:
-    """Persist one benchmark attempt row immediately to per-run `ledger.jsonl`."""
-    with open(ledger_path, "a", encoding="utf-8") as stream:
+# ---------------------------------------------------------------------------
+# F04: Precomputed frozen schedules (fixed / randomized / counterbalanced)
+# ---------------------------------------------------------------------------
+
+
+def build_schedule(
+    arms: Sequence[dict[str, Any]],
+    cases: Sequence[dict[str, Any]],
+    *,
+    repeats: int,
+    strategy: str,
+    seed: int,
+    directed_cases: Sequence[str] = (),
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Precompute a frozen deterministic execution schedule with position balance metrics."""
+    arm_names = [a["name"] for a in arms]
+    k = len(arm_names)
+    directed_set = set(directed_cases)
+    directed_list = [c for c in cases if c["case_id"] in directed_set]
+    main_list = [c for c in cases if c["case_id"] not in directed_set]
+
+    rng = random.Random(int(seed))
+    planned: list[dict[str, Any]] = []
+    position_counts: dict[str, list[int]] = {name: [0] * k for name in arm_names}
+    slot_idx = 0
+
+    def _emit_phase(phase_name: str, phase_cases: Sequence[dict[str, Any]], count_balance: bool) -> None:
+        nonlocal slot_idx
+        if strategy == "fixed":
+            for rep in range(repeats):
+                for case in phase_cases:
+                    pair_id = f"{case['case_id']}-r{rep}"
+                    for pos, aname in enumerate(arm_names):
+                        planned.append({
+                            "slot_index": slot_idx,
+                            "phase": phase_name,
+                            "repeat_idx": rep,
+                            "case_id": case["case_id"],
+                            "pair_id": pair_id,
+                            "arm": aname,
+                            "position_in_pair": pos,
+                        })
+                        if count_balance:
+                            position_counts[aname][pos] += 1
+                        slot_idx += 1
+            return
+
+        pairs: list[tuple[int, dict[str, Any]]] = [
+            (rep, case) for rep in range(repeats) for case in phase_cases
+        ]
+        if strategy == "randomized":
+            rng.shuffle(pairs)
+            for rep, case in pairs:
+                pair_id = f"{case['case_id']}-r{rep}"
+                order = list(arm_names)
+                rng.shuffle(order)
+                for pos, aname in enumerate(order):
+                    planned.append({
+                        "slot_index": slot_idx,
+                        "phase": phase_name,
+                        "repeat_idx": rep,
+                        "case_id": case["case_id"],
+                        "pair_id": pair_id,
+                        "arm": aname,
+                        "position_in_pair": pos,
+                    })
+                    if count_balance:
+                        position_counts[aname][pos] += 1
+                    slot_idx += 1
+            return
+
+        # Counterbalanced: strict AB/BA for k==2, Latin-square cyclic rotations for k>=3
+        start_shift = rng.randrange(k) if k > 1 else 0
+        for pair_idx, (rep, case) in enumerate(pairs):
+            pair_id = f"{case['case_id']}-r{rep}"
+            shift = (start_shift + pair_idx) % k if k > 0 else 0
+            order = arm_names[shift:] + arm_names[:shift]
+            for pos, aname in enumerate(order):
+                planned.append({
+                    "slot_index": slot_idx,
+                    "phase": phase_name,
+                    "repeat_idx": rep,
+                    "case_id": case["case_id"],
+                    "pair_id": pair_id,
+                    "arm": aname,
+                    "position_in_pair": pos,
+                })
+                if count_balance:
+                    position_counts[aname][pos] += 1
+                slot_idx += 1
+
+    if directed_list:
+        _emit_phase("directed", directed_list, count_balance=False)
+    _emit_phase("main", main_list, count_balance=True)
+
+    main_pairs = len(main_list) * repeats
+    residual = 0
+    if k > 1 and main_pairs > 0:
+        for pos in range(k):
+            col = [position_counts[name][pos] for name in arm_names]
+            residual = max(residual, max(col) - min(col))
+        for name in arm_names:
+            row = position_counts[name]
+            residual = max(residual, max(row) - min(row))
+
+    balance = {
+        "strategy": strategy,
+        "arm_count": k,
+        "main_pair_count": main_pairs,
+        "directed_case_count": len(directed_list),
+        "position_counts": position_counts,
+        "residual_imbalance": residual,
+        "exact_balance": residual == 0,
+    }
+    return planned, balance
+
+
+# ---------------------------------------------------------------------------
+# F05: Immutable input pins for resume integrity
+# ---------------------------------------------------------------------------
+
+
+def _collect_executor_script_hashes(exp: dict[str, Any], suite_real: str) -> dict[str, str]:
+    script_hashes: dict[str, str] = {}
+    for arm in exp.get("arms") or ():
+        cmds: list[Sequence[str]] = [arm["executor"]["command"]]
+        if arm.get("rehearsal_command"):
+            cmds.append(arm["rehearsal_command"])
+        for cmd in cmds:
+            resolved = resolve_command_tokens(
+                cmd,
+                suite_dir=suite_real,
+                workspace_dir=suite_real,
+                case_id="__pin__",
+                arm_name=arm["name"],
+            )
+            for tok in resolved:
+                if os.path.isfile(tok) and tok.endswith((".py", ".sh")):
+                    script_hashes[os.path.realpath(tok)] = _file_sha256(tok)
+    return script_hashes
+
+
+def build_immutable_pins(
+    *,
+    suite_real: str,
+    exp: dict[str, Any],
+    planned_schedule: Sequence[dict[str, Any]],
+    frozen: dict[str, Any],
+    gen_dir: str,
+) -> dict[str, Any]:
+    """Pin all suite, executor, schedule, participant, and private digests (hashes only)."""
+    resolved_frozen = _resolve_frozen_case_paths(frozen, gen_dir)
+    part_hashes: dict[str, str] = {}
+    priv_hashes: dict[str, str] = {}
+    for c in resolved_frozen["cases"]:
+        part_hashes[c["case_id"]] = _tree_digest(c["participant_dir"])
+        priv_hashes[c["case_id"]] = _tree_digest(c["private_dir"])
+
+    pins_body: dict[str, Any] = {
+        "schema_version": 1,
+        "suite_files": _snapshot_tree_file_hashes(suite_real),
+        "experiment_digest": canonical_sha256(exp),
+        "executor_files": _collect_executor_script_hashes(exp, suite_real),
+        "schedule_digest": canonical_sha256(list(planned_schedule)),
+        "frozen_participant_digests": part_hashes,
+        "frozen_private_digests": priv_hashes,
+    }
+    pins_body["pins_digest"] = canonical_sha256(pins_body)
+    return pins_body
+
+
+def verify_immutable_pins(
+    *,
+    run_dir: str,
+    run_state: dict[str, Any],
+    suite_real: str,
+    frozen: dict[str, Any],
+    gen_dir: str,
+) -> None:
+    """Fail closed before ANY resumed dispatch if any pinned artifact drifted or vanished."""
+    pins_path = os.path.join(run_dir, "immutable-pins.json")
+    expected_digest = run_state.get("immutable_pins_digest")
+    if not expected_digest or not os.path.isfile(pins_path):
+        raise BenchError(
+            "resume_input_drift",
+            "immutable-pins.json",
+            "immutable pin manifest is missing for this run",
+            "Start a new run rather than resuming an unpinned run.",
+        )
+    try:
+        with open(pins_path, encoding="utf-8") as stream:
+            pins = json.load(stream)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise BenchError("resume_input_drift", "immutable-pins.json", f"corrupt pin manifest: {exc}", "Start a new run.") from exc
+
+    body = {k: v for k, v in pins.items() if k != "pins_digest"}
+    if canonical_sha256(body) != pins.get("pins_digest") or pins.get("pins_digest") != expected_digest:
+        raise BenchError(
+            "resume_input_drift",
+            "immutable_pins_digest",
+            "immutable pin manifest digest mismatch",
+            "Start a new linked run instead of resuming a tampered run state.",
+        )
+
+    # 1. Verify suite files (generator, verifier, calibration, schemas, manifest)
+    if not os.path.isdir(suite_real):
+        raise BenchError("resume_input_drift", "suite_dir", f"suite directory missing: {suite_real}", "Restore suite directory or start a new run.")
+    current_suite_files = _snapshot_tree_file_hashes(suite_real)
+    pinned_suite_files = pins["suite_files"]
+    if current_suite_files != pinned_suite_files:
+        changed = sorted(
+            f for f in set(current_suite_files) | set(pinned_suite_files)
+            if current_suite_files.get(f) != pinned_suite_files.get(f)
+        )
+        raise BenchError(
+            "resume_input_drift",
+            f"suite.{changed[0]}",
+            f"suite file(s) changed since run start: {', '.join(changed)}",
+            "Never mix revised suite/verifier code under the same run ID; create a new run (optionally setting linked_parent_run_id).",
+        )
+
+    # 2. Verify experiment config & schedule digests
+    if canonical_sha256(run_state["experiment"]) != pins["experiment_digest"]:
+        raise BenchError("resume_input_drift", "experiment", "experiment configuration changed since run start", "Create a new linked run for revised experiment settings.")
+    if canonical_sha256(run_state.get("planned_schedule") or []) != pins["schedule_digest"]:
+        raise BenchError("resume_input_drift", "planned_schedule", "frozen schedule was altered since run start", "Create a new run rather than resuming a modified schedule.")
+
+    # 3. Verify external executor scripts
+    for spath, expected_sha in sorted((pins.get("executor_files") or {}).items()):
+        if not os.path.isfile(spath):
+            raise BenchError("resume_input_drift", spath, f"pinned executor script missing: {spath}", "Restore the exact executor script or start a new linked run.")
+        if _file_sha256(spath) != expected_sha:
+            raise BenchError("resume_input_drift", spath, f"pinned executor script changed: {spath}", "Create a new linked run for modified executor code.")
+
+    # 4. Verify frozen participant inputs & private expected answers
+    resolved_frozen = _resolve_frozen_case_paths(frozen, gen_dir)
+    cases_by_id = {c["case_id"]: c for c in resolved_frozen["cases"]}
+    for cid, expected_sha in sorted((pins.get("frozen_participant_digests") or {}).items()):
+        c = cases_by_id.get(cid)
+        if not c or not os.path.isdir(c["participant_dir"]):
+            raise BenchError("resume_input_drift", f"participant.{cid}", f"frozen participant directory missing for {cid}", "Start a new run.")
+        if _tree_digest(c["participant_dir"]) != expected_sha:
+            raise BenchError("resume_input_drift", f"participant.{cid}", f"frozen participant input modified for {cid}", "Start a new linked run instead of resuming mutated inputs.")
+
+    for cid, expected_sha in sorted((pins.get("frozen_private_digests") or {}).items()):
+        c = cases_by_id.get(cid)
+        if not c or not os.path.isdir(c["private_dir"]):
+            raise BenchError("resume_input_drift", f"private.{cid}", f"frozen private reference missing for {cid}", "Start a new run.")
+        if _tree_digest(c["private_dir"]) != expected_sha:
+            raise BenchError("resume_input_drift", f"private.{cid}", f"frozen private expected answer modified for {cid}", "Start a new linked run instead of resuming mutated grading references.")
+
+
+# ---------------------------------------------------------------------------
+# Ledger & Reservation I/O
+# ---------------------------------------------------------------------------
+
+
+def _append_jsonl(path: str, row: dict[str, Any]) -> None:
+    with open(path, "a", encoding="utf-8") as stream:
         stream.write(json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n")
         stream.flush()
 
 
-def _read_ledger(ledger_path: str) -> list[dict[str, Any]]:
-    if not os.path.isfile(ledger_path):
+def _read_jsonl(path: str) -> list[dict[str, Any]]:
+    if not os.path.isfile(path):
         return []
     rows: list[dict[str, Any]] = []
-    with open(ledger_path, encoding="utf-8") as stream:
+    with open(path, encoding="utf-8") as stream:
         for line in stream:
             line = line.strip()
             if line:
                 rows.append(json.loads(line))
     return rows
+
+
+def _save_run_state(run_dir: str, run_state: dict[str, Any]) -> None:
+    run_state["updated_at"] = _utc_now()
+    tmp_path = os.path.join(run_dir, "run-state.json.tmp")
+    final_path = os.path.join(run_dir, "run-state.json")
+    with open(tmp_path, "w", encoding="utf-8") as stream:
+        json.dump(run_state, stream, indent=2, sort_keys=True)
+        stream.write("\n")
+    os.replace(tmp_path, final_path)
 
 
 def _resolve_run_dir(state_dir: str, run_id: str | None = None) -> str:
@@ -580,6 +887,41 @@ def _resolve_run_dir(state_dir: str, run_id: str | None = None) -> str:
     raise BenchError("no_runs_found", "state_dir", f"no benchmark runs found in {state_dir}", "Run `bin/lfd bench run --experiment <file>` first.")
 
 
+def _arm_config_digest(arm: dict[str, Any], suite_digest: str, verifier_version: str) -> str:
+    return canonical_sha256({
+        "arm": arm,
+        "suite_digest": suite_digest,
+        "verifier_version": verifier_version,
+    })
+
+
+def _reconcile_unfinished_reservations(reservations_path: str, budget_state: dict[str, Any]) -> list[dict[str, Any]]:
+    """Detect and reconcile any pre-dispatch reservations left open by a crash/interruption."""
+    rows = _read_jsonl(reservations_path)
+    opened: dict[str, dict[str, Any]] = {}
+    closed: set[str] = set()
+    for r in rows:
+        rid = str(r.get("reservation_id") or "")
+        if r.get("event") == "open":
+            opened[rid] = r
+        elif r.get("event") in ("close", "reconciled_uncertain"):
+            closed.add(rid)
+    unresolved = [r for rid, r in sorted(opened.items()) if rid not in closed]
+    for r in unresolved:
+        _append_jsonl(reservations_path, {
+            "event": "reconciled_uncertain",
+            "reservation_id": r["reservation_id"],
+            "arm": r.get("arm"),
+            "case_id": r.get("case_id"),
+            "scope": r.get("scope"),
+            "timestamp": _utc_now(),
+        })
+        budget_state["dispatches_count"] = int(budget_state.get("dispatches_count", 0)) + 1
+        budget_state["unknown_cost_dispatches"] = int(budget_state.get("unknown_cost_dispatches", 0)) + 1
+        budget_state["uncertain_reservations"] = int(budget_state.get("uncertain_reservations", 0)) + 1
+    return unresolved
+
+
 def _execute_plan_items(
     *,
     run_dir: str,
@@ -589,49 +931,113 @@ def _execute_plan_items(
     frozen: dict[str, Any],
     suite_real: str,
     cancel_after_attempts: int | None = None,
+    cancel_after_rehearsals: int | None = None,
     cancel_event: threading.Event | None = None,
+    clock_fn: Callable[[], float] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+    _test_exec_duration_hook: Callable[[float], float] | None = None,
 ) -> dict[str, Any]:
     ledger_path = os.path.join(run_dir, "ledger.jsonl")
+    reservations_path = os.path.join(run_dir, "reservations.jsonl")
     ephemeral_root = os.path.join(run_dir, "ephemeral")
     telemetry_dir = os.path.join(run_dir, "telemetry")
     os.makedirs(ephemeral_root, mode=0o700, exist_ok=True)
     os.makedirs(telemetry_dir, mode=0o700, exist_ok=True)
 
-    existing_rows = _read_ledger(ledger_path)
-    completed_keys = {
-        (r["arm"], r["case_id"], int(r.get("repeat_idx", 0)))
-        for r in existing_rows
-        if r.get("eligible", True) and not r.get("is_rehearsal", False) and r.get("status") not in ("cancelled",)
-    }
+    clk = clock_fn or time.monotonic
+    sleeper = sleep_fn or time.sleep
+
+    existing_rows = _read_jsonl(ledger_path)
+    completed_slots: set[int] = set()
+    completed_keys: set[tuple[str, str, int]] = set()
+    for r in existing_rows:
+        if r.get("eligible", True) and not r.get("is_rehearsal", False) and r.get("status") not in ("cancelled",):
+            if r.get("slot_index") is not None:
+                completed_slots.add(int(r["slot_index"]))
+            completed_keys.add((r["arm"], r["case_id"], int(r.get("repeat_idx", 0))))
 
     pricing_snapshot = exp.get("pricing_snapshot") or {}
     budgets = exp.get("budgets") or {}
-    repeats = int(exp.get("repeats", 1))
     arms = list(exp["arms"])
+    arms_by_name = {a["name"]: a for a in arms}
+    cases_by_id = {c["case_id"]: c for c in frozen["cases"]}
     family_map = {f["family_id"]: f for f in manifest["task_families"]}
 
-    # Track cumulative metrics across prior + new attempts for live budget enforcement
-    start_wall = time.monotonic()
-    prior_summary = summarize_study_accounting(existing_rows, pricing_snapshot=pricing_snapshot)
-    observed_cost = prior_summary["study_totals"]["actual_study_cost_usd"] or 0.0
-    observed_tokens = prior_summary["study_totals"]["participant_tokens_all_runs"] or 0
-    observed_attempts = len([r for r in existing_rows if not r.get("is_rehearsal", False)])
-    observed_calls = sum(int(r.get("reconciled_usage", {}).get("leaf_calls", 0)) for r in existing_rows)
-    pricing_known = bool(pricing_snapshot) or any(
-        (r.get("reconciled_usage", {}).get("cost", {}).get("status") in ("measured", "derived"))
-        for r in existing_rows
-    )
+    # F02: Durable budget state persisted across restarts (never restores spent wall/cost!)
+    budget_state: dict[str, Any] = dict(run_state.get("budget_state") or {})
+    if not budget_state:
+        prior_summary = summarize_study_accounting(existing_rows, pricing_snapshot=pricing_snapshot)
+        budget_state = {
+            "attempts_count": len([r for r in existing_rows if not r.get("is_rehearsal", False)]),
+            "dispatches_count": len(existing_rows),
+            "model_calls_count": sum(int(r.get("reconciled_usage", {}).get("leaf_calls", 0)) for r in existing_rows),
+            "tokens_total": int(prior_summary["study_totals"]["participant_tokens_all_runs"] or 0),
+            "cost_usd_total": float(prior_summary["study_totals"]["actual_study_cost_usd"] or 0.0),
+            "wall_seconds_spent": round(sum(float(r.get("elapsed_ms", 0.0)) for r in existing_rows) / 1000.0, 6),
+            "unknown_cost_dispatches": 0,
+            "pricing_known": bool(pricing_snapshot) or any(
+                (r.get("reconciled_usage", {}).get("cost", {}).get("status") in ("measured", "derived"))
+                for r in existing_rows
+            ),
+            "uncertain_reservations": 0,
+        }
 
-    # Build deterministic schedule (sequential arm-by-arm by default per ENV-08)
-    schedule: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
-    for rep in range(repeats):
-        for arm in arms:
-            cases_order = list(frozen["cases"])
-            if exp.get("randomize_order", False):
-                rng = random.Random(int(exp["seed"]) + rep * 997)
-                rng.shuffle(cases_order)
-            for case in cases_order:
-                schedule.append((rep, arm, case))
+    unresolved_res = _reconcile_unfinished_reservations(reservations_path, budget_state)
+    budget_warnings: list[str] = list(run_state.get("budget_warnings") or ())
+    if unresolved_res:
+        budget_warnings.append(
+            f"Reconciled {len(unresolved_res)} unfinished pre-dispatch reservation(s) from prior interruption."
+        )
+    budget_breaches: list[str] = []
+    budget_halted = False
+    interrupted = False
+
+    def _debit_dispatch(rec: dict[str, Any], elapsed_ms: float, grader_cost_usd: float, grader_ms: float, extra_wait_ms: float = 0.0) -> None:
+        budget_state["dispatches_count"] = int(budget_state["dispatches_count"]) + 1
+        budget_state["model_calls_count"] = int(budget_state["model_calls_count"]) + int(rec.get("leaf_calls", 0))
+        if rec["tokens"]["total_tokens"] is not None:
+            budget_state["tokens_total"] = int(budget_state["tokens_total"]) + int(rec["tokens"]["total_tokens"])
+        disp_cost = rec["cost"]["total_usd"]
+        if disp_cost is not None:
+            budget_state["cost_usd_total"] = round(float(budget_state["cost_usd_total"]) + float(disp_cost), 8)
+            budget_state["pricing_known"] = True
+        else:
+            # Unknown participant cost (never silently treated as $0)
+            if rec["cost"]["unknown_calls"] > 0:
+                budget_state["unknown_cost_dispatches"] = int(budget_state["unknown_cost_dispatches"]) + 1
+            if grader_cost_usd > 0.0:
+                budget_state["cost_usd_total"] = round(float(budget_state["cost_usd_total"]) + float(grader_cost_usd), 8)
+        budget_state["wall_seconds_spent"] = round(
+            float(budget_state["wall_seconds_spent"]) + (elapsed_ms + grader_ms + extra_wait_ms) / 1000.0,
+            6,
+        )
+        run_state["budget_state"] = dict(budget_state)
+        _save_run_state(run_dir, run_state)
+
+    def _check_budget(scope: str, arm: dict[str, Any]) -> dict[str, Any]:
+        ex = arm["executor"]
+        require_enf = bool(
+            ex.get("authorized_paid", False)
+            and not ex.get("allow_retrospective_cost_estimate", False)
+            and not arm.get("allow_retrospective_cost_estimate", False)
+        )
+        guard = evaluate_budget_guard(
+            budgets,
+            observed_cost_usd=float(budget_state["cost_usd_total"]),
+            observed_tokens=int(budget_state["tokens_total"]),
+            observed_attempts=int(budget_state["attempts_count"]),
+            observed_calls=int(budget_state["model_calls_count"]),
+            observed_dispatches=int(budget_state["dispatches_count"]),
+            observed_wall_seconds=float(budget_state["wall_seconds_spent"]),
+            pricing_known=bool(budget_state["pricing_known"]),
+            unknown_cost_dispatches=int(budget_state["unknown_cost_dispatches"]),
+            scope=scope,
+            require_enforceable_cost=require_enf,
+        )
+        for w in guard["warnings"]:
+            if w not in budget_warnings:
+                budget_warnings.append(w)
+        return guard
 
     # Arm-scoped warmed cache directories (strictly disjoint across arms!)
     arm_warmed_caches: dict[str, str] = {}
@@ -640,39 +1046,134 @@ def _execute_plan_items(
         os.makedirs(cdir, mode=0o700, exist_ok=True)
         arm_warmed_caches[arm["name"]] = cdir
 
-    # ENV-03 rehearsal before first main attempt (skip if already rehearsed on resume)
-    already_rehearsed = any(r.get("is_rehearsal", False) for r in existing_rows)
-    if exp.get("rehearse_before_run", True) and not already_rehearsed:
+    # -----------------------------------------------------------------------
+    # F01: Independently verifiable rehearsal protecting EVERY enabled arm
+    # -----------------------------------------------------------------------
+    rehearsal_receipts: dict[str, dict[str, Any]] = dict(run_state.get("rehearsal_receipts") or {})
+    rehearsal_required = bool(exp.get("rehearse_before_run", True))
+    if not rehearsal_required:
+        run_state["comparison_qualified"] = False
+        blockers = list(run_state.get("qualification_blockers") or ())
+        if "rehearsal_disabled" not in blockers:
+            blockers.append("rehearsal_disabled")
+        run_state["qualification_blockers"] = blockers
+    else:
         reh_seed = int(manifest["generator"].get("rehearsal_seed", int(exp["seed"]) + 1000))
         reh_dir = os.path.join(ephemeral_root, "rehearsal-gen")
-        reh_frozen = generate_cases(suite_real, seed=reh_seed, clock=exp.get("clock"), split="rehearsal" if "rehearsal" in manifest["data_permissions"]["allowed_splits"] else "dev", out_dir=reh_dir)
-        reh_case = reh_frozen["cases"][0]
+        reh_frozen: dict[str, Any] | None = None
+        reh_dispatched = 0
+
         for arm in arms:
-            att_id = f"rehearsal-{arm['name']}-{reh_case['case_id']}"
+            arm_digest = _arm_config_digest(arm, run_state["suite_digest"], manifest["verifier"]["version"])
+            existing_rcpt = rehearsal_receipts.get(arm["name"])
+            if (
+                isinstance(existing_rcpt, dict)
+                and existing_rcpt.get("passed") is True
+                and existing_rcpt.get("arm_config_digest") == arm_digest
+            ):
+                continue
+
+            if cancel_after_rehearsals is not None and reh_dispatched >= cancel_after_rehearsals:
+                interrupted = True
+                break
+
+            # F02: Check budget BEFORE EVERY rehearsal dispatch!
+            guard = _check_budget("rehearsal", arm)
+            if not guard["allow_dispatch"]:
+                budget_halted = True
+                budget_breaches = list(guard["breached"])
+                break
+
+            if reh_frozen is None:
+                reh_split = "rehearsal" if "rehearsal" in manifest["data_permissions"]["allowed_splits"] else "dev"
+                reh_frozen = generate_cases(suite_real, seed=reh_seed, clock=exp.get("clock"), split=reh_split, out_dir=reh_dir)
+            # Pick a harmless normal rehearsal case when available
+            normal_rehs = [c for c in reh_frozen["cases"] if c.get("kind") == "normal"]
+            reh_case = normal_rehs[0] if normal_rehs else reh_frozen["cases"][0]
+
+            att_id = f"rehearsal-{arm['name']}-{reh_case['case_id']}-d{budget_state['dispatches_count']}"
             ws = os.path.join(ephemeral_root, "attempts", att_id, "workspace")
             a_home = os.path.join(ephemeral_root, "attempts", att_id, "home")
             a_tmp = os.path.join(ephemeral_root, "attempts", att_id, "tmp")
             a_cache = os.path.join(ephemeral_root, "attempts", att_id, "cache")
+            if os.path.exists(ws):
+                shutil.rmtree(ws)
             shutil.copytree(reh_case["participant_dir"], ws)
+            os.chmod(ws, 0o700)
             for d in (a_home, a_tmp, a_cache):
                 os.makedirs(d, mode=0o700, exist_ok=True)
-            ex_res = run_attempt_executor(
-                arm_config=arm,
-                attempt_id=att_id,
-                case_id=reh_case["case_id"],
-                suite_dir=suite_real,
+
+            # Isolation preflight
+            preflight_trust_check(
+                requested_profile=exp["profile"],
+                candidate_id=f"rehearsal:{arm['name']}@{exp['experiment_id']}",
                 workspace_dir=ws,
-                attempt_home=a_home,
-                attempt_tmp=a_tmp,
-                attempt_cache=a_cache,
-                private_paths=[frozen["private_root"], reh_frozen["private_root"]],
-                budget_seconds=15.0,
-                experiment_budgets=budgets,
-                telemetry_dir=telemetry_dir,
+                private_dir=reh_case["private_dir"],
+                network_policy="allowlist" if arm.get("network_egress") else "none",
+                allowed_export_fields=("run_id", "arms_summary", "study_totals", "gate_outcomes"),
+                sandbox_backend=str(arm["executor"].get("sandbox") or "auto"),
             )
-            # Mark rehearsal events under category="rehearsal"
+
+            eff_timeout = float(arm["executor"].get("timeout_seconds") or 15.0)
+            if guard["remaining_wall_seconds"] is not None:
+                eff_timeout = min(eff_timeout, float(guard["remaining_wall_seconds"]))
+
+            res_id = f"res-{att_id}"
+            _append_jsonl(reservations_path, {
+                "event": "open",
+                "reservation_id": res_id,
+                "scope": "rehearsal",
+                "arm": arm["name"],
+                "case_id": reh_case["case_id"],
+                "timestamp": _utc_now(),
+            })
+            try:
+                ex_res = run_attempt_executor(
+                    arm_config=arm,
+                    attempt_id=att_id,
+                    case_id=reh_case["case_id"],
+                    suite_dir=suite_real,
+                    workspace_dir=ws,
+                    attempt_home=a_home,
+                    attempt_tmp=a_tmp,
+                    attempt_cache=a_cache,
+                    private_paths=[frozen["private_root"], reh_frozen["private_root"]],
+                    budget_seconds=eff_timeout,
+                    experiment_budgets=budgets,
+                    pricing_snapshot=pricing_snapshot,
+                    telemetry_dir=telemetry_dir,
+                    command_override=arm.get("rehearsal_command"),
+                    clock_fn=clk,
+                    _test_exec_duration_hook=_test_exec_duration_hook,
+                )
+            except BenchError as exc:
+                _append_jsonl(reservations_path, {"event": "close", "reservation_id": res_id, "status": "error", "timestamp": _utc_now()})
+                rehearsal_receipts[arm["name"]] = {
+                    "passed": False,
+                    "arm_config_digest": arm_digest,
+                    "case_id": reh_case["case_id"],
+                    "reason": str(exc),
+                    "timestamp": _utc_now(),
+                }
+                run_state["rehearsal_receipts"] = rehearsal_receipts
+                run_state["comparison_qualified"] = False
+                run_state["status"] = "rehearsal_failed"
+                _save_run_state(run_dir, run_state)
+                raise BenchError(
+                    "rehearsal_failed",
+                    f"arms.{arm['name']}.rehearsal",
+                    f"rehearsal failed for arm {arm['name']!r}: {exc.reason}",
+                    exc.correction,
+                    exit_code=exc.exit_code,
+                    details={"arm": arm["name"], "cause": exc.to_dict()},
+                ) from exc
+
+            _append_jsonl(reservations_path, {"event": "close", "reservation_id": res_id, "status": ex_res["status"], "timestamp": _utc_now()})
+            reh_dispatched += 1
+
             for ev in ex_res["events"]:
                 ev["category"] = "rehearsal"
+
             ver = verify_attempt(
                 suite_real=suite_real,
                 manifest=manifest,
@@ -681,7 +1182,37 @@ def _execute_plan_items(
                 exec_result=ex_res,
                 planted_markers=_extract_private_sentinels(reh_case["private_dir"]),
             )
-            rec = reconcile_event_tree(ex_res["events"], pricing_snapshot=pricing_snapshot)
+            reh_events = list(ex_res["events"])
+            if ver.get("grader_cost_usd", 0.0) > 0.0:
+                reh_events.append({
+                    "event_id": f"{att_id}-grader",
+                    "request_id": att_id,
+                    "span_id": f"{att_id}-grader-span",
+                    "category": "rehearsal",
+                    "phase": "grader",
+                    "start_ms": ex_res["elapsed_ms"],
+                    "end_ms": ex_res["elapsed_ms"] + ver.get("grader_time_ms", 0.0),
+                    "usage": {"status": "unavailable", "source": "grader"},
+                    "cost": {"invoice_actual": ver["grader_cost_usd"], "currency": "USD"},
+                })
+            rec = reconcile_event_tree(reh_events, pricing_snapshot=pricing_snapshot)
+            _debit_dispatch(rec, ex_res["elapsed_ms"], ver.get("grader_cost_usd", 0.0), ver.get("grader_time_ms", 0.0))
+
+            # Evaluate all rehearsal qualification checks
+            metering_required = bool(arm.get("require_metering", False) or arm.get("usage_mode") == "required")
+            metering_ok = (ex_res["telemetry_fault"] is None) and (
+                not metering_required or rec["tokens"]["status"] != "unavailable"
+            )
+            exec_ok = ex_res["status"] == "completed" and ex_res["returncode"] == 0
+            verifier_ok = bool(ver["passed"])
+            reh_checks = {
+                "executor_completed_zero": exec_ok,
+                "telemetry_healthy": ex_res["telemetry_fault"] is None,
+                "mandatory_metering_present": metering_ok,
+                "verifier_passed": verifier_ok,
+            }
+            reh_passed = all(reh_checks.values())
+
             row = {
                 "schema_version": ATTEMPT_SCHEMA_VERSION,
                 "run_id": run_state["run_id"],
@@ -694,224 +1225,426 @@ def _execute_plan_items(
                 "repeat_idx": 0,
                 "is_rehearsal": True,
                 "eligible": False,
-                "invalidation_reason": "rehearsal",
+                "invalidation_reason": "rehearsal" if reh_passed else "rehearsal_failed",
                 "status": ex_res["status"],
-                "elapsed_ms": ex_res["elapsed_ms"],
+                "elapsed_ms": round(ex_res["elapsed_ms"] + ver.get("grader_time_ms", 0.0), 3),
                 "retry_count": 0,
                 "participant_claimed_success": ex_res["participant_claimed_success"],
-                "events": ex_res["events"],
+                "events": reh_events,
                 "reconciled_usage": rec,
                 "verdict": ver,
                 "telemetry_fault": ex_res["telemetry_fault"],
+                "rehearsal_checks": reh_checks,
                 "timestamp": _utc_now(),
             }
-            _append_ledger_row(ledger_path, row)
-            if ex_res["telemetry_fault"]:
+            _append_jsonl(ledger_path, row)
+
+            rehearsal_receipts[arm["name"]] = {
+                "passed": reh_passed,
+                "arm_config_digest": arm_digest,
+                "case_id": reh_case["case_id"],
+                "checks": reh_checks,
+                "telemetry_fault": ex_res["telemetry_fault"],
+                "executor_status": ex_res["status"],
+                "returncode": ex_res["returncode"],
+                "timestamp": _utc_now(),
+            }
+            run_state["rehearsal_receipts"] = rehearsal_receipts
+            _save_run_state(run_dir, run_state)
+
+            if not reh_passed:
+                run_state["comparison_qualified"] = False
+                run_state["status"] = "rehearsal_failed"
+                _save_run_state(run_dir, run_state)
+                if ex_res["telemetry_fault"]:
+                    raise BenchError(
+                        "rehearsal_telemetry_failed",
+                        f"arms.{arm['name']}.telemetry",
+                        f"rehearsal detected broken telemetry: {ex_res['telemetry_fault']}",
+                        "Fix the arm's telemetry/usage channel before running counted cases.",
+                        exit_code=4,
+                    )
+                failed_names = [k for k, ok in reh_checks.items() if not ok]
                 raise BenchError(
-                    "rehearsal_telemetry_failed",
-                    f"arms.{arm['name']}.telemetry",
-                    f"rehearsal detected broken telemetry: {ex_res['telemetry_fault']}",
-                    "Fix the arm's telemetry/usage channel before running holdout or main cases.",
+                    "rehearsal_failed",
+                    f"arms.{arm['name']}.rehearsal",
+                    f"arm {arm['name']!r} failed rehearsal checks: {', '.join(failed_names)} (status={ex_res['status']}, rc={ex_res['returncode']})",
+                    "Repair the failing arm configuration, executor, verifier, or meter and retry.",
                     exit_code=4,
+                    details={"arm": arm["name"], "checks": reh_checks},
                 )
 
+        if not budget_halted and not interrupted:
+            # Final F01 gate: verify EVERY enabled arm has a passing non-stale receipt
+            for arm in arms:
+                arm_digest = _arm_config_digest(arm, run_state["suite_digest"], manifest["verifier"]["version"])
+                rcpt = rehearsal_receipts.get(arm["name"])
+                if not (isinstance(rcpt, dict) and rcpt.get("passed") is True and rcpt.get("arm_config_digest") == arm_digest):
+                    raise BenchError(
+                        "rehearsal_incomplete",
+                        f"arms.{arm['name']}.rehearsal",
+                        f"arm {arm['name']!r} lacks a valid passing rehearsal receipt",
+                        "Complete rehearsal for every enabled arm before counted work.",
+                        exit_code=4,
+                    )
+            run_state["comparison_qualified"] = True
+            run_state["qualification_blockers"] = []
+            _save_run_state(run_dir, run_state)
+
+    # -----------------------------------------------------------------------
+    # Main counted execution loop following frozen F04 schedule
+    # -----------------------------------------------------------------------
+    planned_schedule: list[dict[str, Any]] = list(run_state["planned_schedule"])
+    dispatched_order: list[dict[str, Any]] = list(run_state.get("dispatched_order") or ())
     new_attempts_executed = 0
-    budget_halted = False
-    budget_warnings: list[str] = []
-    budget_breaches: list[str] = []
-    interrupted = False
 
-    for rep, arm, case in schedule:
-        key = (arm["name"], case["case_id"], rep)
-        if key in completed_keys:
-            continue
+    if not budget_halted and not interrupted:
+        for slot in planned_schedule:
+            slot_index = int(slot["slot_index"])
+            arm = arms_by_name[slot["arm"]]
+            case = cases_by_id[slot["case_id"]]
+            rep = int(slot["repeat_idx"])
+            key = (arm["name"], case["case_id"], rep)
+            if slot_index in completed_slots or key in completed_keys:
+                continue
 
-        if cancel_after_attempts is not None and new_attempts_executed >= cancel_after_attempts:
-            interrupted = True
-            break
-        if cancel_event is not None and cancel_event.is_set():
-            interrupted = True
-            break
+            if cancel_after_attempts is not None and new_attempts_executed >= cancel_after_attempts:
+                interrupted = True
+                break
+            if cancel_event is not None and cancel_event.is_set():
+                interrupted = True
+                break
 
-        guard = evaluate_budget_guard(
-            budgets,
-            observed_cost_usd=observed_cost,
-            observed_tokens=observed_tokens,
-            observed_attempts=observed_attempts,
-            observed_calls=observed_calls,
-            observed_wall_seconds=time.monotonic() - start_wall,
-            pricing_known=pricing_known,
-        )
-        for w in guard["warnings"]:
-            if w not in budget_warnings:
-                budget_warnings.append(w)
-        if not guard["allow_dispatch"]:
-            budget_halted = True
-            budget_breaches = list(guard["breached"])
-            break
+            fam = family_map.get(case["family_id"]) or {}
+            req_mem = fam.get("memory_mb")
+            cap_mem = budgets.get("max_memory_mb")
+            if req_mem is not None and cap_mem is not None and int(req_mem) > int(cap_mem):
+                att_id = f"att-{arm['name']}-{case['case_id']}-r{rep}"
+                row = {
+                    "schema_version": ATTEMPT_SCHEMA_VERSION,
+                    "run_id": run_state["run_id"],
+                    "slot_index": slot_index,
+                    "phase": slot.get("phase", "main"),
+                    "attempt_id": att_id,
+                    "pair_id": slot["pair_id"],
+                    "arm": arm["name"],
+                    "case_id": case["case_id"],
+                    "family_id": case["family_id"],
+                    "seed": int(exp["seed"]),
+                    "repeat_idx": rep,
+                    "is_rehearsal": False,
+                    "eligible": False,
+                    "invalidation_reason": f"insufficient_memory_ceiling ({req_mem}MB > {cap_mem}MB)",
+                    "status": "blocked_resource",
+                    "elapsed_ms": 0.0,
+                    "summed_effort_ms": 0.0,
+                    "tries": [],
+                    "retry_count": 0,
+                    "participant_claimed_success": False,
+                    "events": [],
+                    "reconciled_usage": reconcile_event_tree([], pricing_snapshot=pricing_snapshot),
+                    "verdict": {
+                        "outcome_status": "infra_invalid",
+                        "passed": False,
+                        "weighted_score": 0.0,
+                        "dimensions": {},
+                        "behavioral": {},
+                        "hard_gates": {},
+                        "assertions": [],
+                        "contributions": [],
+                        "grader_version": manifest["verifier"]["version"],
+                        "grader_time_ms": 0.0,
+                        "grader_cost_usd": 0.0,
+                    },
+                    "timestamp": _utc_now(),
+                }
+                _append_jsonl(ledger_path, row)
+                completed_slots.add(slot_index)
+                completed_keys.add(key)
+                continue
 
-        fam = family_map.get(case["family_id"]) or {}
-        req_mem = fam.get("memory_mb")
-        cap_mem = budgets.get("max_memory_mb")
-        if req_mem is not None and cap_mem is not None and int(req_mem) > int(cap_mem):
-            # ENV-08: low memory blocks ONLY incompatible tasks
+            # F02: Pre-dispatch budget check before try 0 of this slot
+            guard0 = _check_budget("study", arm)
+            if not guard0["allow_dispatch"]:
+                budget_halted = True
+                budget_breaches = list(guard0["breached"])
+                break
+
+            max_retries = int(arm.get("max_retries", 0))
+            backoff_s = float(arm.get("retry_backoff_seconds", 0.0))
+            all_attempt_events: list[dict[str, Any]] = []
+            tries_records: list[dict[str, Any]] = []
+            final_exec: dict[str, Any] | None = None
+            final_ver: dict[str, Any] | None = None
+            retries_used = 0
             att_id = f"att-{arm['name']}-{case['case_id']}-r{rep}"
+            cache_profile = str(arm.get("cache_profile") or "fresh")
+
+            total_elapsed_ms = 0.0
+            total_active_ms = 0.0
+            total_backoff_ms = 0.0
+            total_grading_ms = 0.0
+            first_response_ms: float | None = None
+            first_useful_result_ms: float | None = None
+            participant_finish_ms: float | None = None
+            verified_completion_ms: float | None = None
+            halted_mid_retries = False
+
+            for try_idx in range(max_retries + 1):
+                if try_idx > 0:
+                    # Apply backoff wait before retry and account it in elapsed wall time & budget!
+                    if backoff_s > 0.0:
+                        rem_before_sleep = _check_budget("study", arm).get("remaining_wall_seconds")
+                        if rem_before_sleep is not None and rem_before_sleep <= backoff_s:
+                            budget_halted = True
+                            budget_breaches = [f"max_wall_seconds insufficient for retry backoff ({rem_before_sleep:.3f}s <= {backoff_s:.3f}s)"]
+                            halted_mid_retries = True
+                            break
+                        sleeper(backoff_s)
+                        backoff_ms = round(backoff_s * 1000.0, 3)
+                        total_backoff_ms = round(total_backoff_ms + backoff_ms, 3)
+                        total_elapsed_ms = round(total_elapsed_ms + backoff_ms, 3)
+                        budget_state["wall_seconds_spent"] = round(float(budget_state["wall_seconds_spent"]) + backoff_s, 6)
+                        if tries_records:
+                            tries_records[-1]["backoff_after_ms"] = backoff_ms
+
+                    # F02: Check budget BEFORE EVERY RETRY!
+                    retry_guard = _check_budget("study", arm)
+                    if not retry_guard["allow_dispatch"]:
+                        budget_halted = True
+                        budget_breaches = list(retry_guard["breached"])
+                        halted_mid_retries = True
+                        break
+                    active_guard = retry_guard
+                else:
+                    active_guard = guard0
+
+                sub_id = f"{att_id}-t{try_idx}"
+                base_att_dir = os.path.join(ephemeral_root, "attempts", sub_id)
+                ws = os.path.join(base_att_dir, "workspace")
+                a_home = os.path.join(base_att_dir, "home")
+                a_tmp = os.path.join(base_att_dir, "tmp")
+                a_cache = arm_warmed_caches[arm["name"]] if cache_profile == "warmed" else os.path.join(base_att_dir, "cache")
+                if os.path.exists(ws):
+                    shutil.rmtree(ws)
+                shutil.copytree(case["participant_dir"], ws)
+                os.chmod(ws, 0o700)
+                for d in (a_home, a_tmp, a_cache):
+                    os.makedirs(d, mode=0o700, exist_ok=True)
+
+                preflight_trust_check(
+                    requested_profile=exp["profile"],
+                    candidate_id=f"{arm['name']}@{exp['experiment_id']}",
+                    workspace_dir=ws,
+                    private_dir=case["private_dir"],
+                    network_policy="allowlist" if arm.get("network_egress") else "none",
+                    allowed_export_fields=("run_id", "arms_summary", "study_totals", "gate_outcomes"),
+                    sandbox_backend=str(arm["executor"].get("sandbox") or "auto"),
+                )
+
+                configured_timeout = float(arm.get("budget_seconds") or fam.get("budget_seconds") or 15.0)
+                if active_guard["remaining_wall_seconds"] is not None:
+                    if float(active_guard["remaining_wall_seconds"]) <= 0.0:
+                        budget_halted = True
+                        budget_breaches = ["max_wall_seconds reached before dispatch"]
+                        halted_mid_retries = True
+                        break
+                    eff_timeout = min(configured_timeout, float(active_guard["remaining_wall_seconds"]))
+                else:
+                    eff_timeout = configured_timeout
+
+                res_id = f"res-{sub_id}"
+                _append_jsonl(reservations_path, {
+                    "event": "open",
+                    "reservation_id": res_id,
+                    "scope": "study",
+                    "slot_index": slot_index,
+                    "arm": arm["name"],
+                    "case_id": case["case_id"],
+                    "try_idx": try_idx,
+                    "timestamp": _utc_now(),
+                })
+                try_offset_start = total_elapsed_ms
+                ex_res = run_attempt_executor(
+                    arm_config=arm,
+                    attempt_id=sub_id,
+                    case_id=case["case_id"],
+                    suite_dir=suite_real,
+                    workspace_dir=ws,
+                    attempt_home=a_home,
+                    attempt_tmp=a_tmp,
+                    attempt_cache=a_cache,
+                    private_paths=[frozen["private_root"]],
+                    budget_seconds=eff_timeout,
+                    experiment_budgets=budgets,
+                    pricing_snapshot=pricing_snapshot,
+                    cancel_event=cancel_event,
+                    telemetry_dir=telemetry_dir,
+                    clock_fn=clk,
+                    _test_exec_duration_hook=_test_exec_duration_hook,
+                )
+                _append_jsonl(reservations_path, {
+                    "event": "close",
+                    "reservation_id": res_id,
+                    "status": ex_res["status"],
+                    "timestamp": _utc_now(),
+                })
+
+                # Shift span start/end timestamps onto the attempt-wide monotonic timeline
+                try_events: list[dict[str, Any]] = []
+                for ev in ex_res["events"]:
+                    ev_copy = dict(ev)
+                    s_ms = float(ev_copy.get("start_ms", 0.0))
+                    e_ms = float(ev_copy.get("end_ms", ex_res["elapsed_ms"]))
+                    ev_copy["start_ms"] = round(try_offset_start + s_ms, 3)
+                    ev_copy["end_ms"] = round(try_offset_start + e_ms, 3)
+                    try_events.append(ev_copy)
+
+                ver = verify_attempt(
+                    suite_real=suite_real,
+                    manifest=manifest,
+                    case_entry=case,
+                    workspace_dir=ws,
+                    exec_result=ex_res,
+                    planted_markers=_extract_private_sentinels(case["private_dir"]),
+                )
+
+                try_exec_ms = float(ex_res["elapsed_ms"])
+                try_grader_ms = float(ver.get("grader_time_ms", 0.0))
+                try_grader_cost = float(ver.get("grader_cost_usd", 0.0))
+
+                # F03: Record grader charge for EVERY graded retry (not just the last one!)
+                if try_grader_cost > 0.0 or try_grader_ms > 0.0:
+                    try_events.append({
+                        "event_id": f"{sub_id}-grader",
+                        "request_id": att_id,
+                        "span_id": f"{sub_id}-grader-span",
+                        "category": "grading",
+                        "phase": "grader",
+                        "start_ms": round(try_offset_start + try_exec_ms, 3),
+                        "end_ms": round(try_offset_start + try_exec_ms + try_grader_ms, 3),
+                        "usage": {"status": "unavailable", "source": "grader"},
+                        "cost": {"invoice_actual": try_grader_cost, "currency": "USD"} if try_grader_cost > 0.0 else None,
+                    })
+
+                all_attempt_events.extend(try_events)
+                try_rec = reconcile_event_tree(try_events, pricing_snapshot=pricing_snapshot)
+                _debit_dispatch(try_rec, try_exec_ms, try_grader_cost, try_grader_ms)
+
+                if first_response_ms is None and ex_res.get("first_response_ms") is not None:
+                    first_response_ms = round(try_offset_start + float(ex_res["first_response_ms"]), 3)
+                participant_finish_ms = round(try_offset_start + try_exec_ms, 3)
+                total_active_ms = round(total_active_ms + try_exec_ms, 3)
+                total_grading_ms = round(total_grading_ms + try_grader_ms, 3)
+                total_elapsed_ms = round(try_offset_start + try_exec_ms + try_grader_ms, 3)
+                verified_completion_ms = total_elapsed_ms
+                if first_useful_result_ms is None and ver["passed"]:
+                    first_useful_result_ms = total_elapsed_ms
+
+                tries_records.append({
+                    "try_idx": try_idx,
+                    "sub_attempt_id": sub_id,
+                    "status": ex_res["status"],
+                    "returncode": ex_res["returncode"],
+                    "start_offset_ms": try_offset_start,
+                    "elapsed_ms": try_exec_ms,
+                    "grader_time_ms": try_grader_ms,
+                    "grader_cost_usd": try_grader_cost,
+                    "backoff_after_ms": 0.0,
+                    "verdict_passed": bool(ver["passed"]),
+                    "outcome_status": ver["outcome_status"],
+                })
+
+                final_exec = ex_res
+                final_ver = ver
+                retries_used = try_idx
+                if ver["passed"] or ex_res["cancelled"]:
+                    break
+
+            if final_exec is None or final_ver is None:
+                break
+
+            rec = reconcile_event_tree(all_attempt_events, pricing_snapshot=pricing_snapshot)
+            infra_invalid = final_ver["outcome_status"] == "infra_invalid" or final_exec["status"] == "infra_error"
             row = {
                 "schema_version": ATTEMPT_SCHEMA_VERSION,
                 "run_id": run_state["run_id"],
+                "slot_index": slot_index,
+                "phase": slot.get("phase", "main"),
+                "position_in_pair": slot.get("position_in_pair", 0),
                 "attempt_id": att_id,
-                "pair_id": f"{case['case_id']}-r{rep}",
+                "pair_id": slot["pair_id"],
                 "arm": arm["name"],
+                "cache_profile": cache_profile,
                 "case_id": case["case_id"],
                 "family_id": case["family_id"],
                 "seed": int(exp["seed"]),
                 "repeat_idx": rep,
                 "is_rehearsal": False,
-                "eligible": False,
-                "invalidation_reason": f"insufficient_memory_ceiling ({req_mem}MB > {cap_mem}MB)",
-                "status": "blocked_resource",
-                "elapsed_ms": 0.0,
-                "retry_count": 0,
-                "participant_claimed_success": False,
-                "events": [],
-                "reconciled_usage": reconcile_event_tree([], pricing_snapshot=pricing_snapshot),
-                "verdict": {"outcome_status": "infra_invalid", "passed": False, "weighted_score": 0.0, "dimensions": {}, "behavioral": {}, "hard_gates": {}, "assertions": [], "contributions": [], "grader_version": manifest["verifier"]["version"], "grader_time_ms": 0.0, "grader_cost_usd": 0.0},
+                "eligible": not infra_invalid,
+                "invalidation_reason": final_ver.get("reason") if infra_invalid else None,
+                "status": final_exec["status"],
+                "elapsed_ms": total_elapsed_ms,
+                "summed_effort_ms": rec["latency"]["accumulated_ms"],
+                "phases_ms": {
+                    "active": total_active_ms,
+                    "queue": 0.0,
+                    "approval": 0.0,
+                    "backoff": total_backoff_ms,
+                    "grading": total_grading_ms,
+                    "downtime": 0.0,
+                },
+                "milestones_ms": {
+                    "first_response_ms": first_response_ms,
+                    "first_useful_result_ms": first_useful_result_ms,
+                    "participant_finish_ms": participant_finish_ms,
+                    "verified_completion_ms": verified_completion_ms,
+                },
+                "tries": tries_records,
+                "retry_count": retries_used,
+                "applied_sandbox": final_exec["applied_sandbox"],
+                "executor_kind": final_exec["executor_kind"],
+                "participant_claimed_success": final_exec["participant_claimed_success"],
+                "events": all_attempt_events,
+                "reconciled_usage": rec,
+                "verdict": final_ver,
+                "telemetry_fault": final_exec["telemetry_fault"],
                 "timestamp": _utc_now(),
             }
-            _append_ledger_row(ledger_path, row)
+            _append_jsonl(ledger_path, row)
+            completed_slots.add(slot_index)
             completed_keys.add(key)
-            continue
+            dispatched_order.append({
+                "slot_index": slot_index,
+                "phase": slot.get("phase", "main"),
+                "arm": arm["name"],
+                "case_id": case["case_id"],
+                "pair_id": slot["pair_id"],
+                "repeat_idx": rep,
+            })
+            budget_state["attempts_count"] = int(budget_state["attempts_count"]) + 1
+            run_state["budget_state"] = dict(budget_state)
+            run_state["dispatched_order"] = dispatched_order
+            _save_run_state(run_dir, run_state)
+            new_attempts_executed += 1
 
-        max_retries = int(arm.get("max_retries", 0))
-        all_attempt_events: list[dict[str, Any]] = []
-        final_exec: dict[str, Any] | None = None
-        final_ver: dict[str, Any] | None = None
-        retries_used = 0
-        att_id = f"att-{arm['name']}-{case['case_id']}-r{rep}"
-        cache_profile = str(arm.get("cache_profile") or "fresh")
-
-        for try_idx in range(max_retries + 1):
-            sub_id = f"{att_id}-t{try_idx}"
-            base_att_dir = os.path.join(ephemeral_root, "attempts", sub_id)
-            ws = os.path.join(base_att_dir, "workspace")
-            a_home = os.path.join(base_att_dir, "home")
-            a_tmp = os.path.join(base_att_dir, "tmp")
-            a_cache = arm_warmed_caches[arm["name"]] if cache_profile == "warmed" else os.path.join(base_att_dir, "cache")
-            if os.path.exists(ws):
-                shutil.rmtree(ws)
-            shutil.copytree(case["participant_dir"], ws)
-            os.chmod(ws, 0o700)
-            for d in (a_home, a_tmp, a_cache):
-                os.makedirs(d, mode=0o700, exist_ok=True)
-
-            # Verify pre-dispatch trust for this workspace
-            preflight_trust_check(
-                requested_profile=exp["profile"],
-                candidate_id=f"{arm['name']}@{exp['experiment_id']}",
-                workspace_dir=ws,
-                private_dir=case["private_dir"],
-                network_policy="allowlist" if arm.get("network_egress") else "none",
-                allowed_export_fields=("run_id", "arms_summary", "study_totals", "gate_outcomes"),
-                sandbox_backend=str(arm["executor"].get("sandbox") or "auto"),
-            )
-
-            ex_res = run_attempt_executor(
-                arm_config=arm,
-                attempt_id=sub_id,
-                case_id=case["case_id"],
-                suite_dir=suite_real,
-                workspace_dir=ws,
-                attempt_home=a_home,
-                attempt_tmp=a_tmp,
-                attempt_cache=a_cache,
-                private_paths=[frozen["private_root"]],
-                budget_seconds=float(arm.get("budget_seconds") or fam.get("budget_seconds") or 15.0),
-                experiment_budgets=budgets,
-                cancel_event=cancel_event,
-                telemetry_dir=telemetry_dir,
-            )
-            all_attempt_events.extend(ex_res["events"])
-            ver = verify_attempt(
-                suite_real=suite_real,
-                manifest=manifest,
-                case_entry=case,
-                workspace_dir=ws,
-                exec_result=ex_res,
-                planted_markers=_extract_private_sentinels(case["private_dir"]),
-            )
-            final_exec = ex_res
-            final_ver = ver
-            retries_used = try_idx
-            if ver["passed"] or ex_res["cancelled"]:
+            if halted_mid_retries:
                 break
 
-        assert final_exec is not None and final_ver is not None
-        # Add separate grading cost span when grader cost > 0
-        if final_ver.get("grader_cost_usd", 0.0) > 0:
-            all_attempt_events.append({
-                "event_id": f"{att_id}-grader",
-                "request_id": att_id,
-                "span_id": f"{att_id}-grader-span",
-                "category": "grading",
-                "phase": "grader",
-                "start_ms": final_exec["elapsed_ms"],
-                "end_ms": final_exec["elapsed_ms"] + final_ver.get("grader_time_ms", 0.0),
-                "usage": {"status": "unavailable", "source": "grader"},
-                "cost": {"invoice_actual": final_ver["grader_cost_usd"], "currency": "USD"},
-            })
-
-        rec = reconcile_event_tree(all_attempt_events, pricing_snapshot=pricing_snapshot)
-        infra_invalid = final_ver["outcome_status"] == "infra_invalid" or final_exec["status"] == "infra_error"
-        row = {
-            "schema_version": ATTEMPT_SCHEMA_VERSION,
-            "run_id": run_state["run_id"],
-            "attempt_id": att_id,
-            "pair_id": f"{case['case_id']}-r{rep}",
-            "arm": arm["name"],
-            "cache_profile": cache_profile,
-            "case_id": case["case_id"],
-            "family_id": case["family_id"],
-            "seed": int(exp["seed"]),
-            "repeat_idx": rep,
-            "is_rehearsal": False,
-            "eligible": not infra_invalid,
-            "invalidation_reason": final_ver.get("reason") if infra_invalid else None,
-            "status": final_exec["status"],
-            "elapsed_ms": final_exec["elapsed_ms"],
-            "retry_count": retries_used,
-            "applied_sandbox": final_exec["applied_sandbox"],
-            "executor_kind": final_exec["executor_kind"],
-            "participant_claimed_success": final_exec["participant_claimed_success"],
-            "events": all_attempt_events,
-            "reconciled_usage": rec,
-            "verdict": final_ver,
-            "telemetry_fault": final_exec["telemetry_fault"],
-            "timestamp": _utc_now(),
-        }
-        _append_ledger_row(ledger_path, row)
-        completed_keys.add(key)
-        new_attempts_executed += 1
-        observed_attempts += 1
-        observed_calls += rec["leaf_calls"]
-        if rec["cost"]["total_usd"] is not None:
-            observed_cost = round(observed_cost + rec["cost"]["total_usd"], 8)
-            pricing_known = True
-        if rec["tokens"]["total_tokens"] is not None:
-            observed_tokens += int(rec["tokens"]["total_tokens"])
-
-    total_expected = len(schedule)
-    completed_count = len(completed_keys)
+    total_expected = len(planned_schedule)
+    completed_count = len(completed_slots)
     run_state["status"] = (
-        "budget_halted" if budget_halted else ("interrupted" if interrupted else ("completed" if completed_count >= total_expected else "partial"))
+        "budget_halted"
+        if budget_halted
+        else ("interrupted" if interrupted else ("completed" if completed_count >= total_expected else "partial"))
     )
     run_state["completed_slots"] = completed_count
     run_state["total_slots"] = total_expected
     run_state["budget_warnings"] = budget_warnings
     run_state["budget_breaches"] = budget_breaches
-    run_state["updated_at"] = _utc_now()
-    with open(os.path.join(run_dir, "run-state.json"), "w", encoding="utf-8") as stream:
-        json.dump(run_state, stream, indent=2, sort_keys=True)
-        stream.write("\n")
+    run_state["budget_state"] = dict(budget_state)
+    run_state["dispatched_order"] = dispatched_order
+    _save_run_state(run_dir, run_state)
 
     return report_run(os.path.dirname(os.path.dirname(run_dir)), run_id=run_state["run_id"])
 
@@ -922,13 +1655,16 @@ def run_experiment(
     state_dir: str,
     dry_run: bool = False,
     cancel_after_attempts: int | None = None,
+    cancel_after_rehearsals: int | None = None,
     cancel_event: threading.Event | None = None,
+    clock_fn: Callable[[], float] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+    _test_exec_duration_hook: Callable[[float], float] | None = None,
 ) -> dict[str, Any]:
     """Run an experiment comparison config end-to-end and persist local ledger/reports."""
     exp_abs = os.path.abspath(experiment_path)
     exp = validate_experiment_config(load_data_file(exp_abs))
 
-    # Resolve suite_path relative to the experiment config directory (no absolute path assumptions!)
     suite_path = exp["suite_path"]
     if not os.path.isabs(suite_path):
         suite_path = os.path.join(os.path.dirname(exp_abs), suite_path)
@@ -936,7 +1672,6 @@ def run_experiment(
     suite_real = val_info["suite_dir"]
     manifest = val_info["manifest"]
 
-    # Pre-dispatch profile check (protected fails closed, NEVER falls back to local!)
     if exp["profile"] == "protected":
         with tempfile.TemporaryDirectory(prefix="scout-preflight-") as tmp_pf:
             p_ws = os.path.join(tmp_pf, "ws")
@@ -953,6 +1688,11 @@ def run_experiment(
                 sandbox_backend="docker",
             )
 
+    strategy = str(
+        exp.get("schedule_strategy")
+        or ("randomized" if exp.get("randomize_order", False) else "fixed")
+    )
+
     if dry_run:
         budgets = exp.get("budgets") or {}
         repeats = int(exp.get("repeats", 1))
@@ -963,6 +1703,7 @@ def run_experiment(
             "suite_version": manifest["version"],
             "profile": exp["profile"],
             "seed": exp["seed"],
+            "schedule_strategy": strategy,
             "arms": [a["name"] for a in exp["arms"]],
             "repeats": repeats,
             "budgets": budgets,
@@ -970,7 +1711,6 @@ def run_experiment(
             "promotion_eligible": False,
         }
 
-    # Optional pre-run calibration gate
     cal_receipt = None
     if exp.get("calibrate_before_run", False):
         cal_receipt = calibrate_suite(suite_real, seed=int(exp["seed"]), clock=exp.get("clock"))
@@ -990,7 +1730,6 @@ def run_experiment(
     run_dir = os.path.join(runs_root, run_id)
     os.makedirs(run_dir, mode=0o700, exist_ok=True)
 
-    # Generate seeded cases inside owned run directory
     gen_dir = os.path.join(run_dir, "ephemeral", "generated")
     frozen = generate_cases(
         suite_real,
@@ -1000,7 +1739,27 @@ def run_experiment(
         out_dir=gen_dir,
     )
 
-    # Optional environment request realization via configured provider
+    planned_schedule, schedule_balance = build_schedule(
+        exp["arms"],
+        frozen["cases"],
+        repeats=int(exp.get("repeats", 1)),
+        strategy=strategy,
+        seed=int(exp["seed"]),
+        directed_cases=exp.get("directed_cases") or (),
+    )
+
+    # F05: Freeze and persist immutable input pins BEFORE any dispatch
+    pins = build_immutable_pins(
+        suite_real=suite_real,
+        exp=exp,
+        planned_schedule=planned_schedule,
+        frozen=frozen,
+        gen_dir=gen_dir,
+    )
+    with open(os.path.join(run_dir, "immutable-pins.json"), "w", encoding="utf-8") as stream:
+        json.dump(pins, stream, indent=2, sort_keys=True)
+        stream.write("\n")
+
     provider_lease = None
     if exp.get("env_request_path"):
         req_path = exp["env_request_path"]
@@ -1013,6 +1772,7 @@ def run_experiment(
 
     run_state: dict[str, Any] = {
         "run_id": run_id,
+        "linked_parent_run_id": exp.get("linked_parent_run_id"),
         "experiment_id": exp["experiment_id"],
         "experiment_path": exp_abs,
         "experiment": exp,
@@ -1022,19 +1782,27 @@ def run_experiment(
         "suite_digest": val_info["suite_digest"],
         "trust_profile": exp["profile"],
         "promotion_eligible": False,
+        "comparison_qualified": False,
+        "qualification_blockers": [],
         "seed": int(exp["seed"]),
         "clock": frozen["clock"],
+        "schedule_strategy": strategy,
+        "planned_schedule": planned_schedule,
+        "schedule_balance": schedule_balance,
+        "dispatched_order": [],
+        "rehearsal_receipts": {},
+        "immutable_pins_digest": pins["pins_digest"],
+        "frozen_manifest_relpath": os.path.join("ephemeral", "generated", "frozen-manifest.json"),
         "frozen_manifest_path": os.path.join(gen_dir, "frozen-manifest.json"),
         "calibration": cal_receipt,
         "provider_lease": provider_lease,
+        "owned_ephemeral_relpaths": ["ephemeral"],
         "owned_ephemeral_paths": [os.path.join(run_dir, "ephemeral")],
         "status": "running",
         "created_at": _utc_now(),
         "updated_at": _utc_now(),
     }
-    with open(os.path.join(run_dir, "run-state.json"), "w", encoding="utf-8") as stream:
-        json.dump(run_state, stream, indent=2, sort_keys=True)
-        stream.write("\n")
+    _save_run_state(run_dir, run_state)
     with open(os.path.join(state_abs, "latest_run_id"), "w", encoding="utf-8") as stream:
         stream.write(run_id + "\n")
 
@@ -1047,10 +1815,13 @@ def run_experiment(
             frozen=frozen,
             suite_real=suite_real,
             cancel_after_attempts=cancel_after_attempts,
+            cancel_after_rehearsals=cancel_after_rehearsals,
             cancel_event=cancel_event,
+            clock_fn=clock_fn,
+            sleep_fn=sleep_fn,
+            _test_exec_duration_hook=_test_exec_duration_hook,
         )
     finally:
-        # Clean up live provider lease service processes on exit
         if provider_lease and provider_lease.get("provider_id") == "local":
             LocalProvider().destroy(provider_lease, dry_run=False)
 
@@ -1060,17 +1831,41 @@ def resume_run(
     *,
     run_id: str | None = None,
     cancel_after_attempts: int | None = None,
+    cancel_after_rehearsals: int | None = None,
     cancel_event: threading.Event | None = None,
+    clock_fn: Callable[[], float] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+    _test_exec_duration_hook: Callable[[float], float] | None = None,
 ) -> dict[str, Any]:
-    """ENV-07: Resume an interrupted or partial run, executing only missing slots."""
+    """ENV-07 + F05: Verify immutable input pins, then resume only missing slots in frozen order."""
     run_dir = _resolve_run_dir(state_dir, run_id)
     state_file = os.path.join(run_dir, "run-state.json")
     with open(state_file, encoding="utf-8") as stream:
         run_state = json.load(stream)
     exp = run_state["experiment"]
     suite_real, manifest = load_suite(run_state["suite_dir"])
-    with open(run_state["frozen_manifest_path"], encoding="utf-8") as stream:
-        frozen = json.load(stream)
+
+    rel_fm = run_state.get("frozen_manifest_relpath") or os.path.join("ephemeral", "generated", "frozen-manifest.json")
+    fm_path = os.path.join(run_dir, rel_fm)
+    if not os.path.isfile(fm_path):
+        fm_path = run_state["frozen_manifest_path"]
+    if not os.path.isfile(fm_path):
+        raise BenchError("resume_input_drift", "frozen-manifest.json", "frozen case manifest is missing", "Start a new run (cannot resume after ephemeral generated cases were deleted).")
+
+    gen_dir = os.path.dirname(fm_path)
+    with open(fm_path, encoding="utf-8") as stream:
+        raw_frozen = json.load(stream)
+    frozen = _resolve_frozen_case_paths(raw_frozen, gen_dir)
+
+    # F05: Verify EVERY immutable input pin before ANY dispatch (even on duplicate resume!)
+    verify_immutable_pins(
+        run_dir=run_dir,
+        run_state=run_state,
+        suite_real=suite_real,
+        frozen=frozen,
+        gen_dir=gen_dir,
+    )
+
     return _execute_plan_items(
         run_dir=run_dir,
         run_state=run_state,
@@ -1079,7 +1874,11 @@ def resume_run(
         frozen=frozen,
         suite_real=suite_real,
         cancel_after_attempts=cancel_after_attempts,
+        cancel_after_rehearsals=cancel_after_rehearsals,
         cancel_event=cancel_event,
+        clock_fn=clock_fn,
+        sleep_fn=sleep_fn,
+        _test_exec_duration_hook=_test_exec_duration_hook,
     )
 
 
@@ -1088,7 +1887,7 @@ def report_run(state_dir: str, *, run_id: str | None = None) -> dict[str, Any]:
     run_dir = _resolve_run_dir(state_dir, run_id)
     with open(os.path.join(run_dir, "run-state.json"), encoding="utf-8") as stream:
         run_state = json.load(stream)
-    rows = _read_ledger(os.path.join(run_dir, "ledger.jsonl"))
+    rows = _read_jsonl(os.path.join(run_dir, "ledger.jsonl"))
     exp = run_state["experiment"]
     accounting = summarize_study_accounting(
         rows,
@@ -1098,12 +1897,15 @@ def report_run(state_dir: str, *, run_id: str | None = None) -> dict[str, Any]:
         setup_cost_usd=exp.get("setup_cost_usd"),
     )
 
-    # Collect planted private sentinels for DMZ export verification
     planted: list[str] = []
-    frozen_path = run_state.get("frozen_manifest_path")
-    if frozen_path and os.path.isfile(frozen_path):
-        with open(frozen_path, encoding="utf-8") as f:
-            frozen = json.load(f)
+    rel_fm = run_state.get("frozen_manifest_relpath") or os.path.join("ephemeral", "generated", "frozen-manifest.json")
+    fm_path = os.path.join(run_dir, rel_fm)
+    if not os.path.isfile(fm_path):
+        fm_path = run_state.get("frozen_manifest_path") or ""
+    if fm_path and os.path.isfile(fm_path):
+        with open(fm_path, encoding="utf-8") as f:
+            raw_frozen = json.load(f)
+        frozen = _resolve_frozen_case_paths(raw_frozen, os.path.dirname(fm_path))
         for c in frozen.get("cases") or ():
             if os.path.isdir(c.get("private_dir", "")):
                 planted.extend(_extract_private_sentinels(c["private_dir"]))
@@ -1111,10 +1913,12 @@ def report_run(state_dir: str, *, run_id: str | None = None) -> dict[str, Any]:
     report: dict[str, Any] = {
         "schema_version": REPORT_SCHEMA_VERSION,
         "run_id": run_state["run_id"],
+        "linked_parent_run_id": run_state.get("linked_parent_run_id"),
         "experiment_id": run_state["experiment_id"],
         "suite_id": run_state["suite_id"],
         "suite_version": run_state["suite_version"],
         "suite_digest": run_state["suite_digest"],
+        "immutable_pins_digest": run_state.get("immutable_pins_digest"),
         "seed": run_state["seed"],
         "clock": run_state["clock"],
         "status": run_state["status"],
@@ -1122,6 +1926,14 @@ def report_run(state_dir: str, *, run_id: str | None = None) -> dict[str, Any]:
         "promotion_eligible": False,
         "can_sign_promotion_verdict": False,
         "can_activate_protected_target": False,
+        "comparison_qualified": bool(run_state.get("comparison_qualified", False)),
+        "qualification_blockers": list(run_state.get("qualification_blockers") or ()),
+        "rehearsal_receipts": run_state.get("rehearsal_receipts") or {},
+        "schedule_strategy": run_state.get("schedule_strategy", "fixed"),
+        "schedule_balance": run_state.get("schedule_balance") or {},
+        "planned_schedule": run_state.get("planned_schedule") or [],
+        "dispatched_order": run_state.get("dispatched_order") or [],
+        "budget_state": run_state.get("budget_state") or {},
         "completed_slots": run_state.get("completed_slots", 0),
         "total_slots": run_state.get("total_slots", 0),
         "budget_warnings": run_state.get("budget_warnings", []),
@@ -1131,6 +1943,8 @@ def report_run(state_dir: str, *, run_id: str | None = None) -> dict[str, Any]:
         "study_accounting": accounting["study_totals"],
         "attempts": [
             {
+                "slot_index": r.get("slot_index"),
+                "phase": r.get("phase", "main"),
                 "attempt_id": r["attempt_id"],
                 "pair_id": r.get("pair_id"),
                 "arm": r["arm"],
@@ -1146,7 +1960,11 @@ def report_run(state_dir: str, *, run_id: str | None = None) -> dict[str, Any]:
                 "weighted_score": (r.get("verdict") or {}).get("weighted_score"),
                 "hard_gates": (r.get("verdict") or {}).get("hard_gates"),
                 "elapsed_ms": r.get("elapsed_ms"),
+                "summed_effort_ms": r.get("summed_effort_ms", (r.get("reconciled_usage") or {}).get("latency", {}).get("accumulated_ms")),
                 "accumulated_ms": (r.get("reconciled_usage") or {}).get("latency", {}).get("accumulated_ms"),
+                "phases_ms": r.get("phases_ms"),
+                "milestones_ms": r.get("milestones_ms"),
+                "tries": r.get("tries") or [],
                 "tokens_total": (r.get("reconciled_usage") or {}).get("tokens", {}).get("total_tokens"),
                 "tokens_status": (r.get("reconciled_usage") or {}).get("tokens", {}).get("status"),
                 "cost_usd": (r.get("reconciled_usage") or {}).get("cost", {}).get("total_usd"),
@@ -1162,12 +1980,11 @@ def report_run(state_dir: str, *, run_id: str | None = None) -> dict[str, Any]:
         json.dump(report, stream, indent=2, sort_keys=True)
         stream.write("\n")
 
-    # Write CSV export
     csv_buf = io.StringIO()
     fieldnames = [
-        "attempt_id", "pair_id", "arm", "cache_profile", "case_id", "family_id",
+        "slot_index", "phase", "attempt_id", "pair_id", "arm", "cache_profile", "case_id", "family_id",
         "is_rehearsal", "eligible", "status", "outcome_status", "passed",
-        "weighted_score", "elapsed_ms", "accumulated_ms", "tokens_total",
+        "weighted_score", "elapsed_ms", "summed_effort_ms", "accumulated_ms", "tokens_total",
         "tokens_status", "cost_usd", "cost_status", "retry_count",
     ]
     writer = csv.DictWriter(csv_buf, fieldnames=fieldnames)
@@ -1179,7 +1996,6 @@ def report_run(state_dir: str, *, run_id: str | None = None) -> dict[str, Any]:
     with open(csv_path, "w", encoding="utf-8") as stream:
         stream.write(csv_text)
 
-    # Pre-egress DMZ allowlisted telemetry export
     dmz = export_telemetry(
         {
             "run_id": report["run_id"],
@@ -1206,6 +2022,7 @@ def report_run(state_dir: str, *, run_id: str | None = None) -> dict[str, Any]:
         "attempts_csv": csv_path,
         "telemetry_export_json": dmz_path,
         "ledger_jsonl": os.path.join(run_dir, "ledger.jsonl"),
+        "immutable_pins_json": os.path.join(run_dir, "immutable-pins.json"),
     }
     report["csv"] = csv_text
     return report
@@ -1216,8 +2033,8 @@ def format_report_text(report: dict[str, Any]) -> str:
         f"scout bench report [{report['status']}]",
         f"  run_id:            {report['run_id']}",
         f"  experiment:        {report['experiment_id']} (suite={report['suite_id']}@{report['suite_version']}, seed={report['seed']})",
-        f"  trust_profile:     {report['trust_profile']} (promotion_eligible={report['promotion_eligible']})",
-        f"  slots:             {report['completed_slots']}/{report['total_slots']}",
+        f"  trust_profile:     {report['trust_profile']} (promotion_eligible={report['promotion_eligible']}, qualified={report.get('comparison_qualified')})",
+        f"  schedule:          {report.get('schedule_strategy', 'fixed')} (slots={report['completed_slots']}/{report['total_slots']})",
     ]
     for arm_name, summary in sorted(report["arms"].items()):
         rate = summary["verified_success_rate"]
@@ -1255,10 +2072,16 @@ def clean_run(
     with open(os.path.join(run_dir, "run-state.json"), encoding="utf-8") as stream:
         run_state = json.load(stream)
 
-    owned_paths = [p for p in run_state.get("owned_ephemeral_paths") or () if os.path.realpath(p).startswith(os.path.realpath(run_dir) + os.sep)]
+    rel_owned = run_state.get("owned_ephemeral_relpaths") or ["ephemeral"]
+    owned_paths = [
+        os.path.join(run_dir, rel)
+        for rel in rel_owned
+        if os.path.realpath(os.path.join(run_dir, rel)).startswith(os.path.realpath(run_dir) + os.sep)
+    ]
     preserved = [
         p for p in (
             os.path.join(run_dir, "run-state.json"),
+            os.path.join(run_dir, "immutable-pins.json"),
             os.path.join(run_dir, "ledger.jsonl"),
             os.path.join(run_dir, "report.json"),
             os.path.join(run_dir, "attempts.csv"),
