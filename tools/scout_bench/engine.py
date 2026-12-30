@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import datetime
 import hashlib
@@ -14,7 +15,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any
 
 from . import ACCOUNTING_MODEL_VERSION, ATTEMPT_SCHEMA_VERSION, REPORT_SCHEMA_VERSION
@@ -55,6 +56,12 @@ from .trajectory import (
     write_trajectory_jsonl,
 )
 from .yaml_loader import load_data_file
+
+_fcntl: Any
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    _fcntl = None
 
 
 def _utc_now() -> str:
@@ -970,10 +977,93 @@ def verify_immutable_pins(
 # ---------------------------------------------------------------------------
 
 
-def _append_jsonl(path: str, row: dict[str, Any]) -> None:
+def _append_jsonl(path: str, row: dict[str, Any], *, fsync: bool = False) -> None:
     with open(path, "a", encoding="utf-8") as stream:
         stream.write(json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n")
         stream.flush()
+        if fsync:
+            try:
+                os.fsync(stream.fileno())
+            except OSError:
+                pass
+
+
+@contextlib.contextmanager
+def _reservation_lock(run_dir: str) -> Iterator[None]:
+    """Serialize reservation inspection and admission across threads and processes."""
+    lock_path = os.path.join(run_dir, "reservations.lock")
+    os.makedirs(run_dir, mode=0o700, exist_ok=True)
+    with open(lock_path, "a+", encoding="utf-8") as lock_stream:
+        if _fcntl is not None:
+            _fcntl.flock(lock_stream.fileno(), _fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if _fcntl is not None:
+                _fcntl.flock(lock_stream.fileno(), _fcntl.LOCK_UN)
+
+
+def _inspect_reservations(reservations_path: str) -> dict[str, Any]:
+    """Read reservations.jsonl strictly and summarize open, closed, uncertain, and active reserved spend."""
+    if not os.path.exists(reservations_path):
+        return {
+            "corrupt": False,
+            "error": None,
+            "opened": {},
+            "closed_ids": set(),
+            "uncertain_ids": set(),
+            "open_ids": set(),
+            "active_reserved_cost_usd": 0.0,
+        }
+    opened: dict[str, dict[str, Any]] = {}
+    closed_ids: set[str] = set()
+    uncertain_ids: set[str] = set()
+    try:
+        with open(reservations_path, encoding="utf-8") as stream:
+            for lineno, raw_line in enumerate(stream, start=1):
+                line = raw_line.strip()
+                if not line:
+                    continue
+                row = json.loads(line)
+                if not isinstance(row, dict):
+                    raise ValueError(f"line {lineno}: reservation row is not a JSON object")
+                rid = str(row.get("reservation_id") or "")
+                ev = row.get("event")
+                if not rid:
+                    continue
+                if ev == "open":
+                    opened[rid] = row
+                elif ev == "close":
+                    closed_ids.add(rid)
+                elif ev == "reconciled_uncertain":
+                    uncertain_ids.add(rid)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        return {
+            "corrupt": True,
+            "error": str(exc),
+            "opened": {},
+            "closed_ids": set(),
+            "uncertain_ids": set(),
+            "open_ids": set(),
+            "active_reserved_cost_usd": 0.0,
+        }
+
+    settled = closed_ids | uncertain_ids
+    open_ids = {rid for rid in opened if rid not in settled}
+    active_reserved = 0.0
+    for rid in sorted(open_ids):
+        raw_rc = opened[rid].get("reserved_cost_usd")
+        if isinstance(raw_rc, (int, float)) and not isinstance(raw_rc, bool) and float(raw_rc) >= 0.0:
+            active_reserved = round(active_reserved + float(raw_rc), 8)
+    return {
+        "corrupt": False,
+        "error": None,
+        "opened": opened,
+        "closed_ids": closed_ids,
+        "uncertain_ids": uncertain_ids,
+        "open_ids": open_ids,
+        "active_reserved_cost_usd": active_reserved,
+    }
 
 
 def _read_jsonl(path: str) -> list[dict[str, Any]]:
@@ -1025,16 +1115,13 @@ def _arm_config_digest(arm: dict[str, Any], suite_digest: str, verifier_version:
 
 def _reconcile_unfinished_reservations(reservations_path: str, budget_state: dict[str, Any]) -> list[dict[str, Any]]:
     """Detect and reconcile any pre-dispatch reservations left open by a crash/interruption."""
-    rows = _read_jsonl(reservations_path)
-    opened: dict[str, dict[str, Any]] = {}
-    closed: set[str] = set()
-    for r in rows:
-        rid = str(r.get("reservation_id") or "")
-        if r.get("event") == "open":
-            opened[rid] = r
-        elif r.get("event") in ("close", "reconciled_uncertain"):
-            closed.add(rid)
-    unresolved = [r for rid, r in sorted(opened.items()) if rid not in closed]
+    info = _inspect_reservations(reservations_path)
+    if info["corrupt"]:
+        budget_state["capacity_unverifiable"] = True
+        return []
+    opened = info["opened"]
+    settled = info["closed_ids"] | info["uncertain_ids"]
+    unresolved = [r for rid, r in sorted(opened.items()) if rid not in settled]
     for r in unresolved:
         _append_jsonl(reservations_path, {
             "event": "reconciled_uncertain",
@@ -1043,7 +1130,7 @@ def _reconcile_unfinished_reservations(reservations_path: str, budget_state: dic
             "case_id": r.get("case_id"),
             "scope": r.get("scope"),
             "timestamp": _utc_now(),
-        })
+        }, fsync=True)
         budget_state["dispatches_count"] = int(budget_state.get("dispatches_count", 0)) + 1
         budget_state["unknown_cost_dispatches"] = int(budget_state.get("unknown_cost_dispatches", 0)) + 1
         budget_state["uncertain_reservations"] = int(budget_state.get("uncertain_reservations", 0)) + 1
@@ -1103,27 +1190,37 @@ def _execute_plan_items(
     # Reconstruct individual dispatch counts from BOTH per-row retry records (`tries` /
     # `retry_count`) AND `reservations.jsonl` so retried dispatches or mid-retry crashes
     # are never lost when `budget_state` is absent.
-    prior_res_rows = _read_jsonl(reservations_path)
-    closed_res_ids: set[str] = set()
-    reconciled_uncertain_res_ids: set[str] = set()
-    for rr in prior_res_rows:
-        rid = str(rr.get("reservation_id") or "")
-        if not rid:
-            continue
-        if rr.get("event") == "close":
-            closed_res_ids.add(rid)
-        elif rr.get("event") == "reconciled_uncertain":
-            reconciled_uncertain_res_ids.add(rid)
+    res_info_init = _inspect_reservations(reservations_path)
+    res_corrupt_init = bool(res_info_init["corrupt"])
+    closed_res_ids: set[str] = set(res_info_init["closed_ids"])
+    reconciled_uncertain_res_ids: set[str] = set(res_info_init["uncertain_ids"])
     prior_uncertain = len(reconciled_uncertain_res_ids)
     prior_closed_dispatches = len(closed_res_ids)
 
-    def _row_dispatch_count(row_item: dict[str, Any]) -> int:
+    def _row_dispatch_ids(row_item: dict[str, Any]) -> list[str]:
         tries = row_item.get("tries")
         if isinstance(tries, list) and len(tries) > 0:
-            return len(tries)
+            ids: list[str] = []
+            for idx_t, tr in enumerate(tries):
+                if isinstance(tr, dict) and tr.get("reservation_id"):
+                    ids.append(str(tr["reservation_id"]))
+                elif isinstance(tr, dict) and tr.get("sub_attempt_id"):
+                    ids.append(f"res-{tr['sub_attempt_id']}")
+                else:
+                    ids.append(f"ledger:{row_item.get('attempt_id')}:t{idx_t}")
+            return ids
         if row_item.get("status") == "blocked_resource":
-            return 0
-        return int(row_item.get("retry_count") or 0) + 1
+            return []
+        cnt = int(row_item.get("retry_count") or 0) + 1
+        return [f"res-{row_item.get('attempt_id')}" if cnt == 1 else f"ledger:{row_item.get('attempt_id')}:t{i}" for i in range(cnt)]
+
+    def _row_dispatch_count(row_item: dict[str, Any]) -> int:
+        return len(_row_dispatch_ids(row_item))
+
+    ledger_dispatch_id_set: set[str] = set()
+    for r_ex in existing_rows:
+        ledger_dispatch_id_set.update(_row_dispatch_ids(r_ex))
+    all_known_dispatch_ids = ledger_dispatch_id_set | closed_res_ids | reconciled_uncertain_res_ids
 
     budget_state: dict[str, Any] = dict(run_state.get("budget_state") or {})
     if not budget_state:
@@ -1136,21 +1233,27 @@ def _execute_plan_items(
         syn_total = float(syn_whole) if syn_whole is not None else 0.0
 
         ledger_dispatches = sum(_row_dispatch_count(r) for r in existing_rows)
-        unledgered_closed = max(0, prior_closed_dispatches - ledger_dispatches)
+        unledgered_closed = max(0, len(closed_res_ids - ledger_dispatch_id_set))
         prior_unk_dispatches = 0
+        prior_model_calls = 0
         for row_item in norm_existing:
             row_rec = reconcile_event_tree(row_item.get("events") or (), pricing_snapshot=pricing_snapshot)
+            prior_model_calls += int(row_rec.get("model_calls", 0))
             missing_calls = int(row_rec["cost"]["monetary"]["coverage"]["missing"])
             if missing_calls > 0:
                 prior_unk_dispatches += missing_calls
             elif row_rec["cost"].get("unclassified_legacy_usd") is not None:
                 prior_unk_dispatches += 1
         total_unk_dispatches = prior_unk_dispatches + unledgered_closed + prior_uncertain
-        reconciled_dispatches = max(ledger_dispatches, prior_closed_dispatches) + prior_uncertain
+        reconciled_dispatches = max(
+            ledger_dispatches + prior_uncertain,
+            prior_closed_dispatches + prior_uncertain,
+            len(all_known_dispatch_ids),
+        )
         budget_state = {
             "attempts_count": len([r for r in existing_rows if not r.get("is_rehearsal", False)]),
             "dispatches_count": reconciled_dispatches,
-            "model_calls_count": sum(int(r.get("reconciled_usage", {}).get("leaf_calls", 0)) for r in existing_rows),
+            "model_calls_count": prior_model_calls,
             "tokens_total": int(st_prior["participant_tokens_all_runs"] or 0),
             "cost_usd_total": confirmed_mon_total,
             "confirmed_monetary_usd_total": confirmed_mon_total,
@@ -1162,6 +1265,7 @@ def _execute_plan_items(
             ),
             "uncertain_reservations": prior_uncertain,
             "reservation_overruns": 0,
+            "capacity_unverifiable": res_corrupt_init,
             "arm_confirmed_monetary_usd": {
                 an: float(ad["cost"]["all_run_known_monetary_subtotal_usd"] or 0.0)
                 for an, ad in prior_summary["arms"].items()
@@ -1173,6 +1277,8 @@ def _execute_plan_items(
         budget_state.setdefault("unknown_cost_dispatches", 0)
         budget_state.setdefault("uncertain_reservations", 0)
         budget_state.setdefault("reservation_overruns", 0)
+        if res_corrupt_init:
+            budget_state["capacity_unverifiable"] = True
         if "arm_confirmed_monetary_usd" not in budget_state:
             norm_existing_for_arms = reclassify_legacy_grader_rows(existing_rows, run_state=run_state)
             prior_summary_for_arms = summarize_study_accounting(
@@ -1192,8 +1298,16 @@ def _execute_plan_items(
         if int(budget_state.get("uncertain_reservations", 0)) < prior_uncertain:
             budget_state["uncertain_reservations"] = prior_uncertain
 
-    unresolved_res = _reconcile_unfinished_reservations(reservations_path, budget_state)
+    with _reservation_lock(run_dir):
+        unresolved_res = _reconcile_unfinished_reservations(reservations_path, budget_state)
     budget_warnings: list[str] = list(run_state.get("budget_warnings") or ())
+    budget_integrity_errors: list[dict[str, Any]] = list(run_state.get("budget_integrity_errors") or ())
+    if res_corrupt_init:
+        budget_integrity_errors.append({
+            "code": "corrupt_reservation_ledger",
+            "detail": str(res_info_init.get("error") or "unreadable reservations.jsonl"),
+            "timestamp": _utc_now(),
+        })
     if crash_recovery.get("removed_credentials"):
         budget_warnings.append(
             f"Recovered and removed {len(crash_recovery['removed_credentials'])} orphaned ephemeral credential file(s) from prior abrupt termination."
@@ -1239,50 +1353,72 @@ def _execute_plan_items(
         arm_name: str | None = None,
     ) -> None:
         del grader_cost_usd  # Grader cost is already represented with explicit provenance inside `rec`
-        budget_state["dispatches_count"] = int(budget_state["dispatches_count"]) + 1
-        budget_state["model_calls_count"] = int(budget_state["model_calls_count"]) + int(rec.get("leaf_calls", 0))
-        if rec["tokens"]["total_tokens"] is not None:
-            budget_state["tokens_total"] = int(budget_state["tokens_total"]) + int(rec["tokens"]["total_tokens"])
-        mon_block = rec["cost"]["monetary"]
-        mon_sub = mon_block["known_subtotal_usd"]
-        mon_missing = int(mon_block["coverage"]["missing"])
-        syn_tot = rec["cost"]["synthetic"]["total_usd"]
-        unclass_leg = rec["cost"].get("unclassified_legacy_usd")
+        with _reservation_lock(run_dir):
+            budget_state["dispatches_count"] = int(budget_state["dispatches_count"]) + 1
+            budget_state["model_calls_count"] = int(budget_state["model_calls_count"]) + int(rec.get("model_calls", 0))
+            if rec["tokens"]["total_tokens"] is not None:
+                budget_state["tokens_total"] = int(budget_state["tokens_total"]) + int(rec["tokens"]["total_tokens"])
+            mon_block = rec["cost"]["monetary"]
+            mon_sub = mon_block["known_subtotal_usd"]
+            mon_missing = int(mon_block["coverage"]["missing"])
+            syn_tot = rec["cost"]["synthetic"]["total_usd"]
+            unclass_leg = rec["cost"].get("unclassified_legacy_usd")
 
-        if mon_sub is not None:
-            new_mon = round(float(budget_state["confirmed_monetary_usd_total"]) + float(mon_sub), 8)
-            budget_state["confirmed_monetary_usd_total"] = new_mon
-            budget_state["cost_usd_total"] = new_mon
-            if arm_name:
-                arm_spend = dict(budget_state.get("arm_confirmed_monetary_usd") or {})
-                arm_spend[arm_name] = round(float(arm_spend.get(arm_name, 0.0)) + float(mon_sub), 8)
-                budget_state["arm_confirmed_monetary_usd"] = arm_spend
-            if reserved_cost_usd is not None and float(mon_sub) > float(reserved_cost_usd) + 1e-9:
-                budget_state["reservation_overruns"] = int(budget_state.get("reservation_overruns", 0)) + 1
+            if mon_sub is not None:
+                new_mon = round(float(budget_state["confirmed_monetary_usd_total"]) + float(mon_sub), 8)
+                budget_state["confirmed_monetary_usd_total"] = new_mon
+                budget_state["cost_usd_total"] = new_mon
+                if arm_name:
+                    arm_spend = dict(budget_state.get("arm_confirmed_monetary_usd") or {})
+                    arm_spend[arm_name] = round(float(arm_spend.get(arm_name, 0.0)) + float(mon_sub), 8)
+                    budget_state["arm_confirmed_monetary_usd"] = arm_spend
+                if reserved_cost_usd is not None and float(mon_sub) > float(reserved_cost_usd) + 1e-9:
+                    budget_state["reservation_overruns"] = int(budget_state.get("reservation_overruns", 0)) + 1
+                    budget_state["unknown_cost_dispatches"] = int(budget_state["unknown_cost_dispatches"]) + 1
+                    budget_state["last_cost_enforcement_mode"] = "retrospective_estimate"
+                    overrun_warn = (
+                        f"Dispatch confirmed monetary spend ({float(mon_sub):.6f}) exceeded enforced "
+                        f"per-dispatch reservation ({float(reserved_cost_usd):.6f}); "
+                        "enforceable ceiling guarantee revoked for subsequent dispatches."
+                    )
+                    if overrun_warn not in budget_warnings:
+                        budget_warnings.append(overrun_warn)
+                    budget_integrity_errors.append({
+                        "code": "reservation_overrun",
+                        "observed_usd": round(float(mon_sub), 8),
+                        "reserved_usd": round(float(reserved_cost_usd), 8),
+                        "detail": overrun_warn,
+                        "timestamp": _utc_now(),
+                    })
+                    run_state["comparison_qualified"] = False
+                    blockers = list(run_state.get("qualification_blockers") or ())
+                    if "budget_integrity_failure" not in blockers:
+                        blockers.append("budget_integrity_failure")
+                    run_state["qualification_blockers"] = blockers
+            if syn_tot is not None:
+                budget_state["synthetic_usd_total"] = round(float(budget_state["synthetic_usd_total"]) + float(syn_tot), 8)
+            if mon_missing > 0 or unclass_leg is not None:
                 budget_state["unknown_cost_dispatches"] = int(budget_state["unknown_cost_dispatches"]) + 1
-                budget_state["last_cost_enforcement_mode"] = "retrospective_estimate"
-                overrun_warn = (
-                    f"Dispatch confirmed monetary spend ({float(mon_sub):.6f}) exceeded enforced "
-                    f"per-dispatch reservation ({float(reserved_cost_usd):.6f}); "
-                    "enforceable ceiling guarantee revoked for subsequent dispatches."
-                )
-                if overrun_warn not in budget_warnings:
-                    budget_warnings.append(overrun_warn)
-        if syn_tot is not None:
-            budget_state["synthetic_usd_total"] = round(float(budget_state["synthetic_usd_total"]) + float(syn_tot), 8)
-        if mon_missing > 0 or unclass_leg is not None:
-            budget_state["unknown_cost_dispatches"] = int(budget_state["unknown_cost_dispatches"]) + 1
-        elif mon_sub is not None and int(budget_state.get("reservation_overruns", 0)) == 0:
-            budget_state["pricing_known"] = True
+            elif mon_sub is not None and int(budget_state.get("reservation_overruns", 0)) == 0:
+                budget_state["pricing_known"] = True
 
-        budget_state["wall_seconds_spent"] = round(
-            float(budget_state["wall_seconds_spent"]) + (elapsed_ms + grader_ms + extra_wait_ms) / 1000.0,
-            6,
-        )
-        run_state["budget_state"] = dict(budget_state)
-        _save_run_state(run_dir, run_state)
+            budget_state["wall_seconds_spent"] = round(
+                float(budget_state["wall_seconds_spent"]) + (elapsed_ms + grader_ms + extra_wait_ms) / 1000.0,
+                6,
+            )
+            run_state["budget_state"] = dict(budget_state)
+            run_state["budget_integrity_errors"] = list(budget_integrity_errors)
+            _save_run_state(run_dir, run_state)
 
-    def _check_budget(scope: str, arm: dict[str, Any]) -> dict[str, Any]:
+    def _check_budget(
+        scope: str,
+        arm: dict[str, Any],
+        *,
+        active_reserved_cost_usd: float = 0.0,
+        observed_dispatches_override: int | None = None,
+        observed_cost_override: float | None = None,
+        capacity_unverifiable_override: bool = False,
+    ) -> dict[str, Any]:
         ex = arm["executor"]
         require_enf = bool(
             ex.get("authorized_paid", False)
@@ -1290,10 +1426,20 @@ def _execute_plan_items(
             and not arm.get("allow_retrospective_cost_estimate", False)
         )
         ver_basis = manifest["verifier"].get("cost_basis")
+        obs_cost = (
+            float(observed_cost_override)
+            if observed_cost_override is not None
+            else float(budget_state["confirmed_monetary_usd_total"])
+        )
+        obs_dispatches = (
+            int(observed_dispatches_override)
+            if observed_dispatches_override is not None
+            else int(budget_state["dispatches_count"])
+        )
         is_sim_mode = bool(
             not require_enf
             and not bool(budgets.get("hard_cost_cap", False))
-            and float(budget_state.get("confirmed_monetary_usd_total") or 0.0) == 0.0
+            and obs_cost == 0.0
             and int(budget_state.get("unknown_cost_dispatches") or 0) == 0
             and int(budget_state.get("uncertain_reservations") or 0) == 0
             and arm.get("usage_mode") != "unavailable"
@@ -1310,11 +1456,11 @@ def _execute_plan_items(
         obs_arm_cost = float(arm_spend_map.get(arm["name"], 0.0))
         guard = evaluate_budget_guard(
             budgets,
-            observed_cost_usd=float(budget_state["confirmed_monetary_usd_total"]),
+            observed_cost_usd=obs_cost,
             observed_tokens=int(budget_state["tokens_total"]),
             observed_attempts=int(budget_state["attempts_count"]),
             observed_calls=int(budget_state["model_calls_count"]),
-            observed_dispatches=int(budget_state["dispatches_count"]),
+            observed_dispatches=obs_dispatches,
             observed_wall_seconds=float(budget_state["wall_seconds_spent"]),
             pricing_known=bool(budget_state["pricing_known"]),
             unknown_cost_dispatches=int(budget_state["unknown_cost_dispatches"]),
@@ -1327,6 +1473,9 @@ def _execute_plan_items(
             executor_enforces_cost_cap=ex_enforces,
             executor_max_cost_usd=float(ex_max_cost) if (ex_max_cost is not None and not isinstance(ex_max_cost, bool)) else None,
             observed_arm_cost_usd=obs_arm_cost,
+            active_reserved_cost_usd=active_reserved_cost_usd,
+            reservation_overruns=int(budget_state.get("reservation_overruns", 0)),
+            capacity_unverifiable=bool(budget_state.get("capacity_unverifiable", False) or capacity_unverifiable_override),
         )
         budget_state["last_cost_enforcement_mode"] = guard["cost_enforcement_mode"]
         budget_state["effective_max_cost_usd"] = guard["effective_max_cost_usd"]
@@ -1334,6 +1483,54 @@ def _execute_plan_items(
             if w not in budget_warnings:
                 budget_warnings.append(w)
         return guard
+
+    def _try_acquire_reservation(
+        scope: str,
+        arm: dict[str, Any],
+        res_id: str,
+        row_meta: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Atomically verify remaining capacity across all open reservations and record an open reservation."""
+        with _reservation_lock(run_dir):
+            disk_state_path = os.path.join(run_dir, "run-state.json")
+            obs_cost = float(budget_state["confirmed_monetary_usd_total"])
+            obs_dispatches = int(budget_state["dispatches_count"])
+            try:
+                if os.path.isfile(disk_state_path):
+                    with open(disk_state_path, encoding="utf-8") as ds_f:
+                        disk_rs = json.load(ds_f)
+                    disk_bs = disk_rs.get("budget_state") or {}
+                    if isinstance(disk_bs.get("confirmed_monetary_usd_total"), (int, float)):
+                        obs_cost = max(obs_cost, float(disk_bs["confirmed_monetary_usd_total"]))
+                    if isinstance(disk_bs.get("dispatches_count"), int):
+                        obs_dispatches = max(obs_dispatches, int(disk_bs["dispatches_count"]))
+            except (OSError, json.JSONDecodeError):
+                pass
+            rinfo = _inspect_reservations(reservations_path)
+            live_dispatches = max(
+                obs_dispatches,
+                len(rinfo["closed_ids"] | rinfo["uncertain_ids"] | rinfo["open_ids"]),
+            )
+            guard = _check_budget(
+                scope,
+                arm,
+                active_reserved_cost_usd=float(rinfo["active_reserved_cost_usd"]),
+                observed_dispatches_override=live_dispatches,
+                observed_cost_override=obs_cost,
+                capacity_unverifiable_override=bool(rinfo["corrupt"]),
+            )
+            if guard["allow_dispatch"]:
+                rec_row = dict(row_meta)
+                rec_row.update({
+                    "event": "open",
+                    "reservation_id": res_id,
+                    "scope": scope,
+                    "arm": arm["name"],
+                    "reserved_cost_usd": guard.get("reserved_cost_usd"),
+                    "timestamp": _utc_now(),
+                })
+                _append_jsonl(reservations_path, rec_row, fsync=True)
+            return guard
 
     # Arm-scoped warmed cache directories (strictly disjoint across arms!)
     arm_warmed_caches: dict[str, str] = {}
@@ -1420,15 +1617,17 @@ def _execute_plan_items(
             reh_planted = _extract_private_sentinels(reh_case["private_dir"])
             reh_payload_bytes = compute_workspace_input_bytes(ws)
             res_id = f"res-{att_id}"
-            _append_jsonl(reservations_path, {
-                "event": "open",
-                "reservation_id": res_id,
-                "scope": "rehearsal",
-                "arm": arm["name"],
-                "case_id": reh_case["case_id"],
-                "reserved_cost_usd": guard.get("reserved_cost_usd"),
-                "timestamp": _utc_now(),
-            })
+            reh_acq = _try_acquire_reservation(
+                "rehearsal",
+                arm,
+                res_id,
+                {"case_id": reh_case["case_id"]},
+            )
+            if not reh_acq["allow_dispatch"]:
+                budget_halted = True
+                budget_breaches = list(reh_acq["breached"])
+                break
+            guard = reh_acq
             try:
                 ex_res = run_attempt_executor(
                     arm_config=arm,
@@ -1456,7 +1655,8 @@ def _execute_plan_items(
                     remaining_cost_headroom_usd=guard.get("remaining_cost_headroom_usd"),
                 )
             except BenchError as exc:
-                _append_jsonl(reservations_path, {"event": "close", "reservation_id": res_id, "status": "error", "timestamp": _utc_now()})
+                with _reservation_lock(run_dir):
+                    _append_jsonl(reservations_path, {"event": "close", "reservation_id": res_id, "status": "error", "timestamp": _utc_now()}, fsync=True)
                 rehearsal_receipts[arm["name"]] = {
                     "passed": False,
                     "arm_config_digest": arm_digest,
@@ -1478,7 +1678,8 @@ def _execute_plan_items(
                     details={"arm": arm["name"], "cause": exc.to_dict()},
                 ) from exc
 
-            _append_jsonl(reservations_path, {"event": "close", "reservation_id": res_id, "status": ex_res["status"], "timestamp": _utc_now()})
+            with _reservation_lock(run_dir):
+                _append_jsonl(reservations_path, {"event": "close", "reservation_id": res_id, "status": ex_res["status"], "timestamp": _utc_now()}, fsync=True)
             reh_dispatched += 1
 
             write_trajectory_jsonl(
@@ -1829,17 +2030,18 @@ def _execute_plan_items(
                     task_payload_bytes = compute_workspace_input_bytes(ws)
 
                 res_id = f"res-{sub_id}"
-                _append_jsonl(reservations_path, {
-                    "event": "open",
-                    "reservation_id": res_id,
-                    "scope": "study",
-                    "slot_index": slot_index,
-                    "arm": arm["name"],
-                    "case_id": case["case_id"],
-                    "try_idx": try_idx,
-                    "reserved_cost_usd": active_guard.get("reserved_cost_usd"),
-                    "timestamp": _utc_now(),
-                })
+                acq_guard = _try_acquire_reservation(
+                    "study",
+                    arm,
+                    res_id,
+                    {"slot_index": slot_index, "case_id": case["case_id"], "try_idx": try_idx},
+                )
+                if not acq_guard["allow_dispatch"]:
+                    budget_halted = True
+                    budget_breaches = list(acq_guard["breached"])
+                    halted_mid_retries = True
+                    break
+                active_guard = acq_guard
                 try_offset_start = total_elapsed_ms
                 ex_res = run_attempt_executor(
                     arm_config=arm,
@@ -1868,12 +2070,13 @@ def _execute_plan_items(
                     enforced_dispatch_cost_cap_usd=active_guard.get("reserved_cost_usd"),
                     remaining_cost_headroom_usd=active_guard.get("remaining_cost_headroom_usd"),
                 )
-                _append_jsonl(reservations_path, {
-                    "event": "close",
-                    "reservation_id": res_id,
-                    "status": ex_res["status"],
-                    "timestamp": _utc_now(),
-                })
+                with _reservation_lock(run_dir):
+                    _append_jsonl(reservations_path, {
+                        "event": "close",
+                        "reservation_id": res_id,
+                        "status": ex_res["status"],
+                        "timestamp": _utc_now(),
+                    }, fsync=True)
 
                 all_trajectory_events.extend(ex_res.get("trajectory_events") or ())
                 all_cleanup_errors.extend(ex_res.get("cleanup_errors") or ())
@@ -1972,6 +2175,7 @@ def _execute_plan_items(
                 tries_records.append({
                     "try_idx": try_idx,
                     "sub_attempt_id": sub_id,
+                    "reservation_id": res_id,
                     "status": ex_res["status"],
                     "returncode": ex_res["returncode"],
                     "start_offset_ms": try_offset_start,
@@ -2119,6 +2323,7 @@ def _execute_plan_items(
     run_state["total_slots"] = total_expected
     run_state["budget_warnings"] = budget_warnings
     run_state["budget_breaches"] = budget_breaches
+    run_state["budget_integrity_errors"] = budget_integrity_errors
     run_state["budget_state"] = dict(budget_state)
     run_state["dispatched_order"] = dispatched_order
     _save_run_state(run_dir, run_state)
@@ -2569,6 +2774,7 @@ def report_run(state_dir: str, *, run_id: str | None = None) -> dict[str, Any]:
         "total_slots": run_state.get("total_slots", 0),
         "budget_warnings": run_state.get("budget_warnings", []),
         "budget_breaches": run_state.get("budget_breaches", []),
+        "budget_integrity_errors": run_state.get("budget_integrity_errors", []),
         "arms": accounting["arms"],
         "paired_comparisons": accounting["paired_comparisons"],
         "study_accounting": accounting["study_totals"],
@@ -2634,6 +2840,8 @@ def report_run(state_dir: str, *, run_id: str | None = None) -> dict[str, Any]:
                 "tokens_status": reconciled_by_idx[idx]["tokens"]["status"],
                 "cost_usd": reconciled_by_idx[idx]["cost"]["confirmed_total_usd"],
                 "known_monetary_subtotal_usd": reconciled_by_idx[idx]["cost"]["known_monetary_subtotal_usd"],
+                "invoiced_usd": reconciled_by_idx[idx]["cost"]["monetary"]["invoice_actual_usd"],
+                "local_incremental_compute_usd": reconciled_by_idx[idx]["cost"]["monetary"]["local_incremental_compute_usd"],
                 "synthetic_cost_usd": reconciled_by_idx[idx]["cost"]["synthetic"]["total_usd"],
                 "api_equivalent_cost_usd": reconciled_by_idx[idx]["cost"]["api_equivalent"]["total_usd"],
                 "unclassified_legacy_cost_usd": reconciled_by_idx[idx]["cost"]["unclassified_legacy_usd"],
@@ -2654,7 +2862,8 @@ def report_run(state_dir: str, *, run_id: str | None = None) -> dict[str, Any]:
         "slot_index", "phase", "attempt_id", "pair_id", "arm", "cache_profile", "case_id", "family_id",
         "is_rehearsal", "eligible", "failure_classification", "status", "outcome_status", "passed",
         "weighted_score", "elapsed_ms", "summed_effort_ms", "accumulated_ms", "tokens_total",
-        "tokens_status", "cost_usd", "known_monetary_subtotal_usd", "synthetic_cost_usd",
+        "tokens_status", "cost_usd", "known_monetary_subtotal_usd", "invoiced_usd",
+        "local_incremental_compute_usd", "synthetic_cost_usd",
         "api_equivalent_cost_usd", "unclassified_legacy_cost_usd", "cost_status", "retry_count",
     ]
     writer = csv.DictWriter(csv_buf, fieldnames=fieldnames)
@@ -2746,6 +2955,8 @@ def format_report_text(report: dict[str, Any]) -> str:
         )
     for warn in report.get("budget_warnings") or ():
         lines.append(f"  warning:           {warn}")
+    for ierr in report.get("budget_integrity_errors") or ():
+        lines.append(f"  budget_integrity:  {ierr.get('code')}: {ierr.get('detail')}")
     for br in report.get("budget_breaches") or ():
         lines.append(f"  budget_halt:       {br}")
     return "\n".join(lines)

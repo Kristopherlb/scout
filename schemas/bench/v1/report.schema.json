@@ -11,6 +11,9 @@
     "attempts": {
       "type": "array"
     },
+    "budget_integrity_errors": {
+      "type": "array"
+    },
     "promotion_eligible": {
       "type": "boolean"
     },

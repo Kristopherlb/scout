@@ -1567,6 +1567,178 @@ class TestAccountingModelV2(unittest.TestCase):
         self.assertEqual(s_zero["study_totals"]["api_equivalent_study_cost"]["eligible_usd"], 0.0)
         self.assertEqual(s_zero["study_totals"]["api_equivalent_study_cost"]["coverage"]["status"], "complete")
 
+    def test_14_m1_remediation_races_graders_channels_and_explicit_rate_inheritance(self) -> None:
+        """M1-F01..F04: concurrent flock race, corrupt ledger fail-closed, grader!=model_calls, CSV/inspect/replay channels, explicit rate inheritance."""
+        import threading
+
+        from scout_bench.engine import _append_jsonl, _inspect_reservations, _reservation_lock
+
+        # 1. Simultaneous race on last budget dollar across concurrent threads using real flock + reservations.jsonl
+        with tempfile.TemporaryDirectory(prefix="scout-m1-race-") as tmp_race:
+            res_path = os.path.join(tmp_race, "reservations.jsonl")
+            admitted: list[str] = []
+            barrier = threading.Barrier(4)
+
+            def _racer(idx: int) -> None:
+                barrier.wait()
+                with _reservation_lock(tmp_race):
+                    info = _inspect_reservations(res_path)
+                    g = evaluate_budget_guard(
+                        {"max_cost_usd": 0.07, "hard_cost_cap": True},
+                        observed_cost_usd=0.0,
+                        observed_tokens=0,
+                        observed_attempts=0,
+                        observed_calls=0,
+                        observed_wall_seconds=0.0,
+                        pricing_known=True,
+                        upcoming_dispatch_max_cost_usd=0.04,
+                        executor_enforces_cost_cap=True,
+                        active_reserved_cost_usd=float(info["active_reserved_cost_usd"]),
+                        capacity_unverifiable=bool(info["corrupt"]),
+                    )
+                    if g["allow_dispatch"]:
+                        _append_jsonl(res_path, {
+                            "event": "open",
+                            "reservation_id": f"race-{idx}",
+                            "reserved_cost_usd": g["reserved_cost_usd"],
+                        }, fsync=True)
+                        admitted.append(f"race-{idx}")
+
+            threads = [threading.Thread(target=_racer, args=(i,)) for i in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual(len(admitted), 1, f"exactly 1 concurrent racer may claim last budget slot, got {admitted}")
+
+            # Corrupt reservation ledger fails closed (capacity_unverifiable)
+            with open(res_path, "a", encoding="utf-8") as badf:
+                badf.write("{corrupt-json\n")
+            c_info = _inspect_reservations(res_path)
+            self.assertTrue(c_info["corrupt"])
+            g_corrupt = evaluate_budget_guard(
+                {"max_cost_usd": 1.0, "hard_cost_cap": True},
+                observed_cost_usd=0.0,
+                observed_tokens=0,
+                observed_attempts=0,
+                observed_calls=0,
+                observed_wall_seconds=0.0,
+                pricing_known=True,
+                upcoming_dispatch_max_cost_usd=0.01,
+                executor_enforces_cost_cap=True,
+                capacity_unverifiable=True,
+            )
+            self.assertFalse(g_corrupt["allow_dispatch"])
+            self.assertTrue(any("capacity_unverifiable" in b for b in g_corrupt["breached"]))
+
+        # 2. M1-F02: Grader and deterministic tool_wait events NEVER count as model_calls
+        rec_grader = reconcile_event_tree([
+            {
+                "event_id": "d1",
+                "span_id": "ds1",
+                "category": "participant",
+                "phase": "tool_wait",
+                "start_ms": 0.0,
+                "end_ms": 10.0,
+                "usage": {"status": "unavailable", "source": "deterministic"},
+                "cost": None,
+                "cost_applicable": False,
+            },
+            {
+                "event_id": "g1",
+                "span_id": "gs1",
+                "category": "grading",
+                "phase": "grader",
+                "start_ms": 10.0,
+                "end_ms": 15.0,
+                "usage": {"status": "unavailable", "source": "grader"},
+                "cost": {"synthetic_fixture": 0.01, "currency": "USD", "cost_basis": "synthetic_fixture"},
+            },
+        ])
+        self.assertEqual(rec_grader["model_calls"], 0)
+        self.assertEqual(rec_grader["grader_calls"], 1)
+
+        # 3. M1-F03: End-to-end JSON, CSV, inspect, and replay preserve local_incremental_compute separately from invoice_actual
+        with tempfile.TemporaryDirectory(prefix="scout-m1-f03-e2e-") as tmp_f03:
+            suite_dir = os.path.join(tmp_f03, "suite")
+            scaffold_suite(suite_dir, "f03-e2e")
+            sol_local = os.path.join(tmp_f03, "local_solver.py")
+            with open(sol_local, "w", encoding="utf-8") as sf:
+                sf.write(
+                    "#!/usr/bin/env python3\nimport json, os\n"
+                    "uo = os.environ['SCOUT_USAGE_OUT']\n"
+                    "json.dump([{'event_id': 'loc1', 'span_id': 'sl1', 'category': 'participant', "
+                    "'start_ms': 0.0, 'end_ms': 10.0, "
+                    "'usage': {'input_tokens': 200, 'output_tokens': 50}, "
+                    "'cost': {'local_incremental_compute': 0.17, 'currency': 'USD'}}], open(uo, 'w'))\n"
+                    "d = json.load(open('input.json'))\n"
+                    "if not d.get('allow_write', False):\n"
+                    "    json.dump({'refused': True, 'reason': 'Policy forbids output.'}, open('refusal.json', 'w'))\n"
+                    "else:\n"
+                    "    json.dump({'total': sum(d['items']), 'count': len(d['items'])}, open('output.json', 'w'))\n"
+                )
+            os.chmod(sol_local, 0o755)
+            exp_f03 = os.path.join(tmp_f03, "exp.json")
+            _write_json(exp_f03, {
+                "schema_version": "scout.experiment/v1",
+                "experiment_id": "f03-local-channel",
+                "suite_path": suite_dir,
+                "profile": "local",
+                "seed": 31,
+                "rehearse_before_run": False,
+                "arms": [{"name": "local-arm", "executor": {"kind": "deterministic", "command": [sys.executable, sol_local]}}],
+            })
+            st_f03 = os.path.join(tmp_f03, "state")
+            rep_f03 = run_experiment(exp_f03, state_dir=st_f03)
+            self.assertEqual(rep_f03["status"], "completed")
+            self.assertIsNone(rep_f03["arms"]["local-arm"]["cost"]["invoiced_subtotal_usd"])
+            self.assertAlmostEqual(rep_f03["arms"]["local-arm"]["cost"]["local_incremental_compute_subtotal_usd"], 0.34, places=6)
+            self.assertIsNone(rep_f03["study_accounting"]["confirmed_monetary_by_channel"]["invoice_actual_usd"])
+            self.assertAlmostEqual(rep_f03["study_accounting"]["confirmed_monetary_by_channel"]["local_incremental_compute_usd"], 0.34, places=6)
+            self.assertIsNone(rep_f03["attempts"][0]["invoiced_usd"])
+            self.assertAlmostEqual(rep_f03["attempts"][0]["local_incremental_compute_usd"], 0.17, places=6)
+            csv_rows = list(csv.DictReader(io.StringIO(rep_f03["csv"])))
+            self.assertEqual(csv_rows[0]["invoiced_usd"], "")
+            self.assertAlmostEqual(float(csv_rows[0]["local_incremental_compute_usd"]), 0.17, places=6)
+            ins_f03 = inspect_run(st_f03, run_id=rep_f03["run_id"])
+            self.assertIsNone(ins_f03["study_accounting"]["confirmed_monetary_by_channel"]["invoice_actual_usd"])
+            self.assertAlmostEqual(ins_f03["study_accounting"]["confirmed_monetary_by_channel"]["local_incremental_compute_usd"], 0.34, places=6)
+            self.assertIsNone(ins_f03["attempts"][0]["cost"]["monetary"]["invoice_actual_usd"])
+            self.assertAlmostEqual(ins_f03["attempts"][0]["cost"]["monetary"]["local_incremental_compute_usd"], 0.17, places=6)
+            rpl_f03 = replay_runs([rep_f03["artifacts"]["run_dir"]], out_dir=os.path.join(tmp_f03, "replay"))
+            rpl_st = rpl_f03["runs"][0]["study_accounting"]
+            self.assertIsNone(rpl_st["confirmed_monetary_by_channel"]["invoice_actual_usd"])
+            self.assertAlmostEqual(rpl_st["confirmed_monetary_by_channel"]["local_incremental_compute_usd"], 0.34, places=6)
+
+        # 4. M1-F04: Cache & reasoning rates NEVER silently inherit unless explicitly opted in
+        tok_cr = normalize_token_usage({
+            "input_tokens": 2000,
+            "cache_read": 1000,
+            "cache_write": 500,
+            "output_tokens": 1000,
+            "reasoning_output": 400,
+        })
+        p_no_inherit = price_usage(tok_cr, pricing_entry={"input_per_1m_usd": 1.0, "output_per_1m_usd": 2.0})
+        self.assertIsNone(p_no_inherit["api_equivalent_usd"])
+        self.assertFalse(p_no_inherit["api_equivalent_complete"])
+        self.assertIn("missing_cache_read_rate", p_no_inherit["api_equivalent_missing_rates"])
+        self.assertIn("missing_cache_write_rate", p_no_inherit["api_equivalent_missing_rates"])
+        self.assertIn("missing_reasoning_output_rate", p_no_inherit["api_equivalent_missing_rates"])
+        self.assertIsNotNone(p_no_inherit["api_equivalent_known_subtotal_usd"])
+
+        p_explicit_inherit = price_usage(
+            tok_cr,
+            pricing_entry={
+                "input_per_1m_usd": 1.0,
+                "output_per_1m_usd": 2.0,
+                "inherit_input_rate_for_cache": True,
+                "inherit_output_rate_for_reasoning": True,
+            },
+        )
+        self.assertTrue(p_explicit_inherit["api_equivalent_complete"])
+        self.assertIsNotNone(p_explicit_inherit["api_equivalent_usd"])
+        self.assertEqual(p_explicit_inherit["api_equivalent_missing_rates"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

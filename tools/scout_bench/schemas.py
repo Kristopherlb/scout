@@ -1012,6 +1012,7 @@ def get_schemas() -> dict[str, dict[str, Any]]:
                 "accounting_model_version": {"const": ACCOUNTING_MODEL_VERSION},
                 "promotion_eligible": {"type": "boolean"},
                 "provenance": {"type": "object"},
+                "budget_integrity_errors": {"type": "array"},
                 "arms": {"type": "object"},
                 "study_accounting": {
                     "type": "object",
