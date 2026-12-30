@@ -178,17 +178,20 @@ def parse_codex_jsonl_usage(
             continue
         turn_idx += 1
         cached_in = usage.get("cached_input_tokens")
+        cache_write_in = usage.get("cache_write_input_tokens")
         reasoning_out = usage.get("reasoning_tokens")
         if reasoning_out is None:
             reasoning_out = usage.get("reasoning_output_tokens")
-        events.append({
+        if reasoning_out is None and isinstance(usage.get("output_tokens_details"), dict):
+            reasoning_out = usage["output_tokens_details"].get("reasoning_tokens")
+        ev_doc: dict[str, Any] = {
             "event_id": f"{attempt_id}-codex-turn-{turn_idx}",
             "request_id": attempt_id,
             "span_id": f"{attempt_id}-codex-span-{turn_idx}",
             "category": "participant",
             "phase": "inference",
-            "start_ms": 0.0,
-            "end_ms": elapsed_ms if turn_idx == 1 else elapsed_ms,
+            "start_ms": 0.0 if turn_idx == 1 else elapsed_ms,
+            "end_ms": elapsed_ms,
             "pricing_key": pricing_key,
             "usage": {
                 "status": "measured",
@@ -197,12 +200,15 @@ def parse_codex_jsonl_usage(
                 "output_accounting_mode": "inclusive",
                 "input_tokens": in_tok if isinstance(in_tok, int) else None,
                 "cache_read": cached_in if isinstance(cached_in, int) else None,
+                "cache_write": cache_write_in if isinstance(cache_write_in, int) else None,
                 "output_tokens": out_tok if isinstance(out_tok, int) else None,
                 "reasoning_output": reasoning_out if isinstance(reasoning_out, int) else None,
             },
             "cost": None,
-            "local_resources": {"cpu_seconds": round(elapsed_ms / 1000.0, 6)},
-        })
+        }
+        if turn_idx == 1:
+            ev_doc["local_resources"] = {"cpu_seconds": round(elapsed_ms / 1000.0, 6)}
+        events.append(ev_doc)
     return events
 
 
@@ -430,10 +436,24 @@ def run_attempt_executor(
         "SCOUT_USAGE_OUT": usage_out_path,
         "SCOUT_USAGE_MODE": usage_mode,
     }
+    seeded_codex_auth: str | None = None
     if ex.get("codex_home_mode") == "per_attempt":
         codex_dir = os.path.join(attempt_home, "codex-home")
         os.makedirs(codex_dir, mode=0o700, exist_ok=True)
+        os.chmod(codex_dir, 0o700)
         extra_env["CODEX_HOME"] = codex_dir
+        allow_env = set(arm_config.get("env_allowlist") or ())
+        src_codex_home = os.environ.get("CODEX_HOME")
+        if "CODEX_HOME" in allow_env and src_codex_home:
+            priv_reals = {os.path.realpath(p) for p in private_paths if p}
+            src_real = os.path.realpath(src_codex_home)
+            in_private = any(src_real == pr or src_real.startswith(pr + os.sep) for pr in priv_reals)
+            src_auth = os.path.join(src_real, "auth.json")
+            if not in_private and os.path.isfile(src_auth):
+                dst_auth = os.path.join(codex_dir, "auth.json")
+                shutil.copyfile(src_auth, dst_auth)
+                os.chmod(dst_auth, 0o600)
+                seeded_codex_auth = dst_auth
 
     env = scrub_participant_env(
         os.environ,
@@ -484,50 +504,59 @@ def run_attempt_executor(
     cancelled = False
     timed_out = False
 
+    stdout_tmp = os.path.join(attempt_tmp, f"{attempt_id}.exec.stdout.tmp")
+    stderr_tmp = os.path.join(attempt_tmp, f"{attempt_id}.exec.stderr.tmp")
     try:
-        proc = subprocess.Popen(
-            exec_cmd,
-            cwd=workspace_dir,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
-            shell=False,
-        )
-        real_deadline = real_t0 + timeout_s
-        while proc.poll() is None:
-            if cancel_event is not None and cancel_event.is_set():
-                cancelled = True
-                status = "cancelled"
-                _terminate_process_group(proc)
-                break
-            if time.monotonic() >= real_deadline:
-                timed_out = True
-                status = "timeout"
-                _terminate_process_group(proc)
-                break
-            time.sleep(0.02)
+        with open(stdout_tmp, "w+", encoding="utf-8") as out_fh, open(stderr_tmp, "w+", encoding="utf-8") as err_fh:
+            proc = subprocess.Popen(
+                exec_cmd,
+                cwd=workspace_dir,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=out_fh,
+                stderr=err_fh,
+                text=True,
+                start_new_session=True,
+                shell=False,
+            )
+            real_deadline = real_t0 + timeout_s
+            while proc.poll() is None:
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                    status = "cancelled"
+                    _terminate_process_group(proc)
+                    break
+                if time.monotonic() >= real_deadline:
+                    timed_out = True
+                    status = "timeout"
+                    _terminate_process_group(proc)
+                    break
+                time.sleep(0.02)
 
-        try:
-            out, err = proc.communicate(timeout=1.0)
-        except subprocess.TimeoutExpired:
-            _terminate_process_group(proc)
-            out, err = proc.communicate(timeout=1.0)
-        stdout_text = out or ""
-        stderr_text = err or ""
-        returncode = proc.returncode
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                _terminate_process_group(proc)
+                proc.wait(timeout=1.0)
+            out_fh.flush()
+            err_fh.flush()
+            out_fh.seek(0)
+            err_fh.seek(0)
+            stdout_text = out_fh.read()
+            stderr_text = err_fh.read()
+            returncode = proc.returncode
         if not cancelled and not timed_out and returncode != 0:
             status = "failed"
     except OSError as exc:
         status = "infra_error"
         stderr_text = str(exc)
     finally:
-        if seatbelt_profile_file and os.path.exists(seatbelt_profile_file):
-            try:
-                os.remove(seatbelt_profile_file)
-            except OSError:
-                pass
+        for tmp_path in (seatbelt_profile_file, seeded_codex_auth, stdout_tmp, stderr_tmp):
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
 
     real_elapsed_ms = round((time.monotonic() - real_t0) * 1000.0, 3)
     if _test_exec_duration_hook is not None:
