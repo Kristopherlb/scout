@@ -1,0 +1,68 @@
+schema_version: scout.experiment/v1
+experiment_id: record-transform-pinned-effort
+suite_path: ../suites/record_transform
+profile: local
+seed: 42
+clock: "2026-01-01T00:00:00Z"
+split: dev
+repeats: 2
+schedule_strategy: counterbalanced
+rehearse_before_run: true
+calibrate_before_run: true
+baseline_arm: synth-mini-low
+pricing_snapshot:
+  synth-mini-v1:
+    input_per_1m_usd: 0.50
+    cache_read_per_1m_usd: 0.05
+    output_per_1m_usd: 1.50
+    reasoning_output_per_1m_usd: 1.50
+budgets:
+  max_cost_usd: 1.0
+  max_attempts: 20
+  max_wall_seconds: 120.0
+  estimated_cost_usd_range: [0.01, 0.20]
+arms:
+  - name: synth-mini-low
+    model_policy: verified_model
+    provider: synthetic
+    model_id: synth-mini
+    model_revision: synth-mini-2026-01-15
+    require_exact_revision: true
+    effort: low
+    cache_profile: fresh
+    transcript_mode: metadata_only
+    tool_grants: [read_csv, write_summary_json]
+    executor:
+      kind: cli_harness
+      adapter: generic_cli
+      output_parser: generic_jsonl
+      pricing_key: synth-mini-v1
+      command: [python3, ../../experiments/synthetic_jsonl_adapter.py]
+      arg_templates:
+        model_flag: --model
+        revision_flag: --revision
+        effort_flag: --effort
+      timeout_seconds: 15.0
+      sandbox: none
+  - name: synth-mini-medium
+    model_policy: verified_model
+    provider: synthetic
+    model_id: synth-mini
+    model_revision: synth-mini-2026-01-15
+    require_exact_revision: true
+    effort: medium
+    cache_profile: fresh
+    transcript_mode: metadata_only
+    tool_grants: [read_csv, write_summary_json]
+    executor:
+      kind: cli_harness
+      adapter: generic_cli
+      output_parser: generic_jsonl
+      pricing_key: synth-mini-v1
+      command: [python3, ../../experiments/synthetic_jsonl_adapter.py]
+      arg_templates:
+        model_flag: --model
+        revision_flag: --revision
+        effort_flag: --effort
+      timeout_seconds: 15.0
+      sandbox: none
