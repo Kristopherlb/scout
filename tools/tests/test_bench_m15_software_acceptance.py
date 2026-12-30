@@ -270,6 +270,31 @@ class TestM15DirectSoftwareAcceptance(unittest.TestCase):
             self.assertEqual(p_fake.returncode, 1)
             self.assertEqual(json.loads(p_fake.stdout)["artifacts"][0]["verdict_status"], "fail")
 
+            # Also verify relative candidate path from HUB_ROOT works cleanly via CLI
+            p_rel = subprocess.run(
+                [
+                    lfd_bin,
+                    "bench",
+                    "accept",
+                    "--spec",
+                    "examples/m15/ledger_reconcile_spec.yaml",
+                    "--candidate-id",
+                    "rel-good",
+                    "--seed",
+                    "42",
+                    "--candidate-cmd",
+                    sys.executable,
+                    "examples/m15/candidates/ledger_candidate.py",
+                    "good",
+                    "--json",
+                ],
+                cwd=HUB_ROOT,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_rel.returncode, 0, p_rel.stderr)
+            self.assertEqual(json.loads(p_rel.stdout)["artifacts"][0]["verdict_status"], "pass")
+
 
 if __name__ == "__main__":
     unittest.main()

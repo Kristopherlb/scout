@@ -637,9 +637,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if args.verb == "accept":
             spec = load_data_file(args.spec)
+            resolved_cmd = [
+                os.path.abspath(tok) if (not os.path.isabs(tok) and os.path.isfile(tok)) else tok
+                for tok in args.candidate_cmd
+            ]
             acc = run_direct_software_acceptance(
                 declarative_spec=spec,
-                candidate_command=args.candidate_cmd,
+                candidate_command=resolved_cmd,
                 candidate_id=args.candidate_id,
                 seed=args.seed,
                 clock=args.clock,
