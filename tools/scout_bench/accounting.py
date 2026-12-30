@@ -323,17 +323,31 @@ def price_usage(
         ):
             r_in_raw = pricing_entry.get("input_per_1m_usd")
             r_in, e1 = _parse_nonneg_float(r_in_raw, "input_per_1m_usd")
+            raw_inh = pricing_entry.get("rate_inheritance")
+            inh_map: Mapping[str, Any] = raw_inh if isinstance(raw_inh, Mapping) else {}
+            inherit_cache_read = bool(
+                pricing_entry.get("inherit_input_rate_for_cache", False)
+                or inh_map.get("cache_read") == "input"
+            )
+            inherit_cache_write = bool(
+                pricing_entry.get("inherit_input_rate_for_cache", False)
+                or inh_map.get("cache_write") == "input"
+            )
+            inherit_reasoning = bool(
+                pricing_entry.get("inherit_output_rate_for_reasoning", False)
+                or inh_map.get("reasoning_output") == "output"
+            )
             r_cr_raw = pricing_entry.get("cache_read_per_1m_usd")
             r_cr, e2 = (
                 _parse_nonneg_float(r_cr_raw, "cache_read_per_1m_usd")
                 if r_cr_raw is not None
-                else (r_in, None)
+                else ((r_in, None) if inherit_cache_read else (None, None))
             )
             r_cw_raw = pricing_entry.get("cache_write_per_1m_usd")
             r_cw, e3 = (
                 _parse_nonneg_float(r_cw_raw, "cache_write_per_1m_usd")
                 if r_cw_raw is not None
-                else (r_in, None)
+                else ((r_in, None) if inherit_cache_write else (None, None))
             )
             r_out_raw = pricing_entry.get("output_per_1m_usd")
             r_out, e4 = _parse_nonneg_float(r_out_raw, "output_per_1m_usd")
@@ -341,7 +355,7 @@ def price_usage(
             r_reas, e5 = (
                 _parse_nonneg_float(r_reas_raw, "reasoning_output_per_1m_usd")
                 if r_reas_raw is not None
-                else (r_out, None)
+                else ((r_out, None) if inherit_reasoning else (None, None))
             )
             rate_errs = [e for e in (e1, e2, e3, e4, e5) if e]
             if rate_errs:
@@ -393,21 +407,26 @@ def price_usage(
                         else:
                             api_equiv_missing_rates.append("missing_cache_write_rate")
 
-                    # Output components
+                    # Output components: never silently inherit output rate for reasoning tokens
                     if out_tok > 0:
-                        if vis_out is not None and r_reas_raw is not None:
+                        if reas_out > 0 and vis_out is not None:
                             if vis_out > 0:
                                 if r_out is not None:
                                     known_parts_sum += (vis_out / 1_000_000.0) * r_out
                                     known_components += 1
                                 else:
                                     api_equiv_missing_rates.append("missing_output_rate")
-                            if reas_out > 0:
-                                if r_reas is not None:
-                                    known_parts_sum += (reas_out / 1_000_000.0) * r_reas
-                                    known_components += 1
-                                else:
-                                    api_equiv_missing_rates.append("missing_reasoning_output_rate")
+                            if r_reas is not None:
+                                known_parts_sum += (reas_out / 1_000_000.0) * r_reas
+                                known_components += 1
+                            else:
+                                api_equiv_missing_rates.append("missing_reasoning_output_rate")
+                        elif reas_out > 0:
+                            if r_reas is not None:
+                                known_parts_sum += (reas_out / 1_000_000.0) * r_reas
+                                known_components += 1
+                            else:
+                                api_equiv_missing_rates.append("missing_reasoning_output_rate")
                         else:
                             if r_out is not None:
                                 known_parts_sum += (out_tok / 1_000_000.0) * r_out
@@ -606,6 +625,8 @@ def reconcile_event_tree(
     unclassified_legacy_sum = 0.0
     unclassified_legacy_calls = 0
     cost_integrity_errors: list[str] = []
+    model_calls_count = 0
+    grader_calls_count = 0
 
     cost_channels_sum: dict[str, float] = {}
 
@@ -683,6 +704,21 @@ def reconcile_event_tree(
 
         # Tokens
         norm_tok = normalize_token_usage(ev.get("usage"))
+        ev_phase = str(ev.get("phase") or "inference")
+        ev_usage_raw = ev.get("usage")
+        ev_usage_src = str(ev_usage_raw.get("source") or "") if isinstance(ev_usage_raw, dict) else ""
+        if cat == "grading" or ev_phase == "grader" or ev_usage_src == "grader":
+            grader_calls_count += 1
+        elif (
+            ev_phase == "tool_wait"
+            and norm_tok["status"] == "unavailable"
+        ) or (
+            ev_usage_src.startswith("deterministic")
+            and norm_tok["status"] == "unavailable"
+        ):
+            pass  # Deterministic / non-model leaf event never counts as a model call
+        else:
+            model_calls_count += 1
         if norm_tok["status"] == "unavailable" or norm_tok["total_tokens"] is None:
             token_unknown_calls += 1
             by_category_unknown_tokens[cat] = by_category_unknown_tokens.get(cat, 0) + 1
@@ -919,6 +955,8 @@ def reconcile_event_tree(
 
     return {
         "leaf_calls": total_leaf_calls,
+        "model_calls": model_calls_count,
+        "grader_calls": grader_calls_count,
         "deduplicated_events": duplicate_count,
         "skipped_aggregate_spans": skipped_aggregates,
         "tokens": {
@@ -2163,11 +2201,16 @@ def evaluate_budget_guard(
     executor_max_cost_usd: float | None = None,
     observed_arm_cost_usd: float | None = None,
     active_reserved_cost_usd: float = 0.0,
+    reservation_overruns: int = 0,
+    capacity_unverifiable: bool = False,
 ) -> dict[str, Any]:
     """Check pre-dispatch budgets; require executor-enforced bounds and enforce the tightest ceiling."""
     budgets = budgets or {}
     breached: list[str] = []
     warnings: list[str] = []
+
+    if capacity_unverifiable:
+        breached.append("capacity_unverifiable: durable dispatch/reservation ledger is missing or unreadable")
 
     # Compute the tightest applicable monetary ceiling across experiment, rehearsal, and executor caps
     cap_candidates: list[float] = []
@@ -2225,6 +2268,15 @@ def evaluate_budget_guard(
                     f"max_cost_usd (simulation_only) reached ({observed_synthetic_cost_usd:.6f} >= {cap_val:.6f})"
                 )
         else:
+            if reservation_overruns > 0:
+                if hard_cost_cap:
+                    breached.append(
+                        f"budget_integrity_failure: {reservation_overruns} prior dispatch(es) exceeded their reserved bound"
+                    )
+                else:
+                    warnings.append(
+                        f"Budget integrity warning: {reservation_overruns} prior dispatch(es) exceeded declared bound."
+                    )
             if not pricing_known or unknown_cost_dispatches > 0 or uncertain_reservations > 0:
                 if hard_cost_cap:
                     breached.append(
@@ -2294,9 +2346,11 @@ def evaluate_budget_guard(
         max_cost is not None
         and float(max_cost) > 0.0
         and not simulation_mode
+        and not capacity_unverifiable
         and pricing_known
         and unknown_cost_dispatches == 0
         and uncertain_reservations == 0
+        and reservation_overruns == 0
         and upcoming_enforced
     )
     if simulation_mode and (max_cost is not None or max_syn_cost is not None):
