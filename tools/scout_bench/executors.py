@@ -909,12 +909,27 @@ def run_attempt_executor(
                     "Configure an explicit positive budgets.max_cost_usd or executor.max_cost_usd (and pricing_snapshot or allow_retrospective_cost_estimate) before billable dispatch.",
                     exit_code=2,
                 )
+            has_dispatch_bound = bool(
+                (ex.get("max_cost_per_dispatch_usd") is not None and float(ex["max_cost_per_dispatch_usd"]) >= 0.0)
+                or (
+                    (experiment_budgets or {}).get("max_cost_per_dispatch_usd") is not None
+                    and float((experiment_budgets or {})["max_cost_per_dispatch_usd"]) >= 0.0
+                )
+            )
             if not has_pricing and not allow_retro:
                 raise BenchError(
                     "unenforceable_cost_cap",
                     f"arms.{arm_config['name']}.executor.pricing_key",
                     "paid CLI harness has no pricing_snapshot entry to enforce max_cost_usd",
                     "Provide pricing_snapshot[pricing_key] or explicitly set allow_retrospective_cost_estimate: true for opaque billing.",
+                    exit_code=2,
+                )
+            if not has_dispatch_bound and not allow_retro:
+                raise BenchError(
+                    "unenforceable_cost_cap",
+                    f"arms.{arm_config['name']}.executor.max_cost_per_dispatch_usd",
+                    "paid CLI harness has no bounded per-dispatch cost reservation to guarantee max_cost_usd",
+                    "Configure budgets.max_cost_per_dispatch_usd or executor.max_cost_per_dispatch_usd, or explicitly set allow_retrospective_cost_estimate: true.",
                     exit_code=2,
                 )
 

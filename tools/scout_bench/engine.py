@@ -1100,9 +1100,31 @@ def _execute_plan_items(
     family_map = {f["family_id"]: f for f in manifest["task_families"]}
 
     # F02: Durable budget state persisted across restarts (never restores spent wall/cost!)
-    # When missing (e.g. legacy state), reconstruct from known_monetary_subtotal_usd
-    # (NEVER from actual_study_cost_usd which is None when partial!), plus unknown-cost
-    # dispatch count and prior reconciled_uncertain reservations.
+    # Reconstruct individual dispatch counts from BOTH per-row retry records (`tries` /
+    # `retry_count`) AND `reservations.jsonl` so retried dispatches or mid-retry crashes
+    # are never lost when `budget_state` is absent.
+    prior_res_rows = _read_jsonl(reservations_path)
+    closed_res_ids: set[str] = set()
+    reconciled_uncertain_res_ids: set[str] = set()
+    for rr in prior_res_rows:
+        rid = str(rr.get("reservation_id") or "")
+        if not rid:
+            continue
+        if rr.get("event") == "close":
+            closed_res_ids.add(rid)
+        elif rr.get("event") == "reconciled_uncertain":
+            reconciled_uncertain_res_ids.add(rid)
+    prior_uncertain = len(reconciled_uncertain_res_ids)
+    prior_closed_dispatches = len(closed_res_ids)
+
+    def _row_dispatch_count(row_item: dict[str, Any]) -> int:
+        tries = row_item.get("tries")
+        if isinstance(tries, list) and len(tries) > 0:
+            return len(tries)
+        if row_item.get("status") == "blocked_resource":
+            return 0
+        return int(row_item.get("retry_count") or 0) + 1
+
     budget_state: dict[str, Any] = dict(run_state.get("budget_state") or {})
     if not budget_state:
         norm_existing = reclassify_legacy_grader_rows(existing_rows, run_state=run_state)
@@ -1113,20 +1135,21 @@ def _execute_plan_items(
         syn_whole = (st_prior.get("synthetic_study_cost") or {}).get("whole_study_usd")
         syn_total = float(syn_whole) if syn_whole is not None else 0.0
 
-        prior_res_rows = _read_jsonl(reservations_path)
-        prior_uncertain = sum(1 for rr in prior_res_rows if rr.get("event") == "reconciled_uncertain")
+        ledger_dispatches = sum(_row_dispatch_count(r) for r in existing_rows)
+        unledgered_closed = max(0, prior_closed_dispatches - ledger_dispatches)
         prior_unk_dispatches = 0
         for row_item in norm_existing:
             row_rec = reconcile_event_tree(row_item.get("events") or (), pricing_snapshot=pricing_snapshot)
-            if (
-                int(row_rec["cost"]["monetary"]["coverage"]["missing"]) > 0
-                or row_rec["cost"].get("unclassified_legacy_usd") is not None
-            ):
+            missing_calls = int(row_rec["cost"]["monetary"]["coverage"]["missing"])
+            if missing_calls > 0:
+                prior_unk_dispatches += missing_calls
+            elif row_rec["cost"].get("unclassified_legacy_usd") is not None:
                 prior_unk_dispatches += 1
-        total_unk_dispatches = prior_unk_dispatches + prior_uncertain
+        total_unk_dispatches = prior_unk_dispatches + unledgered_closed + prior_uncertain
+        reconciled_dispatches = max(ledger_dispatches, prior_closed_dispatches) + prior_uncertain
         budget_state = {
             "attempts_count": len([r for r in existing_rows if not r.get("is_rehearsal", False)]),
-            "dispatches_count": len(existing_rows) + prior_uncertain,
+            "dispatches_count": reconciled_dispatches,
             "model_calls_count": sum(int(r.get("reconciled_usage", {}).get("leaf_calls", 0)) for r in existing_rows),
             "tokens_total": int(st_prior["participant_tokens_all_runs"] or 0),
             "cost_usd_total": confirmed_mon_total,
@@ -1138,12 +1161,22 @@ def _execute_plan_items(
                 known_mon_sub is not None and total_unk_dispatches == 0
             ),
             "uncertain_reservations": prior_uncertain,
+            "reservation_overruns": 0,
         }
     else:
         budget_state.setdefault("confirmed_monetary_usd_total", float(budget_state.get("cost_usd_total") or 0.0))
         budget_state.setdefault("synthetic_usd_total", 0.0)
         budget_state.setdefault("unknown_cost_dispatches", 0)
         budget_state.setdefault("uncertain_reservations", 0)
+        budget_state.setdefault("reservation_overruns", 0)
+        min_dispatches = max(
+            sum(_row_dispatch_count(r) for r in existing_rows),
+            prior_closed_dispatches,
+        ) + prior_uncertain
+        if int(budget_state.get("dispatches_count", 0)) < min_dispatches:
+            budget_state["dispatches_count"] = min_dispatches
+        if int(budget_state.get("uncertain_reservations", 0)) < prior_uncertain:
+            budget_state["uncertain_reservations"] = prior_uncertain
 
     unresolved_res = _reconcile_unfinished_reservations(reservations_path, budget_state)
     budget_warnings: list[str] = list(run_state.get("budget_warnings") or ())
@@ -1163,7 +1196,33 @@ def _execute_plan_items(
     budget_halted = False
     interrupted = False
 
-    def _debit_dispatch(rec: dict[str, Any], elapsed_ms: float, grader_cost_usd: float, grader_ms: float, extra_wait_ms: float = 0.0) -> None:
+    def _compute_upcoming_dispatch_max_cost(arm: dict[str, Any]) -> float | None:
+        ex = arm["executor"]
+        cand_bounds: list[float] = []
+        for raw_b in (budgets.get("max_cost_per_dispatch_usd"), ex.get("max_cost_per_dispatch_usd")):
+            if raw_b is not None and not isinstance(raw_b, bool) and isinstance(raw_b, (int, float)):
+                cand_bounds.append(float(raw_b))
+        if not cand_bounds:
+            return None
+        part_bound = min(cand_bounds)
+        ver_cfg = manifest["verifier"]
+        grader_fee = float(ver_cfg.get("cost_usd_per_grade") or 0.0)
+        ver_basis = ver_cfg.get("cost_basis")
+        if ver_basis == "invoice_actual":
+            return round(part_bound + grader_fee, 8)
+        if ver_basis in ("synthetic_fixture", "unpriced", "not_applicable") or grader_fee == 0.0:
+            return round(part_bound, 8)
+        # Non-zero grader fee with unknown basis cannot be bounded as confirmed monetary spend
+        return None
+
+    def _debit_dispatch(
+        rec: dict[str, Any],
+        elapsed_ms: float,
+        grader_cost_usd: float,
+        grader_ms: float,
+        extra_wait_ms: float = 0.0,
+        reserved_cost_usd: float | None = None,
+    ) -> None:
         del grader_cost_usd  # Grader cost is already represented with explicit provenance inside `rec`
         budget_state["dispatches_count"] = int(budget_state["dispatches_count"]) + 1
         budget_state["model_calls_count"] = int(budget_state["model_calls_count"]) + int(rec.get("leaf_calls", 0))
@@ -1179,11 +1238,21 @@ def _execute_plan_items(
             new_mon = round(float(budget_state["confirmed_monetary_usd_total"]) + float(mon_sub), 8)
             budget_state["confirmed_monetary_usd_total"] = new_mon
             budget_state["cost_usd_total"] = new_mon
+            if reserved_cost_usd is not None and float(mon_sub) > float(reserved_cost_usd) + 1e-9:
+                budget_state["reservation_overruns"] = int(budget_state.get("reservation_overruns", 0)) + 1
+                budget_state["unknown_cost_dispatches"] = int(budget_state["unknown_cost_dispatches"]) + 1
+                overrun_warn = (
+                    f"Dispatch confirmed monetary spend ({float(mon_sub):.6f}) exceeded declared "
+                    f"max_cost_per_dispatch_usd reservation ({float(reserved_cost_usd):.6f}); "
+                    "enforceable ceiling guarantee revoked for subsequent dispatches."
+                )
+                if overrun_warn not in budget_warnings:
+                    budget_warnings.append(overrun_warn)
         if syn_tot is not None:
             budget_state["synthetic_usd_total"] = round(float(budget_state["synthetic_usd_total"]) + float(syn_tot), 8)
         if mon_missing > 0 or unclass_leg is not None:
             budget_state["unknown_cost_dispatches"] = int(budget_state["unknown_cost_dispatches"]) + 1
-        elif mon_sub is not None:
+        elif mon_sub is not None and int(budget_state.get("reservation_overruns", 0)) == 0:
             budget_state["pricing_known"] = True
 
         budget_state["wall_seconds_spent"] = round(
@@ -1213,6 +1282,7 @@ def _execute_plan_items(
                 or (ver_basis == "synthetic_fixture" and ex.get("output_parser") in (None, "none"))
             )
         )
+        upcoming_bound = _compute_upcoming_dispatch_max_cost(arm)
         guard = evaluate_budget_guard(
             budgets,
             observed_cost_usd=float(budget_state["confirmed_monetary_usd_total"]),
@@ -1228,6 +1298,7 @@ def _execute_plan_items(
             simulation_mode=is_sim_mode,
             scope=scope,
             require_enforceable_cost=require_enf,
+            upcoming_dispatch_max_cost_usd=upcoming_bound,
         )
         budget_state["last_cost_enforcement_mode"] = guard["cost_enforcement_mode"]
         for w in guard["warnings"]:
@@ -1326,6 +1397,7 @@ def _execute_plan_items(
                 "scope": "rehearsal",
                 "arm": arm["name"],
                 "case_id": reh_case["case_id"],
+                "reserved_cost_usd": guard.get("reserved_cost_usd"),
                 "timestamp": _utc_now(),
             })
             try:
@@ -1429,7 +1501,13 @@ def _execute_plan_items(
                 pricing_snapshot=pricing_snapshot,
                 model_identity_defensible=reh_defensible,
             )
-            _debit_dispatch(rec, ex_res["elapsed_ms"], ver.get("grader_cost_usd", 0.0), ver.get("grader_time_ms", 0.0))
+            _debit_dispatch(
+                rec,
+                ex_res["elapsed_ms"],
+                ver.get("grader_cost_usd", 0.0),
+                ver.get("grader_time_ms", 0.0),
+                reserved_cost_usd=guard.get("reserved_cost_usd"),
+            )
 
             # Evaluate all rehearsal qualification checks
             metering_required = bool(arm.get("require_metering", False) or arm.get("usage_mode") == "required")
@@ -1727,6 +1805,7 @@ def _execute_plan_items(
                     "arm": arm["name"],
                     "case_id": case["case_id"],
                     "try_idx": try_idx,
+                    "reserved_cost_usd": active_guard.get("reserved_cost_usd"),
                     "timestamp": _utc_now(),
                 })
                 try_offset_start = total_elapsed_ms
@@ -1837,7 +1916,13 @@ def _execute_plan_items(
                     pricing_snapshot=pricing_snapshot,
                     model_identity_defensible=try_defensible,
                 )
-                _debit_dispatch(try_rec, try_exec_ms, try_grader_cost, try_grader_ms)
+                _debit_dispatch(
+                    try_rec,
+                    try_exec_ms,
+                    try_grader_cost,
+                    try_grader_ms,
+                    reserved_cost_usd=active_guard.get("reserved_cost_usd"),
+                )
 
                 if first_response_ms is None and ex_res.get("first_response_ms") is not None:
                     first_response_ms = round(try_offset_start + float(ex_res["first_response_ms"]), 3)

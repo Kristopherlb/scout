@@ -34,6 +34,23 @@
         "api_equivalent_study_cost": {
           "type": "object"
         },
+        "confirmed_monetary_by_channel": {
+          "properties": {
+            "invoice_actual_usd": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "local_incremental_compute_usd": {
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
         "cost_coverage": {
           "type": "object"
         },
