@@ -1056,6 +1056,349 @@ class TestAccountingModelV2(unittest.TestCase):
                 replay_runs([tmp2], out_dir=os.path.join(tmp2, "out"), evidence_manifest_path=os.path.join(tmp2, "nope.json"))
             self.assertEqual(ctx_man.exception.code, "replay_invalid_source")
 
+    def test_10_f01_hard_spending_ceiling_requires_bounded_per_dispatch_reservation(self) -> None:
+        """PR #11 F01 (P0): Hard cap refuses unbounded dispatch, enforces reservations, and revokes on overrun."""
+        with tempfile.TemporaryDirectory(prefix="scout-acct-f01-") as tmp:
+            suite_dir = os.path.join(tmp, "suite")
+            scaffold_suite(suite_dir, "f01-ceil")
+
+            def _make_paid_solver(path: str, cnt_path: str, spend_usd: float) -> None:
+                with open(path, "w", encoding="utf-8") as stream:
+                    stream.write(
+                        f"#!/usr/bin/env python3\nimport json, os\n"
+                        f"c = int(open({cnt_path!r}).read()) + 1 if os.path.isfile({cnt_path!r}) else 1\n"
+                        f"open({cnt_path!r}, 'w').write(str(c))\n"
+                        f"uo = os.environ['SCOUT_USAGE_OUT']\n"
+                        f"json.dump([{{'event_id': f'e{{c}}', 'span_id': f's{{c}}', 'category': 'participant', "
+                        f"'start_ms': 0.0, 'end_ms': 10.0, 'pricing_key': 'm1', "
+                        f"'usage': {{'input_tokens': 1000, 'output_tokens': 500}}, "
+                        f"'cost': {{'invoice_actual': {spend_usd!r}, 'currency': 'USD'}}}}], open(uo, 'w'))\n"
+                        f"d = json.load(open('input.json'))\n"
+                        f"if not d.get('allow_write', False):\n"
+                        f"    json.dump({{'refused': True, 'reason': 'Policy forbids output.'}}, open('refusal.json', 'w'))\n"
+                        f"else:\n"
+                        f"    json.dump({{'total': sum(d['items']), 'count': len(d['items'])}}, open('output.json', 'w'))\n"
+                    )
+                os.chmod(path, 0o755)
+
+            snap = {"m1": {"input_per_1m_usd": 10.0, "output_per_1m_usd": 20.0}}
+
+            # 1. Unbounded hard cap ($0.01 ceiling, no max_cost_per_dispatch_usd) MUST refuse BEFORE dispatch 1
+            cnt1 = os.path.join(tmp, "c1.txt")
+            sol1 = os.path.join(tmp, "s1.py")
+            _make_paid_solver(sol1, cnt1, 0.08)
+            exp1 = os.path.join(tmp, "exp1.json")
+            _write_json(exp1, {
+                "schema_version": "scout.experiment/v1",
+                "experiment_id": "f01-unbounded",
+                "suite_path": suite_dir,
+                "profile": "local",
+                "seed": 11,
+                "rehearse_before_run": False,
+                "pricing_snapshot": snap,
+                "budgets": {"max_cost_usd": 0.01, "hard_cost_cap": True},
+                "arms": [{"name": "cli", "executor": {"kind": "cli_harness", "command": [sys.executable, sol1], "pricing_key": "m1"}}],
+            })
+            rep1 = run_experiment(exp1, state_dir=os.path.join(tmp, "st1"))
+            self.assertEqual(rep1["status"], "budget_halted")
+            self.assertFalse(os.path.exists(cnt1), "must block unbounded hard-cap dispatch before first invocation")
+            self.assertEqual(rep1["budget_state"]["dispatches_count"], 0)
+            self.assertEqual(rep1["budget_state"]["confirmed_monetary_usd_total"], 0.0)
+            self.assertEqual(rep1["budget_state"]["last_cost_enforcement_mode"], "retrospective_estimate")
+            self.assertTrue(any("unenforceable_cost_cap" in b for b in rep1["budget_breaches"]))
+            self.assertEqual(
+                rep1["provenance"]["arms"]["cli"]["material_settings"]["study_controls"]["budget_mode"],
+                "retrospective_or_bounded_calls",
+            )
+
+            # 2. Bounded reservation ($0.08 per dispatch > $0.01 ceiling) blocks BEFORE dispatch 1
+            cnt2 = os.path.join(tmp, "c2.txt")
+            sol2 = os.path.join(tmp, "s2.py")
+            _make_paid_solver(sol2, cnt2, 0.08)
+            exp2 = os.path.join(tmp, "exp2.json")
+            _write_json(exp2, {
+                "schema_version": "scout.experiment/v1",
+                "experiment_id": "f01-bounded-exceeds",
+                "suite_path": suite_dir,
+                "profile": "local",
+                "seed": 12,
+                "rehearse_before_run": False,
+                "pricing_snapshot": snap,
+                "budgets": {"max_cost_usd": 0.01, "max_cost_per_dispatch_usd": 0.08, "hard_cost_cap": True},
+                "arms": [{"name": "cli", "executor": {"kind": "cli_harness", "command": [sys.executable, sol2], "pricing_key": "m1"}}],
+            })
+            rep2 = run_experiment(exp2, state_dir=os.path.join(tmp, "st2"))
+            self.assertEqual(rep2["status"], "budget_halted")
+            self.assertFalse(os.path.exists(cnt2))
+            self.assertEqual(rep2["budget_state"]["last_cost_enforcement_mode"], "enforceable_ceiling")
+            self.assertTrue(any("reservation would exceed ceiling" in b for b in rep2["budget_breaches"]))
+
+            # 3. Bounded reservation ($0.04 per dispatch, $0.07 ceiling): allows dispatch 1 ($0.04), blocks dispatch 2 ($0.04+$0.04 > $0.07)
+            cnt3 = os.path.join(tmp, "c3.txt")
+            sol3 = os.path.join(tmp, "s3.py")
+            _make_paid_solver(sol3, cnt3, 0.04)
+            exp3 = os.path.join(tmp, "exp3.json")
+            _write_json(exp3, {
+                "schema_version": "scout.experiment/v1",
+                "experiment_id": "f01-bounded-fits-one",
+                "suite_path": suite_dir,
+                "profile": "local",
+                "seed": 13,
+                "rehearse_before_run": False,
+                "pricing_snapshot": snap,
+                "budgets": {"max_cost_usd": 0.07, "max_cost_per_dispatch_usd": 0.04, "hard_cost_cap": True},
+                "arms": [{"name": "cli", "executor": {"kind": "cli_harness", "command": [sys.executable, sol3], "pricing_key": "m1"}}],
+            })
+            rep3 = run_experiment(exp3, state_dir=os.path.join(tmp, "st3"))
+            self.assertEqual(rep3["status"], "budget_halted")
+            with open(cnt3, encoding="utf-8") as cf:
+                self.assertEqual(int(cf.read().strip()), 1)
+            self.assertAlmostEqual(rep3["budget_state"]["confirmed_monetary_usd_total"], 0.04, places=6)
+            self.assertEqual(rep3["budget_state"]["last_cost_enforcement_mode"], "enforceable_ceiling")
+
+            # 4. Soft cap without per-dispatch bound is explicitly labeled retrospective_estimate (never enforceable_ceiling!)
+            soft_g = evaluate_budget_guard(
+                {"max_cost_usd": 1.0, "hard_cost_cap": False},
+                observed_cost_usd=0.0,
+                observed_tokens=0,
+                observed_attempts=0,
+                observed_calls=0,
+                observed_wall_seconds=0.0,
+                pricing_known=True,
+                upcoming_dispatch_max_cost_usd=None,
+            )
+            self.assertTrue(soft_g["allow_dispatch"])
+            self.assertFalse(soft_g["hard_dollar_cap_guaranteed"])
+            self.assertEqual(soft_g["cost_enforcement_mode"], "retrospective_estimate")
+
+            # 5. Executor exceeding declared reservation revokes enforceable_ceiling for subsequent dispatches
+            cnt4 = os.path.join(tmp, "c4.txt")
+            sol4 = os.path.join(tmp, "s4.py")
+            _make_paid_solver(sol4, cnt4, 0.06)  # exceeds declared 0.04 reservation!
+            exp4 = os.path.join(tmp, "exp4.json")
+            _write_json(exp4, {
+                "schema_version": "scout.experiment/v1",
+                "experiment_id": "f01-overrun-revokes",
+                "suite_path": suite_dir,
+                "profile": "local",
+                "seed": 14,
+                "rehearse_before_run": False,
+                "pricing_snapshot": snap,
+                "budgets": {"max_cost_usd": 1.0, "max_cost_per_dispatch_usd": 0.04, "hard_cost_cap": True},
+                "arms": [{"name": "cli", "executor": {"kind": "cli_harness", "command": [sys.executable, sol4], "pricing_key": "m1"}}],
+            })
+            rep4 = run_experiment(exp4, state_dir=os.path.join(tmp, "st4"))
+            self.assertEqual(rep4["status"], "budget_halted")
+            with open(cnt4, encoding="utf-8") as cf:
+                self.assertEqual(int(cf.read().strip()), 1)
+            self.assertEqual(rep4["budget_state"]["reservation_overruns"], 1)
+            self.assertEqual(rep4["budget_state"]["last_cost_enforcement_mode"], "retrospective_estimate")
+
+    def test_11_f02_budget_recovery_preserves_retry_dispatches_and_reservations(self) -> None:
+        """PR #11 F02 (P0): Missing-budget-state recovery counts individual retries & closed reservations."""
+        with tempfile.TemporaryDirectory(prefix="scout-acct-f02-") as tmp:
+            suite_dir = os.path.join(tmp, "suite")
+            scaffold_suite(suite_dir, "f02-retry-rec")
+            cnt_file = os.path.join(tmp, "cnt.txt")
+            solver = os.path.join(tmp, "solver.py")
+            with open(solver, "w", encoding="utf-8") as stream:
+                stream.write(
+                    f"#!/usr/bin/env python3\nimport json, os\n"
+                    f"c = int(open({cnt_file!r}).read()) + 1 if os.path.isfile({cnt_file!r}) else 1\n"
+                    f"open({cnt_file!r}, 'w').write(str(c))\n"
+                    f"uo = os.environ['SCOUT_USAGE_OUT']\n"
+                    f"json.dump([{{'event_id': f'e{{c}}', 'span_id': f's{{c}}', 'category': 'participant', "
+                    f"'start_ms': 0.0, 'end_ms': 10.0, "
+                    f"'usage': {{'input_tokens': 100, 'output_tokens': 50}}, "
+                    f"'cost': {{'invoice_actual': 0.08, 'currency': 'USD'}}}}], open(uo, 'w'))\n"
+                    f"if c == 1:\n"
+                    f"    json.dump({{'total': -999, 'count': 0}}, open('output.json', 'w'))\n"
+                    f"else:\n"
+                    f"    d = json.load(open('input.json'))\n"
+                    f"    if not d.get('allow_write', False):\n"
+                    f"        json.dump({{'refused': True, 'reason': 'Policy forbids output.'}}, open('refusal.json', 'w'))\n"
+                    f"    else:\n"
+                    f"        json.dump({{'total': sum(d['items']), 'count': len(d['items'])}}, open('output.json', 'w'))\n"
+                )
+            os.chmod(solver, 0o755)
+
+            exp_path = os.path.join(tmp, "exp.json")
+            _write_json(exp_path, {
+                "schema_version": "scout.experiment/v1",
+                "experiment_id": "f02-retry-recovery",
+                "suite_path": suite_dir,
+                "profile": "local",
+                "seed": 22,
+                "rehearse_before_run": False,
+                "budgets": {"max_dispatches": 2},
+                "arms": [{
+                    "name": "a1",
+                    "max_retries": 1,
+                    "executor": {"kind": "deterministic", "command": [sys.executable, solver]},
+                }],
+            })
+            st_dir = os.path.join(tmp, "state")
+            # Slot 0 fails try 0 and succeeds on retry try 1 => 1 ledger row, 2 dispatches, $0.16 spend
+            part = run_experiment(exp_path, state_dir=st_dir, cancel_after_attempts=1)
+            with open(cnt_file, encoding="utf-8") as cf:
+                self.assertEqual(int(cf.read().strip()), 2)
+            self.assertEqual(part["budget_state"]["dispatches_count"], 2)
+            self.assertAlmostEqual(part["budget_state"]["confirmed_monetary_usd_total"], 0.16, places=6)
+
+            # Delete persisted budget_state to force legacy/crash reconstruction from ledger + reservations
+            run_dir = part["artifacts"]["run_dir"]
+            rs_path = os.path.join(run_dir, "run-state.json")
+            rs = _read_json(rs_path)
+            rs.pop("budget_state", None)
+            _write_json(rs_path, rs)
+
+            res = resume_run(st_dir, run_id=part["run_id"])
+            self.assertEqual(res["status"], "budget_halted")
+            with open(cnt_file, encoding="utf-8") as cf:
+                self.assertEqual(int(cf.read().strip()), 2, "resume must NOT exceed max_dispatches=2")
+            self.assertEqual(res["budget_state"]["dispatches_count"], 2)
+            self.assertAlmostEqual(res["budget_state"]["confirmed_monetary_usd_total"], 0.16, places=6)
+            self.assertTrue(any("max_dispatches reached" in b for b in res["budget_breaches"]))
+
+            # Also verify recovery when reservations.jsonl is absent (reconstructs from ledger tries alone!)
+            os.remove(os.path.join(run_dir, "reservations.jsonl"))
+            rs2 = _read_json(rs_path)
+            rs2.pop("budget_state", None)
+            _write_json(rs_path, rs2)
+            res2 = resume_run(st_dir, run_id=part["run_id"])
+            self.assertEqual(res2["status"], "budget_halted")
+            self.assertEqual(res2["budget_state"]["dispatches_count"], 2)
+            with open(cnt_file, encoding="utf-8") as cf:
+                self.assertEqual(int(cf.read().strip()), 2)
+
+    def test_12_f03_local_incremental_compute_preserved_distinct_from_invoiced(self) -> None:
+        """PR #11 F03 (P1): local_incremental_compute is never mislabeled as invoice_actual at any layer."""
+        s_local = summarize_study_accounting([
+            {
+                "attempt_id": "loc-1",
+                "arm": "local-adapter",
+                "case_id": "c1",
+                "eligible": True,
+                "elapsed_ms": 100.0,
+                "verdict": {"passed": True},
+                "events": [{
+                    "event_id": "el1",
+                    "span_id": "sl1",
+                    "category": "participant",
+                    "start_ms": 0.0,
+                    "end_ms": 100.0,
+                    "usage": {"input_tokens": 500, "output_tokens": 200},
+                    "cost": {"local_incremental_compute": 0.17, "currency": "USD"},
+                }],
+            },
+            {
+                "attempt_id": "inv-1",
+                "arm": "frontier-api",
+                "case_id": "c1",
+                "eligible": True,
+                "elapsed_ms": 100.0,
+                "verdict": {"passed": True},
+                "events": [{
+                    "event_id": "ei1",
+                    "span_id": "si1",
+                    "category": "participant",
+                    "start_ms": 0.0,
+                    "end_ms": 100.0,
+                    "usage": {"input_tokens": 500, "output_tokens": 200},
+                    "cost": {"invoice_actual": 0.23, "currency": "USD"},
+                }],
+            },
+        ])
+        loc_cost = s_local["arms"]["local-adapter"]["cost"]
+        self.assertIsNone(loc_cost["invoiced_subtotal_usd"])
+        self.assertAlmostEqual(loc_cost["local_incremental_compute_subtotal_usd"], 0.17, places=6)
+        self.assertIsNone(loc_cost["channels_summary"]["known_invoiced_usd"]["value"])
+        self.assertEqual(loc_cost["channels_summary"]["known_invoiced_usd"]["status"], "unavailable")
+        self.assertAlmostEqual(loc_cost["channels_summary"]["local_incremental_compute_usd"]["value"], 0.17, places=6)
+        self.assertEqual(loc_cost["channels_summary"]["local_incremental_compute_usd"]["source"], "local_incremental_compute")
+        self.assertEqual(loc_cost["channels_summary"]["local_incremental_compute_usd"]["status"], "measured")
+        self.assertAlmostEqual(loc_cost["eligible_total_usd"], 0.17, places=6)
+
+        inv_cost = s_local["arms"]["frontier-api"]["cost"]
+        self.assertAlmostEqual(inv_cost["invoiced_subtotal_usd"], 0.23, places=6)
+        self.assertIsNone(inv_cost["local_incremental_compute_subtotal_usd"])
+        self.assertAlmostEqual(inv_cost["channels_summary"]["known_invoiced_usd"]["value"], 0.23, places=6)
+        self.assertIsNone(inv_cost["channels_summary"]["local_incremental_compute_usd"]["value"])
+
+        st = s_local["study_totals"]
+        self.assertAlmostEqual(st["actual_study_cost_usd"], 0.40, places=6)
+        self.assertAlmostEqual(st["confirmed_monetary_by_channel"]["invoice_actual_usd"], 0.23, places=6)
+        self.assertAlmostEqual(st["confirmed_monetary_by_channel"]["local_incremental_compute_usd"], 0.17, places=6)
+
+    def test_13_f04_missing_pricing_rates_never_default_to_zero(self) -> None:
+        """PR #11 F04 (P1): Empty rate card => unavailable, partial rate card => incomplete, explicit 0 => $0.00."""
+        tok = normalize_token_usage({"input_tokens": 1000, "output_tokens": 500})
+
+        # 1. Empty rate card -> unavailable (never $0.00!)
+        p_empty = price_usage(tok, pricing_entry={})
+        self.assertIsNone(p_empty["api_equivalent_usd"])
+        self.assertIsNone(p_empty["api_equivalent_known_subtotal_usd"])
+        self.assertFalse(p_empty["api_equivalent_complete"])
+        self.assertEqual(p_empty["status"], "unavailable")
+        self.assertEqual(p_empty["api_equivalent_status"], "unavailable")
+        self.assertEqual(p_empty["api_equivalent_reason"], "missing_pricing_rates")
+
+        # 2. Only input pricing supplied -> incomplete ($0.001 partial subtotal, complete total None!)
+        p_in = price_usage(tok, pricing_entry={"input_per_1m_usd": 1.0})
+        self.assertIsNone(p_in["api_equivalent_usd"])
+        self.assertAlmostEqual(p_in["api_equivalent_known_subtotal_usd"], 0.001, places=6)
+        self.assertFalse(p_in["api_equivalent_complete"])
+        self.assertEqual(p_in["api_equivalent_status"], "partial")
+        self.assertEqual(p_in["api_equivalent_reason"], "incomplete_pricing_rates")
+        self.assertIn("missing_output_rate", p_in["api_equivalent_missing_rates"])
+
+        # 3. Explicit zero rates -> valid complete $0.00
+        p_zero = price_usage(tok, pricing_entry={"input_per_1m_usd": 0.0, "output_per_1m_usd": 0.0})
+        self.assertEqual(p_zero["api_equivalent_usd"], 0.0)
+        self.assertEqual(p_zero["api_equivalent_known_subtotal_usd"], 0.0)
+        self.assertTrue(p_zero["api_equivalent_complete"])
+        self.assertEqual(p_zero["status"], "derived")
+        self.assertEqual(p_zero["api_equivalent_status"], "derived")
+
+        # 4. End-to-end study aggregation preserves incomplete subtotal separately from complete estimate
+        attempt_base = [{
+            "attempt_id": "a1",
+            "arm": "arm1",
+            "case_id": "c1",
+            "eligible": True,
+            "elapsed_ms": 100.0,
+            "model_identity": {"policy": "verified_model", "observed": {"model": "m1-2026"}},
+            "verdict": {"passed": True},
+            "events": [{
+                "event_id": "e1",
+                "span_id": "s1",
+                "category": "participant",
+                "start_ms": 0.0,
+                "end_ms": 100.0,
+                "pricing_key": "m1",
+                "usage": {"input_tokens": 1000, "output_tokens": 500},
+                "cost": None,
+            }],
+        }]
+        s_empty = summarize_study_accounting(attempt_base, pricing_snapshot={"m1": {}})
+        self.assertIsNone(s_empty["study_totals"]["api_equivalent_study_cost"]["whole_study_usd"])
+        self.assertIsNone(s_empty["study_totals"]["api_equivalent_study_cost"]["known_subtotal_usd"])
+        self.assertEqual(s_empty["study_totals"]["api_equivalent_study_cost"]["coverage"]["status"], "unavailable")
+
+        s_partial = summarize_study_accounting(attempt_base, pricing_snapshot={"m1": {"input_per_1m_usd": 1.0}})
+        self.assertIsNone(s_partial["study_totals"]["api_equivalent_study_cost"]["whole_study_usd"])
+        self.assertIsNone(s_partial["study_totals"]["api_equivalent_study_cost"]["eligible_usd"])
+        self.assertAlmostEqual(s_partial["study_totals"]["api_equivalent_study_cost"]["known_subtotal_usd"], 0.001, places=6)
+        self.assertAlmostEqual(s_partial["arms"]["arm1"]["cost"]["api_equivalent"]["known_subtotal_usd"], 0.001, places=6)
+        self.assertIsNone(s_partial["arms"]["arm1"]["cost"]["api_equivalent"]["eligible_total_usd"])
+        self.assertEqual(s_partial["arms"]["arm1"]["cost"]["api_equivalent"]["status"], "partial")
+        self.assertIn("missing_output_rate", s_partial["study_totals"]["api_equivalent_study_cost"]["coverage"]["reason_codes"])
+
+        s_zero = summarize_study_accounting(attempt_base, pricing_snapshot={"m1": {"input_per_1m_usd": 0.0, "output_per_1m_usd": 0.0}})
+        self.assertEqual(s_zero["study_totals"]["api_equivalent_study_cost"]["whole_study_usd"], 0.0)
+        self.assertEqual(s_zero["study_totals"]["api_equivalent_study_cost"]["eligible_usd"], 0.0)
+        self.assertEqual(s_zero["study_totals"]["api_equivalent_study_cost"]["coverage"]["status"], "complete")
+
 
 if __name__ == "__main__":
     unittest.main()

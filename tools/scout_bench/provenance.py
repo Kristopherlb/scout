@@ -443,7 +443,18 @@ def build_arm_provenance(
             "seed": int(exp["seed"]),
             "split": str(exp.get("split") or "dev"),
             "schedule_strategy": str(exp.get("schedule_strategy") or ("randomized" if exp.get("randomize_order", False) else "fixed")),
-            "budget_mode": "enforceable_ceiling" if (budgets.get("max_cost_usd") is not None and bool(pricing_ref)) else "retrospective_or_bounded_calls",
+            "budget_mode": (
+                "enforceable_ceiling"
+                if (
+                    budgets.get("max_cost_usd") is not None
+                    and bool(pricing_ref)
+                    and (
+                        budgets.get("max_cost_per_dispatch_usd") is not None
+                        or ex.get("max_cost_per_dispatch_usd") is not None
+                    )
+                )
+                else "retrospective_or_bounded_calls"
+            ),
             "pricing_key": str(pkey) if pkey else None,
             "pricing_snapshot_digest": canonical_digest(pricing_ref) if pricing_ref else None,
         },

@@ -509,6 +509,7 @@ def validate_experiment_config(doc: Any) -> dict[str, Any]:
                 "pricing_key",
                 "authorized_paid",
                 "max_cost_usd",
+                "max_cost_per_dispatch_usd",
                 "output_parser",
                 "allow_retrospective_cost_estimate",
                 "codex_home_mode",
@@ -524,6 +525,10 @@ def validate_experiment_config(doc: Any) -> dict[str, Any]:
             _req_str(tok, f"$.arms[{i}].executor.command[{j}]")
         if "timeout_seconds" in ex:
             _req_num(ex["timeout_seconds"], f"$.arms[{i}].executor.timeout_seconds", minimum=0.1)
+        if "max_cost_usd" in ex and ex["max_cost_usd"] is not None:
+            _req_num(ex["max_cost_usd"], f"$.arms[{i}].executor.max_cost_usd", minimum=0.0)
+        if "max_cost_per_dispatch_usd" in ex and ex["max_cost_per_dispatch_usd"] is not None:
+            _req_num(ex["max_cost_per_dispatch_usd"], f"$.arms[{i}].executor.max_cost_per_dispatch_usd", minimum=0.0)
         if "output_parser" in ex and ex["output_parser"] is not None:
             op = _req_str(ex["output_parser"], f"$.arms[{i}].executor.output_parser")
             if op not in ALLOWED_OUTPUT_PARSERS:
@@ -665,6 +670,7 @@ def validate_experiment_config(doc: Any) -> dict[str, Any]:
             required=(),
             optional=(
                 "max_cost_usd",
+                "max_cost_per_dispatch_usd",
                 "max_synthetic_cost_usd",
                 "rehearsal_max_cost_usd",
                 "hard_cost_cap",
@@ -677,7 +683,7 @@ def validate_experiment_config(doc: Any) -> dict[str, Any]:
                 "estimated_cost_usd_range",
             ),
         )
-        for key in ("max_cost_usd", "max_synthetic_cost_usd", "rehearsal_max_cost_usd", "max_wall_seconds"):
+        for key in ("max_cost_usd", "max_cost_per_dispatch_usd", "max_synthetic_cost_usd", "rehearsal_max_cost_usd", "max_wall_seconds"):
             if key in b and b[key] is not None:
                 _req_num(b[key], f"$.budgets.{key}", minimum=0.0)
         for key in ("max_tokens", "max_attempts", "max_dispatches", "max_calls", "max_memory_mb"):
@@ -886,7 +892,15 @@ def get_schemas() -> dict[str, dict[str, Any]]:
                         },
                     },
                 },
-                "budgets": {"type": "object"},
+                "budgets": {
+                    "type": "object",
+                    "properties": {
+                        "max_cost_usd": {"type": "number", "minimum": 0},
+                        "max_cost_per_dispatch_usd": {"type": "number", "minimum": 0},
+                        "max_synthetic_cost_usd": {"type": "number", "minimum": 0},
+                        "hard_cost_cap": {"type": "boolean"},
+                    },
+                },
                 "pricing_snapshot": {"type": "object"},
             },
         },
@@ -978,6 +992,13 @@ def get_schemas() -> dict[str, dict[str, Any]]:
                         "eligible_study_cost_usd": {"type": ["number", "null"]},
                         "known_monetary_subtotal_usd": {"type": ["number", "null"]},
                         "eligible_known_monetary_subtotal_usd": {"type": ["number", "null"]},
+                        "confirmed_monetary_by_channel": {
+                            "type": "object",
+                            "properties": {
+                                "invoice_actual_usd": {"type": ["number", "null"]},
+                                "local_incremental_compute_usd": {"type": ["number", "null"]},
+                            },
+                        },
                         "api_equivalent_study_cost": {"type": "object"},
                         "synthetic_study_cost": {"type": "object"},
                         "unclassified_legacy_cost_usd": {"type": ["number", "null"]},

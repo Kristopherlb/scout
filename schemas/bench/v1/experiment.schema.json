@@ -58,6 +58,23 @@
       "type": "array"
     },
     "budgets": {
+      "properties": {
+        "hard_cost_cap": {
+          "type": "boolean"
+        },
+        "max_cost_per_dispatch_usd": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "max_cost_usd": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "max_synthetic_cost_usd": {
+          "minimum": 0,
+          "type": "number"
+        }
+      },
       "type": "object"
     },
     "experiment_id": {

@@ -303,9 +303,17 @@ def price_usage(
     }
 
     # Independently derive `published_rate_equivalent` when pricing snapshot + tokens + defensible model identity exist.
+    # Missing applicable rates NEVER default to 0.0; explicit 0.0 rates remain valid $0.00.
     # This coexists alongside `invoice_actual` in its own channel and is NEVER added to confirmed charges.
     api_equiv_reason: str | None = None
-    if channels["published_rate_equivalent"] is None and isinstance(pricing_entry, dict):
+    api_equiv_missing_rates: list[str] = []
+    api_equiv_known_subtotal_usd: float | None = None
+    api_equiv_complete = False
+
+    if channels["published_rate_equivalent"] is not None:
+        api_equiv_known_subtotal_usd = channels["published_rate_equivalent"]
+        api_equiv_complete = True
+    elif isinstance(pricing_entry, dict):
         if not model_identity_defensible:
             api_equiv_reason = "unconfirmed_model_identity"
         elif (
@@ -313,16 +321,22 @@ def price_usage(
             and normalized_tokens.get("input_tokens") is not None
             and normalized_tokens.get("output_tokens") is not None
         ):
-            r_in, e1 = _parse_nonneg_float(pricing_entry.get("input_per_1m_usd", 0.0), "input_per_1m_usd")
-            r_cr, e2 = _parse_nonneg_float(
-                pricing_entry.get("cache_read_per_1m_usd", r_in if r_in is not None else 0.0),
-                "cache_read_per_1m_usd",
+            r_in_raw = pricing_entry.get("input_per_1m_usd")
+            r_in, e1 = _parse_nonneg_float(r_in_raw, "input_per_1m_usd")
+            r_cr_raw = pricing_entry.get("cache_read_per_1m_usd")
+            r_cr, e2 = (
+                _parse_nonneg_float(r_cr_raw, "cache_read_per_1m_usd")
+                if r_cr_raw is not None
+                else (r_in, None)
             )
-            r_cw, e3 = _parse_nonneg_float(
-                pricing_entry.get("cache_write_per_1m_usd", r_in if r_in is not None else 0.0),
-                "cache_write_per_1m_usd",
+            r_cw_raw = pricing_entry.get("cache_write_per_1m_usd")
+            r_cw, e3 = (
+                _parse_nonneg_float(r_cw_raw, "cache_write_per_1m_usd")
+                if r_cw_raw is not None
+                else (r_in, None)
             )
-            r_out, e4 = _parse_nonneg_float(pricing_entry.get("output_per_1m_usd", 0.0), "output_per_1m_usd")
+            r_out_raw = pricing_entry.get("output_per_1m_usd")
+            r_out, e4 = _parse_nonneg_float(r_out_raw, "output_per_1m_usd")
             r_reas_raw = pricing_entry.get("reasoning_output_per_1m_usd")
             r_reas, e5 = (
                 _parse_nonneg_float(r_reas_raw, "reasoning_output_per_1m_usd")
@@ -334,30 +348,91 @@ def price_usage(
                 integrity_errors.extend(rate_errs)
                 api_equiv_reason = "invalid_pricing_rates"
             else:
-                uncached_in = normalized_tokens.get("uncached_input") or 0
-                c_read = normalized_tokens.get("cache_read") or 0
-                c_write = normalized_tokens.get("cache_write") or 0
+                uncached_in = int(normalized_tokens.get("uncached_input") or 0)
+                c_read = int(normalized_tokens.get("cache_read") or 0)
+                c_write = int(normalized_tokens.get("cache_write") or 0)
+                in_tok = int(normalized_tokens.get("input_tokens") or 0)
                 vis_out = normalized_tokens.get("visible_output")
-                reas_out = normalized_tokens.get("reasoning_output") or 0
-                out_tok = normalized_tokens.get("output_tokens") or 0
-                if vis_out is not None and r_reas_raw is not None:
-                    out_cost = (
-                        (vis_out / 1_000_000.0) * (r_out or 0.0)
-                        + (reas_out / 1_000_000.0) * (r_reas or 0.0)
-                    )
+                reas_out = int(normalized_tokens.get("reasoning_output") or 0)
+                out_tok = int(normalized_tokens.get("output_tokens") or 0)
+
+                known_parts_sum = 0.0
+                known_components = 0
+
+                # Empty rate card (no base input/output rates at all) is unavailable, never $0.00!
+                if r_in is None and r_out is None and r_cr is None and r_cw is None and r_reas is None:
+                    if in_tok > 0 or uncached_in > 0:
+                        api_equiv_missing_rates.append("missing_input_rate")
+                    if out_tok > 0:
+                        api_equiv_missing_rates.append("missing_output_rate")
+                    if not api_equiv_missing_rates:
+                        api_equiv_missing_rates.extend(["missing_input_rate", "missing_output_rate"])
+                    api_equiv_reason = "missing_pricing_rates"
                 else:
-                    out_cost = (out_tok / 1_000_000.0) * (r_out or 0.0)
-                derived = (
-                    (uncached_in / 1_000_000.0) * (r_in or 0.0)
-                    + (c_read / 1_000_000.0) * (r_cr or 0.0)
-                    + (c_write / 1_000_000.0) * (r_cw or 0.0)
-                    + out_cost
-                    + fixed_tool_usd
-                )
-                channels["published_rate_equivalent"] = round(derived, 8)
+                    # Input components
+                    if uncached_in > 0 or (in_tok > 0 and c_read == 0 and c_write == 0):
+                        if r_in is not None:
+                            known_parts_sum += (uncached_in / 1_000_000.0) * r_in
+                            known_components += 1
+                        else:
+                            api_equiv_missing_rates.append("missing_input_rate")
+                    elif in_tok == 0 and r_in is not None:
+                        known_components += 1
+
+                    if c_read > 0:
+                        if r_cr is not None:
+                            known_parts_sum += (c_read / 1_000_000.0) * r_cr
+                            known_components += 1
+                        else:
+                            api_equiv_missing_rates.append("missing_cache_read_rate")
+
+                    if c_write > 0:
+                        if r_cw is not None:
+                            known_parts_sum += (c_write / 1_000_000.0) * r_cw
+                            known_components += 1
+                        else:
+                            api_equiv_missing_rates.append("missing_cache_write_rate")
+
+                    # Output components
+                    if out_tok > 0:
+                        if vis_out is not None and r_reas_raw is not None:
+                            if vis_out > 0:
+                                if r_out is not None:
+                                    known_parts_sum += (vis_out / 1_000_000.0) * r_out
+                                    known_components += 1
+                                else:
+                                    api_equiv_missing_rates.append("missing_output_rate")
+                            if reas_out > 0:
+                                if r_reas is not None:
+                                    known_parts_sum += (reas_out / 1_000_000.0) * r_reas
+                                    known_components += 1
+                                else:
+                                    api_equiv_missing_rates.append("missing_reasoning_output_rate")
+                        else:
+                            if r_out is not None:
+                                known_parts_sum += (out_tok / 1_000_000.0) * r_out
+                                known_components += 1
+                            else:
+                                api_equiv_missing_rates.append("missing_output_rate")
+                    elif out_tok == 0 and r_out is not None:
+                        known_components += 1
+
+                    if fixed_tool_usd > 0.0:
+                        known_parts_sum += fixed_tool_usd
+                        known_components += 1
+
+                    if known_components > 0:
+                        api_equiv_known_subtotal_usd = round(known_parts_sum, 8)
+                    if not api_equiv_missing_rates and known_components > 0:
+                        channels["published_rate_equivalent"] = api_equiv_known_subtotal_usd
+                        api_equiv_complete = True
+                    elif known_components > 0:
+                        api_equiv_reason = "incomplete_pricing_rates"
+                    else:
+                        api_equiv_reason = "missing_pricing_rates"
         else:
             api_equiv_reason = "missing_token_usage"
-    elif channels["published_rate_equivalent"] is None and channels["synthetic_fixture"] is None:
+    elif channels["synthetic_fixture"] is None:
         api_equiv_reason = "missing_pricing_snapshot"
 
     # Separate confirmed monetary vs API-equivalent vs synthetic vs subscription allocation
@@ -374,7 +449,7 @@ def price_usage(
     synthetic_usd = channels["synthetic_fixture"]
     subscription_allocation_usd = channels["subscription_allocation"]
 
-    # Canonical primary channel (never sums alternatives; never promotes synthetic to measured!)
+    # Canonical primary channel (never sums alternatives; never promotes synthetic or incomplete estimate to measured!)
     primary_channel: str | None = None
     primary_usd: float | None = None
     status = "unavailable"
@@ -391,14 +466,26 @@ def price_usage(
             status = st
             break
 
+    api_equiv_status = (
+        "derived"
+        if api_equiv_complete
+        else ("partial" if api_equiv_known_subtotal_usd is not None else "unavailable")
+    )
+
     return {
         "primary_usd": primary_usd,
         "primary_channel": primary_channel,
         "status": status,
         "confirmed_monetary_usd": confirmed_monetary_usd,
         "confirmed_monetary_channel": confirmed_monetary_channel,
+        "invoice_actual_usd": channels["invoice_actual"],
+        "local_incremental_compute_usd": channels["local_incremental_compute"],
         "api_equivalent_usd": api_equivalent_usd,
+        "api_equivalent_known_subtotal_usd": api_equiv_known_subtotal_usd,
+        "api_equivalent_complete": api_equiv_complete,
+        "api_equivalent_status": api_equiv_status,
         "api_equivalent_reason": api_equiv_reason,
+        "api_equivalent_missing_rates": sorted(set(api_equiv_missing_rates)),
         "synthetic_usd": synthetic_usd,
         "subscription_allocation_usd": subscription_allocation_usd,
         "unclassified_legacy_usd": unclassified_legacy_usd,
@@ -501,12 +588,17 @@ def reconcile_event_tree(
     monetary_known_calls = 0
     monetary_missing_calls = 0
     monetary_inapplicable_calls = 0
+    invoice_actual_sum = 0.0
+    invoice_actual_calls = 0
+    local_compute_sum = 0.0
+    local_compute_calls = 0
 
     synthetic_sum = 0.0
     synthetic_known_calls = 0
 
     api_equiv_sum = 0.0
     api_equiv_known_calls = 0
+    api_equiv_partial_calls = 0
     api_equiv_missing_calls = 0
     api_equiv_reasons: list[str] = []
     api_equiv_sources: list[dict[str, Any]] = []
@@ -547,10 +639,15 @@ def reconcile_event_tree(
     by_category_monetary_known: dict[str, float] = {}
     by_category_monetary_known_calls: dict[str, int] = {}
     by_category_monetary_missing_calls: dict[str, int] = {}
+    by_category_invoice_actual: dict[str, float] = {}
+    by_category_invoice_actual_calls: dict[str, int] = {}
+    by_category_local_compute: dict[str, float] = {}
+    by_category_local_compute_calls: dict[str, int] = {}
     by_category_synthetic_known: dict[str, float] = {}
     by_category_synthetic_calls: dict[str, int] = {}
     by_category_api_equiv_known: dict[str, float] = {}
     by_category_api_equiv_calls: dict[str, int] = {}
+    by_category_api_equiv_partial_calls: dict[str, int] = {}
     by_category_api_equiv_missing: dict[str, int] = {}
     by_category_unclassified_legacy: dict[str, float] = {}
 
@@ -630,8 +727,10 @@ def reconcile_event_tree(
                 cost_channels_sum[ch_name] = round(cost_channels_sum.get(ch_name, 0.0) + ch_val, 8)
 
         mon_v = priced["confirmed_monetary_usd"]
+        mon_ch = priced["confirmed_monetary_channel"]
         syn_v = priced["synthetic_usd"]
         api_v = priced["api_equivalent_usd"]
+        api_sub_v = priced["api_equivalent_known_subtotal_usd"]
         leg_v = priced["unclassified_legacy_usd"]
 
         if mon_v is not None:
@@ -639,6 +738,16 @@ def reconcile_event_tree(
             monetary_known_calls += 1
             by_category_monetary_known[cat] = round(by_category_monetary_known.get(cat, 0.0) + mon_v, 8)
             by_category_monetary_known_calls[cat] = by_category_monetary_known_calls.get(cat, 0) + 1
+            if mon_ch == "invoice_actual":
+                invoice_actual_sum = round(invoice_actual_sum + mon_v, 8)
+                invoice_actual_calls += 1
+                by_category_invoice_actual[cat] = round(by_category_invoice_actual.get(cat, 0.0) + mon_v, 8)
+                by_category_invoice_actual_calls[cat] = by_category_invoice_actual_calls.get(cat, 0) + 1
+            elif mon_ch == "local_incremental_compute":
+                local_compute_sum = round(local_compute_sum + mon_v, 8)
+                local_compute_calls += 1
+                by_category_local_compute[cat] = round(by_category_local_compute.get(cat, 0.0) + mon_v, 8)
+                by_category_local_compute_calls[cat] = by_category_local_compute_calls.get(cat, 0) + 1
         elif not cost_applicable:
             monetary_inapplicable_calls += 1
         elif syn_v is not None:
@@ -666,11 +775,25 @@ def reconcile_event_tree(
                 }
                 if src_entry not in api_equiv_sources:
                     api_equiv_sources.append(src_entry)
+        elif api_sub_v is not None and cost_applicable and syn_v is None and cat != "grading" and ev.get("phase") != "grader":
+            # Partial API-equivalent rate card: keep partial subtotal separately, never mark complete!
+            api_equiv_sum = round(api_equiv_sum + api_sub_v, 8)
+            api_equiv_partial_calls += 1
+            api_equiv_missing_calls += 1
+            by_category_api_equiv_known[cat] = round(by_category_api_equiv_known.get(cat, 0.0) + api_sub_v, 8)
+            by_category_api_equiv_partial_calls[cat] = by_category_api_equiv_partial_calls.get(cat, 0) + 1
+            by_category_api_equiv_missing[cat] = by_category_api_equiv_missing.get(cat, 0) + 1
+            if priced["api_equivalent_reason"]:
+                api_equiv_reasons.append(priced["api_equivalent_reason"])
+            for mr in priced.get("api_equivalent_missing_rates") or ():
+                api_equiv_reasons.append(mr)
         elif cost_applicable and syn_v is None and cat != "grading" and ev.get("phase") != "grader":
             api_equiv_missing_calls += 1
             by_category_api_equiv_missing[cat] = by_category_api_equiv_missing.get(cat, 0) + 1
             if priced["api_equivalent_reason"]:
                 api_equiv_reasons.append(priced["api_equivalent_reason"])
+            for mr in priced.get("api_equivalent_missing_rates") or ():
+                api_equiv_reasons.append(mr)
 
         if leg_v is not None:
             unclassified_legacy_sum = round(unclassified_legacy_sum + leg_v, 8)
@@ -751,8 +874,9 @@ def reconcile_event_tree(
     mon_subtotal = round(monetary_known_sum, 6) if monetary_known_calls > 0 else None
     mon_confirmed_total = mon_subtotal if mon_complete else None
 
-    api_complete = api_equiv_known_calls > 0 and api_equiv_missing_calls == 0
-    api_subtotal = round(api_equiv_sum, 6) if api_equiv_known_calls > 0 else None
+    api_complete = api_equiv_known_calls > 0 and api_equiv_missing_calls == 0 and api_equiv_partial_calls == 0
+    api_any_subtotal = api_equiv_known_calls > 0 or api_equiv_partial_calls > 0
+    api_subtotal = round(api_equiv_sum, 6) if api_any_subtotal else None
     api_total = api_subtotal if api_complete else None
 
     syn_total = round(synthetic_sum, 6) if synthetic_known_calls > 0 else None
@@ -824,6 +948,12 @@ def reconcile_event_tree(
             "monetary": {
                 "confirmed_total_usd": mon_confirmed_total,
                 "known_subtotal_usd": mon_subtotal,
+                "invoice_actual_usd": round(invoice_actual_sum, 6) if invoice_actual_calls > 0 else None,
+                "local_incremental_compute_usd": round(local_compute_sum, 6) if local_compute_calls > 0 else None,
+                "by_channel": {
+                    "invoice_actual": round(invoice_actual_sum, 6) if invoice_actual_calls > 0 else None,
+                    "local_incremental_compute": round(local_compute_sum, 6) if local_compute_calls > 0 else None,
+                },
                 "coverage": _build_channel_coverage(
                     known=monetary_known_calls,
                     missing=monetary_missing_calls,
@@ -840,9 +970,10 @@ def reconcile_event_tree(
                 "total_usd": api_total,
                 "known_subtotal_usd": api_subtotal,
                 "known_calls": api_equiv_known_calls,
+                "partial_calls": api_equiv_partial_calls,
                 "missing_calls": api_equiv_missing_calls,
                 "complete": api_complete,
-                "status": "derived" if api_complete else ("partial" if api_equiv_known_calls > 0 else "unavailable"),
+                "status": "derived" if api_complete else ("partial" if api_any_subtotal else "unavailable"),
                 "sources": api_equiv_sources,
                 "reason_codes": sorted(set(api_equiv_reasons)),
             },
@@ -877,10 +1008,15 @@ def reconcile_event_tree(
             "tokens": by_category_tokens,
             "cost_usd": {k: round(v, 8) for k, v in by_category_monetary_known.items()},
             "monetary_known_calls": by_category_monetary_known_calls,
+            "invoice_actual_cost_usd": {k: round(v, 8) for k, v in by_category_invoice_actual.items()},
+            "invoice_actual_calls": by_category_invoice_actual_calls,
+            "local_incremental_compute_cost_usd": {k: round(v, 8) for k, v in by_category_local_compute.items()},
+            "local_incremental_compute_calls": by_category_local_compute_calls,
             "synthetic_cost_usd": {k: round(v, 8) for k, v in by_category_synthetic_known.items()},
             "synthetic_calls": by_category_synthetic_calls,
             "api_equivalent_cost_usd": {k: round(v, 8) for k, v in by_category_api_equiv_known.items()},
             "api_equivalent_calls": by_category_api_equiv_calls,
+            "api_equivalent_partial_calls": by_category_api_equiv_partial_calls,
             "api_equivalent_missing_calls": by_category_api_equiv_missing,
             "unclassified_legacy_usd": {k: round(v, 8) for k, v in by_category_unclassified_legacy.items()},
             "unknown_tokens_calls": by_category_unknown_tokens,
@@ -1053,12 +1189,20 @@ def summarize_study_accounting(
     syn_train_sum = 0.0
     syn_train_known = 0
 
+    # Channel-specific confirmed monetary accumulators (invoice_actual vs local_incremental_compute)
+    study_inv_sum = 0.0
+    study_inv_any = False
+    study_loc_sum = 0.0
+    study_loc_any = False
+
     # Independent API-equivalent estimate accumulators
     api_elig_sum = 0.0
     api_elig_known = 0
+    api_elig_any_sub = False
     api_elig_missing = 0
     api_whole_sum = 0.0
     api_whole_known = 0
+    api_whole_any_sub = False
     api_whole_missing = 0
     api_sources_all: list[dict[str, Any]] = []
     api_reasons_all: list[str] = []
@@ -1104,8 +1248,17 @@ def summarize_study_accounting(
         cat_syn_calls = by_cat.get("synthetic_calls") or {}
         cat_api_sum = by_cat.get("api_equivalent_cost_usd") or {}
         cat_api_calls = by_cat.get("api_equivalent_calls") or {}
+        cat_api_partial = by_cat.get("api_equivalent_partial_calls") or {}
         cat_api_miss = by_cat.get("api_equivalent_missing_calls") or {}
         cat_leg_sum = by_cat.get("unclassified_legacy_usd") or {}
+
+        rec_mon = reconciled["cost"]["monetary"]
+        if rec_mon.get("invoice_actual_usd") is not None:
+            study_inv_sum = round(study_inv_sum + float(rec_mon["invoice_actual_usd"]), 8)
+            study_inv_any = True
+        if rec_mon.get("local_incremental_compute_usd") is not None:
+            study_loc_sum = round(study_loc_sum + float(rec_mon["local_incremental_compute_usd"]), 8)
+            study_loc_any = True
 
         for err in reconciled["cost"].get("integrity_errors") or ():
             cost_integrity_errors_all.append(str(err))
@@ -1136,11 +1289,13 @@ def summarize_study_accounting(
                 syn_elig_part_sum = round(syn_elig_part_sum + float(cat_syn_sum.get("participant", 0.0)), 8)
                 syn_elig_part_known += int(cat_syn_calls["participant"])
                 mon_elig_part_inapp += int(cat_syn_calls["participant"])
-            if cat_api_calls.get("participant", 0) > 0:
+            if cat_api_calls.get("participant", 0) > 0 or cat_api_partial.get("participant", 0) > 0:
                 api_elig_sum = round(api_elig_sum + float(cat_api_sum.get("participant", 0.0)), 8)
-                api_elig_known += int(cat_api_calls["participant"])
+                api_elig_known += int(cat_api_calls.get("participant", 0))
+                api_elig_any_sub = True
                 api_whole_sum = round(api_whole_sum + float(cat_api_sum.get("participant", 0.0)), 8)
-                api_whole_known += int(cat_api_calls["participant"])
+                api_whole_known += int(cat_api_calls.get("participant", 0))
+                api_whole_any_sub = True
             api_elig_missing += int(cat_api_miss.get("participant", 0))
             api_whole_missing += int(cat_api_miss.get("participant", 0))
             if cat_leg_sum.get("participant") is not None:
@@ -1156,9 +1311,10 @@ def summarize_study_accounting(
                 syn_invalid_part_sum = round(syn_invalid_part_sum + float(cat_syn_sum.get("participant", 0.0)), 8)
                 syn_invalid_part_known += int(cat_syn_calls["participant"])
                 mon_invalid_part_inapp += int(cat_syn_calls["participant"])
-            if cat_api_calls.get("participant", 0) > 0:
+            if cat_api_calls.get("participant", 0) > 0 or cat_api_partial.get("participant", 0) > 0:
                 api_whole_sum = round(api_whole_sum + float(cat_api_sum.get("participant", 0.0)), 8)
-                api_whole_known += int(cat_api_calls["participant"])
+                api_whole_known += int(cat_api_calls.get("participant", 0))
+                api_whole_any_sub = True
             api_whole_missing += int(cat_api_miss.get("participant", 0))
             if cat_leg_sum.get("participant") is not None:
                 unclassified_legacy_sum = round(unclassified_legacy_sum + float(cat_leg_sum["participant"]), 8)
@@ -1173,9 +1329,10 @@ def summarize_study_accounting(
             syn_reh_sum = round(syn_reh_sum + float(cat_syn_sum.get("rehearsal", 0.0)), 8)
             syn_reh_known += int(cat_syn_calls["rehearsal"])
             mon_reh_inapp += int(cat_syn_calls["rehearsal"])
-        if cat_api_calls.get("rehearsal", 0) > 0:
+        if cat_api_calls.get("rehearsal", 0) > 0 or cat_api_partial.get("rehearsal", 0) > 0:
             api_whole_sum = round(api_whole_sum + float(cat_api_sum.get("rehearsal", 0.0)), 8)
-            api_whole_known += int(cat_api_calls["rehearsal"])
+            api_whole_known += int(cat_api_calls.get("rehearsal", 0))
+            api_whole_any_sub = True
         api_whole_missing += int(cat_api_miss.get("rehearsal", 0))
         if cat_leg_sum.get("rehearsal") is not None:
             unclassified_legacy_sum = round(unclassified_legacy_sum + float(cat_leg_sum["rehearsal"]), 8)
@@ -1247,6 +1404,8 @@ def summarize_study_accounting(
             elif gc_val is not None:
                 gbasis = verdict.get("grader_cost_basis")
                 if gbasis == "invoice_actual":
+                    study_inv_sum = round(study_inv_sum + gc_val, 8)
+                    study_inv_any = True
                     if is_elig:
                         mon_elig_grad_sum = round(mon_elig_grad_sum + gc_val, 8)
                         mon_elig_grad_known += 1
@@ -1280,6 +1439,13 @@ def summarize_study_accounting(
     # Reconcile standalone study-level events (e.g. rehearsal, setup, grading, training)
     if non_participant_events:
         np_rec = reconcile_event_tree(non_participant_events, pricing_snapshot=pricing_snapshot)
+        np_mon_ch = np_rec["cost"]["monetary"]
+        if np_mon_ch.get("invoice_actual_usd") is not None:
+            study_inv_sum = round(study_inv_sum + float(np_mon_ch["invoice_actual_usd"]), 8)
+            study_inv_any = True
+        if np_mon_ch.get("local_incremental_compute_usd") is not None:
+            study_loc_sum = round(study_loc_sum + float(np_mon_ch["local_incremental_compute_usd"]), 8)
+            study_loc_any = True
         np_by = np_rec["by_category"]
         np_mon = np_by["cost_usd"]
         np_mon_k = np_by.get("monetary_known_calls") or {}
@@ -1342,7 +1508,7 @@ def summarize_study_accounting(
         all_tok_sum = 0
         all_tok_known = 0
 
-        # Confirmed monetary participant accumulators for this arm
+        # Confirmed monetary participant accumulators for this arm (total + channel-specific)
         elig_mon_sum = 0.0
         elig_mon_known = 0
         elig_mon_any_confirmed = False
@@ -1353,6 +1519,15 @@ def summarize_study_accounting(
         all_mon_any_confirmed = False
         all_mon_missing = 0
 
+        elig_inv_sum = 0.0
+        elig_inv_any = False
+        all_inv_sum = 0.0
+        all_inv_any = False
+        elig_loc_sum = 0.0
+        elig_loc_any = False
+        all_loc_sum = 0.0
+        all_loc_any = False
+
         # Synthetic participant accumulators for this arm
         elig_syn_sum = 0.0
         elig_syn_known = 0
@@ -1362,9 +1537,11 @@ def summarize_study_accounting(
         # API-equivalent participant accumulators for this arm
         elig_api_sum = 0.0
         elig_api_known = 0
+        elig_api_any_sub = False
         elig_api_missing = 0
         all_api_sum = 0.0
         all_api_known = 0
+        all_api_any_sub = False
         arm_api_reasons: list[str] = []
 
         elig_wall_sec_sum = 0.0
@@ -1384,9 +1561,14 @@ def summarize_study_accounting(
             p_mon_k = (by_c.get("monetary_known_calls") or {}).get("participant", 0)
             p_mon_sum = by_c["cost_usd"].get("participant")
             p_mon_miss = by_c["unknown_cost_calls"].get("participant", 0)
+            p_inv_k = (by_c.get("invoice_actual_calls") or {}).get("participant", 0)
+            p_inv_sum = (by_c.get("invoice_actual_cost_usd") or {}).get("participant")
+            p_loc_k = (by_c.get("local_incremental_compute_calls") or {}).get("participant", 0)
+            p_loc_sum = (by_c.get("local_incremental_compute_cost_usd") or {}).get("participant")
             p_syn_k = (by_c.get("synthetic_calls") or {}).get("participant", 0)
             p_syn_sum = (by_c.get("synthetic_cost_usd") or {}).get("participant")
             p_api_k = (by_c.get("api_equivalent_calls") or {}).get("participant", 0)
+            p_api_part = (by_c.get("api_equivalent_partial_calls") or {}).get("participant", 0)
             p_api_sum = (by_c.get("api_equivalent_cost_usd") or {}).get("participant")
             p_api_miss = (by_c.get("api_equivalent_missing_calls") or {}).get("participant", 0)
             for rc in rec["cost"]["api_equivalent"].get("reason_codes") or ():
@@ -1409,12 +1591,20 @@ def summarize_study_accounting(
                         all_mon_known += 1
                 if p_mon_miss > 0:
                     all_mon_missing += 1
+                if p_inv_k > 0 and p_inv_sum is not None:
+                    all_inv_sum = round(all_inv_sum + float(p_inv_sum), 8)
+                    all_inv_any = True
+                if p_loc_k > 0 and p_loc_sum is not None:
+                    all_loc_sum = round(all_loc_sum + float(p_loc_sum), 8)
+                    all_loc_any = True
                 if p_syn_k > 0 and p_syn_sum is not None:
                     all_syn_sum = round(all_syn_sum + float(p_syn_sum), 8)
                     all_syn_known += 1
-                if p_api_k > 0 and p_api_sum is not None:
+                if (p_api_k > 0 or p_api_part > 0) and p_api_sum is not None:
                     all_api_sum = round(all_api_sum + float(p_api_sum), 8)
-                    all_api_known += 1
+                    all_api_any_sub = True
+                    if p_api_k > 0 and p_api_miss == 0 and p_api_part == 0:
+                        all_api_known += 1
 
             if a in eligible:
                 if p_tok is not None and p_unk_t == 0:
@@ -1437,16 +1627,25 @@ def summarize_study_accounting(
                         elig_mon_any_confirmed = True
                     elig_mon_missing += 1
 
+                if p_inv_k > 0 and p_inv_sum is not None:
+                    elig_inv_sum = round(elig_inv_sum + float(p_inv_sum), 8)
+                    elig_inv_any = True
+                if p_loc_k > 0 and p_loc_sum is not None:
+                    elig_loc_sum = round(elig_loc_sum + float(p_loc_sum), 8)
+                    elig_loc_any = True
+
                 if p_syn_k > 0 and p_syn_sum is not None:
                     elig_syn_sum = round(elig_syn_sum + float(p_syn_sum), 8)
                     elig_syn_known += 1
 
-                if p_api_k > 0 and p_api_miss == 0 and p_api_sum is not None:
+                if p_api_k > 0 and p_api_miss == 0 and p_api_part == 0 and p_api_sum is not None:
                     elig_api_sum = round(elig_api_sum + float(p_api_sum), 8)
                     elig_api_known += 1
+                    elig_api_any_sub = True
                 elif p_syn_k == 0:
-                    if p_api_k > 0 and p_api_sum is not None:
+                    if (p_api_k > 0 or p_api_part > 0) and p_api_sum is not None:
                         elig_api_sum = round(elig_api_sum + float(p_api_sum), 8)
+                        elig_api_any_sub = True
                     elig_api_missing += 1
 
                 wall_ms = float(a.get("elapsed_ms", rec["latency"]["elapsed_ms"]))
@@ -1529,8 +1728,12 @@ def summarize_study_accounting(
             "cost": {
                 "eligible_total_usd": round(elig_mon_sum, 6) if mon_elig_complete else None,
                 "known_monetary_subtotal_usd": arm_mon_subtotal,
+                "invoiced_subtotal_usd": round(elig_inv_sum, 6) if elig_inv_any else None,
+                "local_incremental_compute_subtotal_usd": round(elig_loc_sum, 6) if elig_loc_any else None,
                 "all_run_total_usd": round(all_mon_sum, 6) if mon_all_complete else None,
                 "all_run_known_monetary_subtotal_usd": arm_all_mon_subtotal,
+                "all_run_invoiced_subtotal_usd": round(all_inv_sum, 6) if all_inv_any else None,
+                "all_run_local_incremental_compute_subtotal_usd": round(all_loc_sum, 6) if all_loc_any else None,
                 "per_eligible_attempt_usd": cost_per_attempt,
                 "per_verified_success_usd": cost_per_success,
                 "coverage": {
@@ -1558,15 +1761,24 @@ def summarize_study_accounting(
                 },
                 "api_equivalent": {
                     "eligible_total_usd": round(elig_api_sum, 6) if api_elig_complete else None,
-                    "known_subtotal_usd": round(elig_api_sum, 6) if elig_api_known > 0 else None,
-                    "all_run_total_usd": round(all_api_sum, 6) if all_api_known > 0 else None,
+                    "known_subtotal_usd": round(elig_api_sum, 6) if elig_api_any_sub else None,
+                    "all_run_total_usd": round(all_api_sum, 6) if (all_api_known > 0 and all_api_known == (len(eligible) + len(infra_invalid_items))) else None,
+                    "all_run_known_subtotal_usd": round(all_api_sum, 6) if all_api_any_sub else None,
                     "complete": api_elig_complete,
+                    "status": "derived" if api_elig_complete else ("partial" if elig_api_any_sub else "unavailable"),
                     "reason_codes": sorted(set(arm_api_reasons)),
                 },
                 "channels_summary": {
                     "subscription_invoiced_usd": metric(None, units="USD", source="subscription_unpriced", status="unavailable"),
-                    "known_invoiced_usd": metric(arm_all_mon_subtotal, units="USD", source="invoice_actual", status="measured" if arm_all_mon_subtotal is not None else "unavailable"),
-                    "estimated_api_equivalent_usd": metric(round(all_api_sum, 6) if all_api_known > 0 else None, units="USD", source="published_rate_equivalent", status="derived" if all_api_known > 0 else "unavailable"),
+                    "known_invoiced_usd": metric(round(all_inv_sum, 6) if all_inv_any else None, units="USD", source="invoice_actual", status="measured" if all_inv_any else "unavailable"),
+                    "local_incremental_compute_usd": metric(round(all_loc_sum, 6) if all_loc_any else None, units="USD", source="local_incremental_compute", status="measured" if all_loc_any else "unavailable"),
+                    "known_confirmed_monetary_usd": metric(arm_all_mon_subtotal, units="USD", source="confirmed_monetary", status="measured" if arm_all_mon_subtotal is not None else "unavailable"),
+                    "estimated_api_equivalent_usd": metric(
+                        round(all_api_sum, 6) if (all_api_known > 0 and all_api_known == (len(eligible) + len(infra_invalid_items))) else None,
+                        units="USD",
+                        source="published_rate_equivalent",
+                        status="derived" if (all_api_known > 0 and all_api_known == (len(eligible) + len(infra_invalid_items))) else "unavailable",
+                    ),
                     "synthetic_fixture_usd": metric(round(all_syn_sum, 6) if all_syn_known > 0 else None, units="USD", source="synthetic_fixture", status="synthetic" if all_syn_known > 0 else "unavailable"),
                 },
             },
@@ -1838,12 +2050,17 @@ def summarize_study_accounting(
             "eligible_known_monetary_subtotal_usd": elig_mon_subtotal,
             "known_monetary_subtotal_usd": whole_mon_subtotal,
             "known_monetary_subtotal_partial": bool(whole_mon_subtotal is not None and not whole_mon_complete),
+            "confirmed_monetary_by_channel": {
+                "invoice_actual_usd": round(study_inv_sum, 6) if study_inv_any else None,
+                "local_incremental_compute_usd": round(study_loc_sum, 6) if study_loc_any else None,
+            },
             "unclassified_legacy_cost_usd": round(unclassified_legacy_sum, 6) if unclassified_legacy_any else None,
             "simulation_only": study_simulation_only,
             "api_equivalent_study_cost": {
                 "eligible_usd": round(api_elig_sum, 6) if api_elig_complete else None,
+                "eligible_known_subtotal_usd": round(api_elig_sum, 6) if api_elig_any_sub else None,
                 "whole_study_usd": round(api_whole_sum, 6) if api_whole_complete else None,
-                "known_subtotal_usd": round(api_whole_sum, 6) if api_whole_known > 0 else None,
+                "known_subtotal_usd": round(api_whole_sum, 6) if api_whole_any_sub else None,
                 "coverage": _build_channel_coverage(
                     known=api_whole_known,
                     missing=api_whole_missing,
@@ -1854,7 +2071,7 @@ def summarize_study_accounting(
                 "assumptions": [
                     "Derived independently from measured token counts and pinned pricing_snapshot rates.",
                     "Never added to confirmed monetary totals for the same usage.",
-                    "Suppressed when model identity is unconfirmed or pricing rates are missing.",
+                    "Missing applicable rates never default to zero; suppressed when model identity is unconfirmed or rates are missing.",
                 ],
             },
             "synthetic_study_cost": {
@@ -1941,8 +2158,10 @@ def evaluate_budget_guard(
     simulation_mode: bool = False,
     scope: str = "study",
     require_enforceable_cost: bool = False,
+    upcoming_dispatch_max_cost_usd: float | None = None,
+    active_reserved_cost_usd: float = 0.0,
 ) -> dict[str, Any]:
-    """Check pre-dispatch budgets; halt cleanly and separate monetary, simulation, and retrospective caps."""
+    """Check pre-dispatch budgets; enforce bounded reservations before allowing hard-capped dispatch."""
     budgets = budgets or {}
     breached: list[str] = []
     warnings: list[str] = []
@@ -1960,6 +2179,14 @@ def evaluate_budget_guard(
                 f"max_synthetic_cost_usd reached ({observed_synthetic_cost_usd or 0.0:.6f} >= {syn_cap:.6f})"
             )
 
+    upcoming_bound: float | None = None
+    if upcoming_dispatch_max_cost_usd is not None:
+        parsed_bound, bound_err = _parse_nonneg_float(upcoming_dispatch_max_cost_usd, "upcoming_dispatch_max_cost_usd")
+        if bound_err is None:
+            upcoming_bound = parsed_bound
+    upcoming_bounded = upcoming_bound is not None
+
+    eff_committed = round(float(observed_cost_usd or 0.0) + max(0.0, float(active_reserved_cost_usd)), 8)
     hard_cost_cap = bool(budgets.get("hard_cost_cap", False) or require_enforceable_cost)
     if max_cost is not None:
         cap_val = float(max_cost)
@@ -1970,18 +2197,36 @@ def evaluate_budget_guard(
                 breached.append(
                     f"max_cost_usd (simulation_only) reached ({observed_synthetic_cost_usd:.6f} >= {cap_val:.6f})"
                 )
-        elif not pricing_known or unknown_cost_dispatches > 0 or uncertain_reservations > 0:
-            if hard_cost_cap:
+        else:
+            if not pricing_known or unknown_cost_dispatches > 0 or uncertain_reservations > 0:
+                if hard_cost_cap:
+                    breached.append(
+                        "unenforceable_cost_cap: unknown pricing/usage or uncertain reservations cannot guarantee max_cost_usd"
+                    )
+                else:
+                    warnings.append(
+                        "Pricing is unavailable for one or more arms; a hard dollar cap "
+                        "cannot be guaranteed. Enforcing attempt, call, and time budgets."
+                    )
+            elif not upcoming_bounded:
+                if hard_cost_cap:
+                    breached.append(
+                        "unenforceable_cost_cap: upcoming dispatch maximum cost is unbounded; "
+                        "configure budgets.max_cost_per_dispatch_usd or arm.executor.max_cost_per_dispatch_usd, "
+                        "or use retrospective cost tracking"
+                    )
+                else:
+                    warnings.append(
+                        "Per-dispatch maximum cost is unbounded; max_cost_usd is enforced retrospectively "
+                        "between dispatches rather than as a hard pre-dispatch ceiling."
+                    )
+            if observed_cost_usd is not None and eff_committed >= cap_val and cap_val > 0.0:
+                breached.append(f"max_cost_usd reached ({eff_committed:.6f} >= {cap_val:.6f})")
+            elif upcoming_bounded and upcoming_bound is not None and (eff_committed + upcoming_bound > cap_val + 1e-12):
                 breached.append(
-                    "unenforceable_cost_cap: unknown pricing/usage or uncertain reservations cannot guarantee max_cost_usd"
+                    f"max_cost_usd reservation would exceed ceiling "
+                    f"({eff_committed:.6f} + {upcoming_bound:.6f} > {cap_val:.6f})"
                 )
-            else:
-                warnings.append(
-                    "Pricing is unavailable for one or more arms; a hard dollar cap "
-                    "cannot be guaranteed. Enforcing attempt, call, and time budgets."
-                )
-        if observed_cost_usd is not None and observed_cost_usd >= cap_val and cap_val > 0.0:
-            breached.append(f"max_cost_usd reached ({observed_cost_usd:.6f} >= {cap_val:.6f})")
     elif require_enforceable_cost:
         breached.append("unenforceable_cost_cap: max_cost_usd is required for billable dispatch")
 
@@ -2010,10 +2255,12 @@ def evaluate_budget_guard(
 
     enforceable_ceiling = bool(
         max_cost is not None
+        and float(max_cost) > 0.0
         and not simulation_mode
         and pricing_known
         and unknown_cost_dispatches == 0
         and uncertain_reservations == 0
+        and upcoming_bounded
     )
     if simulation_mode and (max_cost is not None or max_syn_cost is not None):
         mode_str = "simulation_ceiling"
@@ -2028,6 +2275,7 @@ def evaluate_budget_guard(
         "warnings": warnings,
         "hard_dollar_cap_guaranteed": enforceable_ceiling,
         "cost_enforcement_mode": mode_str,
+        "reserved_cost_usd": upcoming_bound if (len(breached) == 0 and upcoming_bounded) else None,
         "remaining_wall_seconds": remaining_wall_seconds,
     }
 
