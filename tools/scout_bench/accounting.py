@@ -2159,17 +2159,27 @@ def evaluate_budget_guard(
     scope: str = "study",
     require_enforceable_cost: bool = False,
     upcoming_dispatch_max_cost_usd: float | None = None,
+    executor_enforces_cost_cap: bool = False,
+    executor_max_cost_usd: float | None = None,
+    observed_arm_cost_usd: float | None = None,
     active_reserved_cost_usd: float = 0.0,
 ) -> dict[str, Any]:
-    """Check pre-dispatch budgets; enforce bounded reservations before allowing hard-capped dispatch."""
+    """Check pre-dispatch budgets; require executor-enforced bounds and enforce the tightest ceiling."""
     budgets = budgets or {}
     breached: list[str] = []
     warnings: list[str] = []
 
-    max_cost = budgets.get("max_cost_usd")
+    # Compute the tightest applicable monetary ceiling across experiment, rehearsal, and executor caps
+    cap_candidates: list[float] = []
+    if budgets.get("max_cost_usd") is not None:
+        cap_candidates.append(float(budgets["max_cost_usd"]))
     if scope == "rehearsal" and budgets.get("rehearsal_max_cost_usd") is not None:
-        reh_cap = float(budgets["rehearsal_max_cost_usd"])
-        max_cost = reh_cap if max_cost is None else min(float(max_cost), reh_cap)
+        cap_candidates.append(float(budgets["rehearsal_max_cost_usd"]))
+    if executor_max_cost_usd is not None:
+        parsed_ex_cap, ex_cap_err = _parse_nonneg_float(executor_max_cost_usd, "executor_max_cost_usd")
+        if ex_cap_err is None and parsed_ex_cap is not None:
+            cap_candidates.append(parsed_ex_cap)
+    max_cost: float | None = min(cap_candidates) if cap_candidates else None
 
     max_syn_cost = budgets.get("max_synthetic_cost_usd")
     if max_syn_cost is not None:
@@ -2184,14 +2194,31 @@ def evaluate_budget_guard(
         parsed_bound, bound_err = _parse_nonneg_float(upcoming_dispatch_max_cost_usd, "upcoming_dispatch_max_cost_usd")
         if bound_err is None:
             upcoming_bound = parsed_bound
-    upcoming_bounded = upcoming_bound is not None
+    upcoming_enforced = bool(upcoming_bound is not None and executor_enforces_cost_cap)
 
-    eff_committed = round(float(observed_cost_usd or 0.0) + max(0.0, float(active_reserved_cost_usd)), 8)
+    eff_study_committed = round(float(observed_cost_usd or 0.0) + max(0.0, float(active_reserved_cost_usd)), 8)
+    eff_arm_committed = (
+        round(float(observed_arm_cost_usd) + max(0.0, float(active_reserved_cost_usd)), 8)
+        if observed_arm_cost_usd is not None
+        else eff_study_committed
+    )
+    # Tightest remaining monetary headroom across study, rehearsal, and arm/executor caps
+    remaining_candidates: list[float] = []
+    if budgets.get("max_cost_usd") is not None:
+        remaining_candidates.append(round(float(budgets["max_cost_usd"]) - eff_study_committed, 8))
+    if scope == "rehearsal" and budgets.get("rehearsal_max_cost_usd") is not None:
+        remaining_candidates.append(round(float(budgets["rehearsal_max_cost_usd"]) - eff_study_committed, 8))
+    if executor_max_cost_usd is not None:
+        parsed_ex_cap2, ex_cap_err2 = _parse_nonneg_float(executor_max_cost_usd, "executor_max_cost_usd")
+        if ex_cap_err2 is None and parsed_ex_cap2 is not None:
+            remaining_candidates.append(round(parsed_ex_cap2 - eff_arm_committed, 8))
+    remaining_cost_headroom: float | None = min(remaining_candidates) if remaining_candidates else None
+
     hard_cost_cap = bool(budgets.get("hard_cost_cap", False) or require_enforceable_cost)
     if max_cost is not None:
         cap_val = float(max_cost)
         if cap_val <= 0.0:
-            breached.append(f"max_cost_usd exhausted ({observed_cost_usd or 0.0:.6f} >= {cap_val:.6f})")
+            breached.append(f"max_cost_usd exhausted ({eff_study_committed:.6f} >= {cap_val:.6f})")
         elif simulation_mode and not require_enforceable_cost:
             if observed_synthetic_cost_usd is not None and observed_synthetic_cost_usd >= cap_val:
                 breached.append(
@@ -2208,24 +2235,34 @@ def evaluate_budget_guard(
                         "Pricing is unavailable for one or more arms; a hard dollar cap "
                         "cannot be guaranteed. Enforcing attempt, call, and time budgets."
                     )
-            elif not upcoming_bounded:
+            elif not upcoming_enforced:
                 if hard_cost_cap:
-                    breached.append(
-                        "unenforceable_cost_cap: upcoming dispatch maximum cost is unbounded; "
-                        "configure budgets.max_cost_per_dispatch_usd or arm.executor.max_cost_per_dispatch_usd, "
-                        "or use retrospective cost tracking"
-                    )
+                    if upcoming_bound is None:
+                        breached.append(
+                            "unenforceable_cost_cap: upcoming dispatch maximum cost is unbounded; "
+                            "configure an executor-enforced per-dispatch cap (cost_cap_enforcement='executor_enforced' + "
+                            "max_cost_per_dispatch_usd) or use retrospective cost tracking"
+                        )
+                    else:
+                        breached.append(
+                            "unenforceable_cost_cap: declared max_cost_per_dispatch_usd is not mechanically enforced "
+                            "by the executor (cost_cap_enforcement != 'executor_enforced'); cannot guarantee hard ceiling"
+                        )
                 else:
                     warnings.append(
-                        "Per-dispatch maximum cost is unbounded; max_cost_usd is enforced retrospectively "
-                        "between dispatches rather than as a hard pre-dispatch ceiling."
+                        "Executor does not mechanically enforce a per-dispatch spend ceiling; max_cost_usd is "
+                        "enforced retrospectively between dispatches rather than as a hard pre-dispatch ceiling."
                     )
-            if observed_cost_usd is not None and eff_committed >= cap_val and cap_val > 0.0:
-                breached.append(f"max_cost_usd reached ({eff_committed:.6f} >= {cap_val:.6f})")
-            elif upcoming_bounded and upcoming_bound is not None and (eff_committed + upcoming_bound > cap_val + 1e-12):
+
+            if remaining_cost_headroom is not None and remaining_cost_headroom <= 1e-12:
                 breached.append(
-                    f"max_cost_usd reservation would exceed ceiling "
-                    f"({eff_committed:.6f} + {upcoming_bound:.6f} > {cap_val:.6f})"
+                    f"max_cost_usd reached (tightest_cap={cap_val:.6f}, committed_study={eff_study_committed:.6f}, "
+                    f"committed_arm={eff_arm_committed:.6f})"
+                )
+            elif upcoming_bound is not None and remaining_cost_headroom is not None and (upcoming_bound > remaining_cost_headroom + 1e-12):
+                breached.append(
+                    f"max_cost_usd reservation would exceed tightest ceiling "
+                    f"(reservation={upcoming_bound:.6f} > remaining_headroom={remaining_cost_headroom:.6f}, cap={cap_val:.6f})"
                 )
     elif require_enforceable_cost:
         breached.append("unenforceable_cost_cap: max_cost_usd is required for billable dispatch")
@@ -2260,7 +2297,7 @@ def evaluate_budget_guard(
         and pricing_known
         and unknown_cost_dispatches == 0
         and uncertain_reservations == 0
-        and upcoming_bounded
+        and upcoming_enforced
     )
     if simulation_mode and (max_cost is not None or max_syn_cost is not None):
         mode_str = "simulation_ceiling"
@@ -2269,13 +2306,23 @@ def evaluate_budget_guard(
     else:
         mode_str = "retrospective_estimate"
 
+    enforced_dispatch_cap: float | None = None
+    if len(breached) == 0 and upcoming_enforced and upcoming_bound is not None:
+        enforced_dispatch_cap = (
+            min(upcoming_bound, max(0.0, remaining_cost_headroom))
+            if remaining_cost_headroom is not None
+            else upcoming_bound
+        )
+
     return {
         "allow_dispatch": len(breached) == 0,
         "breached": breached,
         "warnings": warnings,
         "hard_dollar_cap_guaranteed": enforceable_ceiling,
         "cost_enforcement_mode": mode_str,
-        "reserved_cost_usd": upcoming_bound if (len(breached) == 0 and upcoming_bounded) else None,
+        "effective_max_cost_usd": max_cost,
+        "remaining_cost_headroom_usd": remaining_cost_headroom,
+        "reserved_cost_usd": enforced_dispatch_cap,
         "remaining_wall_seconds": remaining_wall_seconds,
     }
 
