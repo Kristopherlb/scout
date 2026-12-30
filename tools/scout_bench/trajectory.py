@@ -22,7 +22,8 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from . import TRAJECTORY_SCHEMA_VERSION
+from . import ACCOUNTING_MODEL_VERSION, TRAJECTORY_SCHEMA_VERSION
+from .accounting import reclassify_legacy_grader_rows, summarize_study_accounting
 from .isolation import sanitize_text_for_persistence
 
 IMMUTABLE_REV_RE = re.compile(r"(?:-\d{4}-\d{2}-\d{2}|@[a-z0-9]{7,}|-v\d+\.\d+\.\d+|-rev[0-9]+)", re.IGNORECASE)
@@ -527,13 +528,40 @@ def derive_offline_replay(
     *,
     out_dir: str,
     transcript_mode: str = "metadata_only",
+    evidence_manifest_path: str | None = None,
 ) -> dict[str, Any]:
     """Strictly read-only retrospective derivation from existing Scout run directories.
 
     Preserves all source files byte-for-byte, writes only into `out_dir`, never
     invokes any executor or resume, and documents differences between event-time
-    capture and retrospective replay.
+    capture and retrospective replay. Optional `evidence_manifest_path` supplies
+    external provenance classifications without modifying source artifacts.
     """
+    evidence_manifest_meta: dict[str, Any] | None = None
+    manifest_overrides: list[dict[str, Any]] = []
+    if evidence_manifest_path is not None:
+        m_abs = os.path.realpath(evidence_manifest_path)
+        if not os.path.isfile(m_abs):
+            raise FileNotFoundError(f"evidence manifest not found: {evidence_manifest_path}")
+        with open(m_abs, "rb") as m_bin:
+            m_bytes = m_bin.read()
+        m_sha = hashlib.sha256(m_bytes).hexdigest()
+        m_doc = json.loads(m_bytes.decode("utf-8"))
+        if not isinstance(m_doc, dict):
+            raise ValueError("evidence manifest must be a JSON object")
+        raw_ovs = m_doc.get("grader_cost_basis_overrides") or []
+        if not isinstance(raw_ovs, list):
+            raise ValueError("evidence manifest grader_cost_basis_overrides must be a list")
+        manifest_overrides = [ov for ov in raw_ovs if isinstance(ov, dict)]
+        evidence_manifest_meta = {
+            "source_path": m_abs,
+            "sha256": m_sha,
+            "schema_version": m_doc.get("schema_version", "scout.evidence-manifest/v1"),
+            "description": m_doc.get("description"),
+            "overrides_count": len(manifest_overrides),
+            "grader_cost_basis_overrides": manifest_overrides,
+        }
+
     out_abs = os.path.abspath(out_dir)
     out_real = os.path.realpath(out_abs)
     seen_sources: set[str] = set()
@@ -775,11 +803,28 @@ def derive_offline_replay(
                 "tokens_total": t_total,
             }
 
+        norm_ledger_rows = reclassify_legacy_grader_rows(
+            ledger_rows,
+            run_state=run_state,
+            manifest_overrides=manifest_overrides,
+        )
+        run_accounting = summarize_study_accounting(
+            norm_ledger_rows,
+            baseline_arm=exp.get("baseline_arm"),
+            pricing_snapshot=exp.get("pricing_snapshot"),
+            setup_effort_seconds=exp.get("setup_effort_seconds"),
+            setup_cost_usd=exp.get("setup_cost_usd"),
+        )
         run_summary = {
             "run_id": run_id,
             "experiment_id": run_state.get("experiment_id"),
+            "suite_id": run_state.get("suite_id"),
+            "accounting_model_version": ACCOUNTING_MODEL_VERSION,
             "capture_mode": "retrospective_replay",
+            "evidence_manifest_applied": bool(evidence_manifest_meta is not None),
             "attempts_count": len(derived_attempts),
+            "study_accounting": run_accounting["study_totals"],
+            "arms": run_accounting["arms"],
             "attempts": derived_attempts,
         }
         with open(os.path.join(run_out, "replay-summary.json"), "w", encoding="utf-8") as stream:
@@ -789,13 +834,16 @@ def derive_offline_replay(
 
     aggregate = {
         "schema_version": "scout.replay/v1",
+        "accounting_model_version": ACCOUNTING_MODEL_VERSION,
         "generated_at_utc": _utc_now(),
         "capture_mode": "retrospective_replay",
+        "evidence_manifest": evidence_manifest_meta,
         "retrospective_vs_event_time_differences": [
             "Per-event monotonic timestamps and first-useful-action latency are unavailable from buffered post-exit stdout logs.",
             "Native harness rollout logs are not reconstructed when absent on disk (e.g. --ephemeral sessions).",
             "Provider request counts are reported as unavailable when adapter emits only turn-level aggregates; inferred minimum counts are labeled estimated.",
             "Model identity is never inferred from local models_cache.json priority ordering.",
+            "Legacy unannotated grader charges remain unclassified_legacy unless explicitly classified via an external read-only --evidence-manifest.",
         ],
         "source_runs_count": len(replayed_runs),
         "source_order": source_order,

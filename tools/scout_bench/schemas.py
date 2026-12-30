@@ -15,6 +15,8 @@ from collections.abc import Sequence
 from typing import Any
 
 from . import (
+    ACCOUNTING_MODEL_VERSION,
+    ALLOWED_COST_BASES,
     ALLOWED_MODEL_POLICIES,
     ALLOWED_TRANSCRIPT_MODES,
     ATTEMPT_SCHEMA_VERSION,
@@ -290,7 +292,7 @@ def validate_suite_manifest(doc: Any, *, suite_dir: str | None = None) -> dict[s
         ver,
         "$.verifier",
         required=("version", "type", "score_dimensions", "hard_gates"),
-        optional=("command", "rubric_anchors", "timeout_seconds", "cost_usd_per_grade"),
+        optional=("command", "rubric_anchors", "timeout_seconds", "cost_usd_per_grade", "cost_basis"),
     )
     _req_str(ver["version"], "$.verifier.version")
     vtype = _req_str(ver["type"], "$.verifier.type")
@@ -319,6 +321,15 @@ def validate_suite_manifest(doc: Any, *, suite_dir: str | None = None) -> dict[s
         _req_num(ver["timeout_seconds"], "$.verifier.timeout_seconds", minimum=1.0)
     if "cost_usd_per_grade" in ver and ver["cost_usd_per_grade"] is not None:
         _req_num(ver["cost_usd_per_grade"], "$.verifier.cost_usd_per_grade", minimum=0.0)
+    if "cost_basis" in ver and ver["cost_basis"] is not None:
+        cbasis = _req_str(ver["cost_basis"], "$.verifier.cost_basis")
+        if cbasis not in ALLOWED_COST_BASES:
+            raise BenchError(
+                "invalid_value",
+                "$.verifier.cost_basis",
+                f"unsupported verifier cost_basis {cbasis!r}",
+                f"Use one of: {', '.join(sorted(ALLOWED_COST_BASES))}.",
+            )
 
     cleanup = _req_dict(root["cleanup"], "$.cleanup")
     _check_keys(cleanup, "$.cleanup", required=("reset_mode", "preserve_evidence"), optional=("owned_paths",))
@@ -654,6 +665,7 @@ def validate_experiment_config(doc: Any) -> dict[str, Any]:
             required=(),
             optional=(
                 "max_cost_usd",
+                "max_synthetic_cost_usd",
                 "rehearsal_max_cost_usd",
                 "hard_cost_cap",
                 "max_tokens",
@@ -665,7 +677,7 @@ def validate_experiment_config(doc: Any) -> dict[str, Any]:
                 "estimated_cost_usd_range",
             ),
         )
-        for key in ("max_cost_usd", "rehearsal_max_cost_usd", "max_wall_seconds"):
+        for key in ("max_cost_usd", "max_synthetic_cost_usd", "rehearsal_max_cost_usd", "max_wall_seconds"):
             if key in b and b[key] is not None:
                 _req_num(b[key], f"$.budgets.{key}", minimum=0.0)
         for key in ("max_tokens", "max_attempts", "max_dispatches", "max_calls", "max_memory_mb"):
@@ -827,7 +839,14 @@ def get_schemas() -> dict[str, dict[str, Any]]:
                 "input_schema": {"type": "object", "required": ["schema_version", "artifact_format", "required_files"]},
                 "task_families": {"type": "array", "minItems": 1},
                 "generator": {"type": "object", "required": ["version", "command", "deterministic"]},
-                "verifier": {"type": "object", "required": ["version", "type", "score_dimensions", "hard_gates"]},
+                "verifier": {
+                    "type": "object",
+                    "required": ["version", "type", "score_dimensions", "hard_gates"],
+                    "properties": {
+                        "cost_usd_per_grade": {"type": "number", "minimum": 0.0},
+                        "cost_basis": {"type": "string", "enum": sorted(ALLOWED_COST_BASES)},
+                    },
+                },
                 "cleanup": {"type": "object", "required": ["reset_mode", "preserve_evidence"]},
                 "asset_allowlist": {"type": "array", "items": {"type": "string"}},
                 "calibration": {"type": "object"},
@@ -947,9 +966,24 @@ def get_schemas() -> dict[str, dict[str, Any]]:
             "required": ["schema_version", "run_id", "trust_profile", "promotion_eligible", "arms", "study_accounting"],
             "properties": {
                 "schema_version": {"const": REPORT_SCHEMA_VERSION},
+                "accounting_model_version": {"const": ACCOUNTING_MODEL_VERSION},
                 "promotion_eligible": {"type": "boolean"},
                 "provenance": {"type": "object"},
                 "arms": {"type": "object"},
+                "study_accounting": {
+                    "type": "object",
+                    "properties": {
+                        "accounting_model_version": {"type": "string"},
+                        "actual_study_cost_usd": {"type": ["number", "null"]},
+                        "eligible_study_cost_usd": {"type": ["number", "null"]},
+                        "known_monetary_subtotal_usd": {"type": ["number", "null"]},
+                        "eligible_known_monetary_subtotal_usd": {"type": ["number", "null"]},
+                        "api_equivalent_study_cost": {"type": "object"},
+                        "synthetic_study_cost": {"type": "object"},
+                        "unclassified_legacy_cost_usd": {"type": ["number", "null"]},
+                        "cost_coverage": {"type": "object"},
+                    },
+                },
                 "attempts": {"type": "array"},
             },
         },

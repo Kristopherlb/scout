@@ -36,6 +36,8 @@ bin/lfd bench report --last --json
 
 # 7. Strictly read-only offline replay of an existing run into a new output directory
 # bin/lfd bench replay --source-run-dir <existing-run-dir> --out /tmp/scout-replay-out --json
+# Optional external provenance manifest for historical runs (originals stay untouched):
+# bin/lfd bench replay --source-run-dir <existing-run-dir> --out /tmp/scout-replay-out --evidence-manifest <manifest.json> --json
 
 # 8. Plan a provider-neutral environment request across two providers
 bin/lfd bench plan --request examples/env-requests/neutral-lab-request.yaml --provider local

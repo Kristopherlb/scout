@@ -16,6 +16,7 @@ REPORT_SCHEMA_VERSION = "scout.report/v1"
 TELEMETRY_EXPORT_SCHEMA_VERSION = "scout.telemetry-export/v1"
 PROVENANCE_SCHEMA_VERSION = "scout.provenance/v1"
 TRAJECTORY_SCHEMA_VERSION = "scout.trajectory/v1"
+ACCOUNTING_MODEL_VERSION = "2.0.0"
 
 ALLOWED_MODEL_POLICIES = frozenset({
     "harness_default",
@@ -25,6 +26,11 @@ ALLOWED_MODEL_POLICIES = frozenset({
 ALLOWED_TRANSCRIPT_MODES = frozenset({
     "metadata_only",
     "sanitized_local",
+})
+ALLOWED_COST_BASES = frozenset({
+    "invoice_actual",
+    "synthetic_fixture",
+    "unpriced",
 })
 
 SUPPORTED_FEATURES = frozenset({

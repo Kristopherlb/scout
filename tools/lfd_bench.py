@@ -186,6 +186,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rpl.add_argument("--source-run-dir", action="append", required=True, dest="source_run_dirs", help="Existing run directory to replay (repeatable)")
     p_rpl.add_argument("--out", required=True, help="New disjoint output directory for derived trajectories and summary")
     p_rpl.add_argument("--transcript-mode", default="metadata_only", choices=["metadata_only", "sanitized_local"])
+    p_rpl.add_argument("--evidence-manifest", default=None, dest="evidence_manifest_path", help="Optional read-only external JSON manifest classifying historical grader cost provenance")
     p_rpl.add_argument("--json", action="store_true", dest="as_json")
 
     p_res = sub.add_parser("resume", help="Resume an interrupted run (missing slots only)")
@@ -423,6 +424,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.source_run_dirs,
                 out_dir=args.out,
                 transcript_mode=args.transcript_mode,
+                evidence_manifest_path=args.evidence_manifest_path,
             )
             tots = res["totals"]
             text = (
