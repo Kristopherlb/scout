@@ -202,12 +202,23 @@ class TestM15TargetsAndSpecialization(unittest.TestCase):
             {"case_id": "c2", "source_family_id": "fam-b", "case_kind": "ordinary", "base_passed": False, "specialized_passed": True, "execution_path": "model_invoked", "observed_served_base_digest": base_sha, "observed_served_adapter_digest": adapter_sha},
             {"case_id": "g1", "source_family_id": "fam-gen", "case_kind": "general", "base_passed": True, "specialized_passed": True, "execution_path": "model_invoked", "observed_served_base_digest": base_sha, "observed_served_adapter_digest": adapter_sha},
         ]
+        cal_pop_manifest = build_evaluation_population_manifest(
+            dataset_id="cal-sealed-test",
+            dataset_revision="v1",
+            cases=[
+                {"case_id": "c1", "source_family_id": "fam-a", "case_kind": "ordinary", "required_control": False},
+                {"case_id": "c2", "source_family_id": "fam-b", "case_kind": "ordinary", "required_control": False},
+                {"case_id": "g1", "source_family_id": "fam-gen", "case_kind": "general", "required_control": True},
+            ],
+            source_manifest_digest="d" * 96,
+            frozen_before_execution=True,
+        )
         res_cal_sealed = evaluate_specialization_observations(
             target_binding=verified_cal_binding,
             observations=complete_obs,
             dataset_class="sealed_confirmation",
             consumer_promotion_policy_allows=True,
-            expected_case_ids=["c1", "c2", "g1"],
+            population_manifest=cal_pop_manifest,
         )
         self.assertEqual(res_cal_sealed["verdict_status"], "pass")
         self.assertTrue(res_cal_sealed["passed"])
@@ -386,6 +397,209 @@ class TestM15TargetsAndSpecialization(unittest.TestCase):
             expl_doc = json.loads(p_expl.stdout)["artifacts"][0]
             self.assertFalse(expl_doc["qualifying"])
             self.assertFalse(expl_doc["promotion_eligible"])
+
+    def test_f1_frozen_population_digest_cannot_be_overridden_by_cli_or_caller(self) -> None:
+        """F1 regression: explicit expected_population_digest & legacy expected_case_ids cannot override a frozen binding pin."""
+        import subprocess
+
+        base_sha = "1" * 96
+        adapter_sha = "2" * 96
+        pop_cases = [
+            {"case_id": "c1", "source_family_id": "fam-a", "case_kind": "ordinary", "required_control": False},
+            {"case_id": "c2", "source_family_id": "fam-b", "case_kind": "ordinary", "required_control": False},
+            {"case_id": "m1", "source_family_id": "fam-c", "case_kind": "mutation", "required_control": False},
+            {"case_id": "g1", "source_family_id": "general_control", "case_kind": "general", "required_control": True},
+        ]
+        orig_manifest = build_evaluation_population_manifest(
+            dataset_id="neutral-f1-pop",
+            dataset_revision="v1",
+            cases=pop_cases,
+            source_manifest_digest="e" * 96,
+            frozen_before_execution=True,
+        )
+        orig_digest = orig_manifest["population_digest"]
+
+        # Internally consistent replacement manifest dropping one ordinary case
+        repl_manifest = build_evaluation_population_manifest(
+            dataset_id="neutral-f1-pop",
+            dataset_revision="v1",
+            cases=pop_cases[1:],
+            source_manifest_digest="e" * 96,
+            frozen_before_execution=True,
+        )
+        repl_digest = repl_manifest["population_digest"]
+        self.assertNotEqual(orig_digest, repl_digest)
+
+        pinned_binding = {
+            "schema_version": "scout.target-binding/v1",
+            "target_id": "neutral-f1-cal-binding",
+            "target_kind": "model_specialization",
+            "spec": {
+                "base_model_digest": base_sha,
+                "adapter_digest": adapter_sha,
+                "serving_scale": 1.0,
+                "runtime": "local-runtime",
+                "tokenizer_digest": "3" * 64,
+                "routing_policy": "explicit",
+                "calibration_only_non_promotable": True,
+                "expected_population_digest": orig_digest,
+            },
+        }
+        unpinned_binding = json.loads(json.dumps(pinned_binding))
+        del unpinned_binding["spec"]["expected_population_digest"]
+
+        orig_obs = [
+            {"case_id": c["case_id"], "source_family_id": c["source_family_id"], "case_kind": c["case_kind"],
+             "base_passed": (c["case_kind"] == "general"), "specialized_passed": True,
+             "execution_path": "model_invoked", "observed_served_base_digest": base_sha,
+             "observed_served_adapter_digest": adapter_sha}
+            for c in pop_cases
+        ]
+        trunc_obs = orig_obs[1:]
+
+        lfd_bin = os.path.join(HUB_ROOT, "bin", "lfd")
+        with tempfile.TemporaryDirectory(prefix="scout-f1-pop-") as tmp:
+            b_pin_p = os.path.join(tmp, "b_pin.json")
+            b_unpin_p = os.path.join(tmp, "b_unpin.json")
+            o_orig_p = os.path.join(tmp, "o_orig.json")
+            o_reord_p = os.path.join(tmp, "o_reord.json")
+            o_trunc_p = os.path.join(tmp, "o_trunc.json")
+            m_orig_p = os.path.join(tmp, "m_orig.json")
+            m_repl_p = os.path.join(tmp, "m_repl.json")
+            for p, d in (
+                (b_pin_p, pinned_binding),
+                (b_unpin_p, unpinned_binding),
+                (o_orig_p, {"observations": orig_obs}),
+                (o_reord_p, {"observations": list(reversed(orig_obs))}),
+                (o_trunc_p, {"observations": trunc_obs}),
+                (m_orig_p, orig_manifest),
+                (m_repl_p, repl_manifest),
+            ):
+                with open(p, "w", encoding="utf-8") as fh:
+                    json.dump(d, fh)
+
+            def _cli(*extra: str) -> tuple[int, dict]:
+                proc = subprocess.run([lfd_bin, "bench", "eval-target", "--json", *extra], capture_output=True, text=True)
+                art = json.loads(proc.stdout)["artifacts"][0]
+                return proc.returncode, art
+
+            # 1. Original population, original manifest, matching pins -> valid non-promotable calibration
+            r1 = evaluate_specialization_observations(
+                target_binding=pinned_binding, observations=orig_obs,
+                population_manifest=orig_manifest, expected_population_digest=orig_digest,
+                dataset_class="sealed_confirmation", consumer_promotion_policy_allows=True,
+            )
+            self.assertEqual(r1["verdict_status"], "pass")
+            self.assertTrue(r1["qualifying"])
+            self.assertFalse(r1["promotion_eligible"])
+            rc1, c1 = _cli("--binding", b_pin_p, "--observations", o_orig_p, "--population-manifest", m_orig_p, "--expected-population-digest", orig_digest)
+            self.assertEqual(rc1, 0)
+            self.assertEqual(c1["verdict_status"], "pass")
+            self.assertTrue(c1["qualifying"])
+            self.assertFalse(c1["promotion_eligible"])
+
+            # 2. Same complete population reordered -> same outcome
+            r2 = evaluate_specialization_observations(
+                target_binding=pinned_binding, observations=list(reversed(orig_obs)),
+                population_manifest=orig_manifest, expected_population_digest=orig_digest,
+            )
+            self.assertEqual(r2["verdict_status"], "pass")
+            self.assertTrue(r2["qualifying"])
+            self.assertFalse(r2["promotion_eligible"])
+            rc2, c2 = _cli("--binding", b_pin_p, "--observations", o_reord_p, "--population-manifest", m_orig_p, "--expected-population-digest", orig_digest)
+            self.assertEqual(rc2, 0)
+            self.assertEqual(c2["verdict_status"], "pass")
+
+            # 3. Truncated observations with original manifest -> invalid_evidence, exit 4
+            r3 = evaluate_specialization_observations(
+                target_binding=pinned_binding, observations=trunc_obs, population_manifest=orig_manifest,
+            )
+            self.assertEqual(r3["verdict_status"], "invalid_evidence")
+            self.assertFalse(r3["qualifying"])
+            self.assertFalse(r3["promotion_eligible"])
+            rc3, c3 = _cli("--binding", b_pin_p, "--observations", o_trunc_p, "--population-manifest", m_orig_p)
+            self.assertEqual(rc3, 4)
+            self.assertEqual(c3["verdict_status"], "invalid_evidence")
+
+            # 4. Truncated observations + replacement manifest, no override -> invalid_evidence, exit 4
+            r4 = evaluate_specialization_observations(
+                target_binding=pinned_binding, observations=trunc_obs, population_manifest=repl_manifest,
+            )
+            self.assertEqual(r4["verdict_status"], "invalid_evidence")
+            self.assertFalse(r4["qualifying"])
+            self.assertFalse(r4["promotion_eligible"])
+            rc4, c4 = _cli("--binding", b_pin_p, "--observations", o_trunc_p, "--population-manifest", m_repl_p)
+            self.assertEqual(rc4, 4)
+            self.assertEqual(c4["verdict_status"], "invalid_evidence")
+
+            # 5. Truncated observations + replacement manifest + matching replacement CLI digest vs unchanged binding -> MUST FAIL!
+            r5 = evaluate_specialization_observations(
+                target_binding=pinned_binding, observations=trunc_obs,
+                population_manifest=repl_manifest, expected_population_digest=repl_digest,
+            )
+            self.assertEqual(r5["verdict_status"], "invalid_evidence")
+            self.assertFalse(r5["qualifying"])
+            self.assertFalse(r5["promotion_eligible"])
+            self.assertTrue(any("population_digest_pin_conflict" in r for r in r5["invalid_reasons"]))
+            self.assertTrue(any("binding_population_manifest_digest_mismatch" in r for r in r5["invalid_reasons"]))
+            rc5, c5 = _cli("--binding", b_pin_p, "--observations", o_trunc_p, "--population-manifest", m_repl_p, "--expected-population-digest", repl_digest)
+            self.assertEqual(rc5, 4)
+            self.assertEqual(c5["verdict_status"], "invalid_evidence")
+            self.assertFalse(c5["qualifying"])
+            self.assertFalse(c5["promotion_eligible"])
+
+            # 6. Original manifest + binding + conflicting explicit digest -> invalid_evidence, exit 4
+            r6 = evaluate_specialization_observations(
+                target_binding=pinned_binding, observations=orig_obs,
+                population_manifest=orig_manifest, expected_population_digest=repl_digest,
+            )
+            self.assertEqual(r6["verdict_status"], "invalid_evidence")
+            self.assertFalse(r6["qualifying"])
+            self.assertFalse(r6["promotion_eligible"])
+            self.assertTrue(any("population_digest_pin_conflict" in r for r in r6["invalid_reasons"]))
+            self.assertTrue(any("explicit_population_manifest_digest_mismatch" in r for r in r6["invalid_reasons"]))
+            rc6, c6 = _cli("--binding", b_pin_p, "--observations", o_orig_p, "--population-manifest", m_orig_p, "--expected-population-digest", repl_digest)
+            self.assertEqual(rc6, 4)
+            self.assertEqual(c6["verdict_status"], "invalid_evidence")
+
+            # 7. Required manifest missing, even with caller-supplied expected_case_ids -> cannot qualify (invalid_evidence, exit 4)
+            r7 = evaluate_specialization_observations(
+                target_binding=pinned_binding, observations=orig_obs,
+                expected_case_ids=[c["case_id"] for c in pop_cases],
+            )
+            self.assertEqual(r7["verdict_status"], "invalid_evidence")
+            self.assertFalse(r7["qualifying"])
+            self.assertFalse(r7["promotion_eligible"])
+            self.assertIn("missing_authoritative_population_manifest", r7["invalid_reasons"])
+            rc7, c7 = _cli("--binding", b_pin_p, "--observations", o_orig_p)
+            self.assertEqual(rc7, 4)
+            self.assertEqual(c7["verdict_status"], "invalid_evidence")
+            self.assertFalse(c7["qualifying"])
+            self.assertFalse(c7["promotion_eligible"])
+
+            # 7b. Legacy expected_case_ids on unpinned development binding still CANNOT qualify
+            r7_legacy = evaluate_specialization_observations(
+                target_binding=unpinned_binding, observations=orig_obs,
+                dataset_class="development",
+                expected_case_ids=[c["case_id"] for c in pop_cases],
+            )
+            self.assertFalse(r7_legacy["qualifying"])
+            self.assertFalse(r7_legacy["promotion_eligible"])
+
+            # 8. External-pin workflow when binding has NO digest pin -> preserved
+            rc8_ok, c8_ok = _cli("--binding", b_unpin_p, "--observations", o_orig_p, "--population-manifest", m_orig_p, "--expected-population-digest", orig_digest)
+            self.assertEqual(rc8_ok, 0)
+            self.assertEqual(c8_ok["verdict_status"], "pass")
+            self.assertTrue(c8_ok["qualifying"])
+            rc8_bad, c8_bad = _cli("--binding", b_unpin_p, "--observations", o_orig_p, "--population-manifest", m_orig_p, "--expected-population-digest", repl_digest)
+            self.assertEqual(rc8_bad, 4)
+            self.assertEqual(c8_bad["verdict_status"], "invalid_evidence")
+
+            # 9. Conflicting pin cannot be silently downgraded to exploratory mode
+            rc9, c9 = _cli("--binding", b_pin_p, "--observations", o_trunc_p, "--population-manifest", m_repl_p, "--expected-population-digest", repl_digest, "--exploratory-unqualified")
+            self.assertEqual(rc9, 4)
+            self.assertEqual(c9["verdict_status"], "invalid_evidence")
+            self.assertFalse(c9["qualifying"])
 
 
 class TestM15EconomicsAndEvidenceRefs(unittest.TestCase):

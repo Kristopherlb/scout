@@ -709,12 +709,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 obs_doc = load_data_file(args.observations)
                 obs_rows = obs_doc["observations"] if isinstance(obs_doc, dict) and "observations" in obs_doc else obs_doc
                 pop_doc = load_data_file(args.population_manifest) if args.population_manifest else None
-                if pop_doc is None and not args.exploratory_unqualified:
-                    # Qualifying CLI evaluation REQUIRES an authoritative population manifest!
-                    if not binding["spec"].get("expected_population_digest"):
-                        binding = dict(binding)
-                        binding["spec"] = dict(binding["spec"])
-                        binding["spec"]["expected_population_digest"] = "authoritative_manifest_required_by_cli"
                 res = evaluate_specialization_observations(
                     target_binding=binding,
                     observations=obs_rows,
@@ -722,6 +716,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     population_manifest=pop_doc,
                     expected_population_digest=args.expected_population_digest,
                     exploratory_unqualified=bool(args.exploratory_unqualified),
+                    require_population_manifest=not bool(args.exploratory_unqualified),
                 )
                 code = EXIT_SUCCESS if res["passed"] else (EXIT_INFRASTRUCTURE if res["verdict_status"] == "invalid_evidence" else EXIT_FAILURE)
                 text = (

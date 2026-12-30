@@ -1271,7 +1271,7 @@ with open(lock_path, "a+", encoding="utf-8") as lock_fh:
         if used >= max_calls:
             state["boundary_blocked"] = int(state.get("boundary_blocked", 0)) + 1
             state["status"] = "ceiling_exceeded"
-            tmp = res_path + ".tmp"
+            tmp = f"{res_path}.tmp.{os.getpid()}"
             with open(tmp, "w", encoding="utf-8") as out:
                 json.dump(state, out, indent=2, sort_keys=True)
                 out.flush()
@@ -1280,7 +1280,7 @@ with open(lock_path, "a+", encoding="utf-8") as lock_fh:
             sys.stderr.write(f"SCOUT_CALL_CEILING_EXCEEDED: committed={used} >= max_calls={max_calls}\\n")
             sys.exit(97)
         state["boundary_dispatches"] = int(state.get("boundary_dispatches", 0)) + 1
-        tmp = res_path + ".tmp"
+        tmp = f"{res_path}.tmp.{os.getpid()}"
         with open(tmp, "w", encoding="utf-8") as out:
             json.dump(state, out, indent=2, sort_keys=True)
             out.flush()
@@ -1839,6 +1839,8 @@ def run_skill2env_provider(
     guarded_binary_name: str = "codex",
     guarded_binary_path: str | None = None,
     guarded_docker_path: str | None = None,
+    host_path: str | None = None,
+    summary_contract: str = "nvidia_v3",
 ) -> dict[str, Any]:
     """Route 3 (R2 / Slice B): Out-of-process wrapper for pinned `NVlabs/Skill2Env`.
 
@@ -1898,7 +1900,9 @@ def run_skill2env_provider(
     if cmd_prefix and not provenance["verified"]:
         missing_prereqs.append(f"unverified_skill2env_executable_provenance ({provenance['detail']})")
 
-    base_path = os.environ.get("PATH", "/usr/bin:/bin")
+    base_path = os.environ.get("PATH", "/usr/bin:/bin") if host_path is None else str(host_path)
+    if summary_contract not in ("nvidia_v3", "legacy"):
+        missing_prereqs.append(f"unsupported_summary_contract:{summary_contract}")
     real_docker_bin = (
         os.path.realpath(guarded_docker_path)
         if guarded_docker_path and os.path.isfile(guarded_docker_path)
@@ -2269,40 +2273,42 @@ def run_skill2env_provider(
 
     summary_doc, summary_parse_error = _extract_summary_doc(stdout_text, run_state)
 
-    # Support pinned NVIDIA Skill2Env batch.py v3.0 schema (where terminal_records is an int!) AND legacy fields
+    def _as_nonneg_int(val: Any) -> int | None:
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            return int(val)
+        return None
+
+    # Parse accounting fields without masking missing/wrong types during validation
     raw_gen_inv = summary_doc.get("generator_invocations")
-    nvidia_gen_invocations = (
-        int(raw_gen_inv) if isinstance(raw_gen_inv, int) and not isinstance(raw_gen_inv, bool) and raw_gen_inv >= 0 else 0
-    )
+    parsed_gen_inv = _as_nonneg_int(raw_gen_inv)
+    nvidia_gen_invocations = parsed_gen_inv if parsed_gen_inv is not None else 0
     raw_attempts = summary_doc.get("attempts")
+    parsed_attempts_int = _as_nonneg_int(raw_attempts)
     if isinstance(raw_attempts, list):
         nvidia_attempts_count = len(raw_attempts)
-    elif isinstance(raw_attempts, int) and not isinstance(raw_attempts, bool) and raw_attempts >= 0:
-        nvidia_attempts_count = int(raw_attempts)
+    elif parsed_attempts_int is not None:
+        nvidia_attempts_count = parsed_attempts_int
     else:
         nvidia_attempts_count = 0
 
     raw_term = summary_doc.get("terminal_records")
-    if isinstance(raw_term, int) and not isinstance(raw_term, bool) and raw_term >= 0:
-        terminal_records_count = int(raw_term)
+    parsed_term = _as_nonneg_int(raw_term)
+    if parsed_term is not None:
+        terminal_records_count = parsed_term
     elif isinstance(raw_term, list):
         terminal_records_count = len(raw_term)
     else:
         terminal_records_count = 0
 
     raw_req_skills = summary_doc.get("requested_skills")
-    requested_skills_count = (
-        int(raw_req_skills)
-        if isinstance(raw_req_skills, int) and not isinstance(raw_req_skills, bool) and raw_req_skills >= 0
-        else None
-    )
+    requested_skills_count = _as_nonneg_int(raw_req_skills)
 
-    raw_pc = summary_doc.get("planner_calls", 0)
-    raw_cc = summary_doc.get("creator_calls", 0)
-    raw_rt = summary_doc.get("retries", 0)
-    planner_calls = int(raw_pc) if isinstance(raw_pc, int) and not isinstance(raw_pc, bool) else 0
-    creator_calls = int(raw_cc) if isinstance(raw_cc, int) and not isinstance(raw_cc, bool) else 0
-    retries = int(raw_rt) if isinstance(raw_rt, int) and not isinstance(raw_rt, bool) else 0
+    parsed_pc = _as_nonneg_int(summary_doc.get("planner_calls", 0))
+    parsed_cc = _as_nonneg_int(summary_doc.get("creator_calls", 0))
+    parsed_rt = _as_nonneg_int(summary_doc.get("retries", 0))
+    planner_calls = parsed_pc if parsed_pc is not None else 0
+    creator_calls = parsed_cc if parsed_cc is not None else 0
+    retries = parsed_rt if parsed_rt is not None else 0
     legacy_calls = planner_calls + creator_calls + retries
 
     has_summary_accounting = any(
@@ -2311,13 +2317,22 @@ def run_skill2env_provider(
     total_calls = max(boundary_dispatches + uncertain_dispatches, nvidia_gen_invocations, nvidia_attempts_count, legacy_calls)
 
     raw_retained = summary_doc.get("retained_tasks")
+    parsed_retained = _as_nonneg_int(raw_retained)
     retained_tasks_count = (
-        len(raw_retained) if isinstance(raw_retained, list) else (int(raw_retained) if isinstance(raw_retained, int) and not isinstance(raw_retained, bool) else 0)
+        len(raw_retained) if isinstance(raw_retained, list) else (parsed_retained if parsed_retained is not None else 0)
     )
     reported_cost = summary_doc.get("cost_usd")
     rejected_tasks = list(summary_doc.get("rejected_tasks") or ())
     acceptance_gate = summary_doc.get("acceptance_gate")
-    acceptance_gate_failed = bool(isinstance(acceptance_gate, dict) and acceptance_gate.get("passed") is False)
+
+    # Always quarantine any discovered Harbor task directories statically (NEVER execute them!),
+    # even if the run is rejected or exceeds a ceiling, so diagnostic & artifact evidence is preserved safely.
+    quarantined_imports: list[dict[str, Any]] = []
+    for safe_slug, cand_dir in _discover_generated_harbor_tasks(raw_out):
+        q_dest = os.path.join(quarantine_root, safe_slug)
+        imp = import_harbor_package(cand_dir, quarantine_out_dir=q_dest)
+        quarantined_imports.append(imp)
+    disk_task_count = len(quarantined_imports)
 
     ceiling_violations: list[str] = []
     if timed_out:
@@ -2338,28 +2353,101 @@ def run_skill2env_provider(
         ceiling_violations.append(f"budget_ceiling_exceeded:{reported_cost}>{budget_usd}")
 
     failure_reasons: list[str] = []
-    if summary_parse_error:
-        failure_reasons.append(summary_parse_error)
-    if acceptance_gate_failed:
-        failure_reasons.append("acceptance_gate_failed")
     if proc_rc != 0:
         failure_reasons.append(f"provider_nonzero_exit:{proc_rc}")
+    if summary_parse_error:
+        failure_reasons.append(summary_parse_error)
 
-    # Quarantine every generated Harbor task directory recursively (handles both flat and nested <skill>/<task> layouts!)
-    quarantined_imports: list[dict[str, Any]] = []
-    if proc_rc == 0 and not ceiling_violations and not acceptance_gate_failed and not summary_parse_error:
-        for safe_slug, cand_dir in _discover_generated_harbor_tasks(raw_out):
-            q_dest = os.path.join(quarantine_root, safe_slug)
-            imp = import_harbor_package(cand_dir, quarantine_out_dir=q_dest)
-            quarantined_imports.append(imp)
+    if not summary_parse_error:
+        if summary_contract == "nvidia_v3":
+            # Strict pinned NVlabs/Skill2Env@8cef4aee batch.py / pipeline.py v3.0 contract validation
+            sv = summary_doc.get("schema_version")
+            if sv != "3.0":
+                failure_reasons.append(f"v3_invalid_schema_version:{sv!r}")
+            if requested_skills_count is None or requested_skills_count < 1:
+                failure_reasons.append("v3_missing_or_invalid_field:requested_skills")
+            if parsed_term is None:
+                failure_reasons.append("v3_missing_or_invalid_field:terminal_records")
+            raw_sc = summary_doc.get("status_counts")
+            sc_ints: dict[str, int] | None = None
+            if isinstance(raw_sc, dict):
+                tmp_sc: dict[str, int] = {}
+                sc_ok = True
+                for k, v in raw_sc.items():
+                    pv = _as_nonneg_int(v)
+                    if not isinstance(k, str) or pv is None:
+                        sc_ok = False
+                        break
+                    tmp_sc[k] = pv
+                if sc_ok:
+                    sc_ints = tmp_sc
+            if sc_ints is None:
+                failure_reasons.append("v3_missing_or_invalid_field:status_counts")
+            if parsed_retained is None:
+                failure_reasons.append("v3_missing_or_invalid_field:retained_tasks")
+            if parsed_gen_inv is None:
+                failure_reasons.append("v3_missing_or_invalid_field:generator_invocations")
+            attempts_valid = isinstance(raw_attempts, list) and all(isinstance(a, dict) for a in raw_attempts)
+            if not attempts_valid:
+                failure_reasons.append("v3_missing_or_invalid_field:attempts")
+            gate_valid = (
+                isinstance(acceptance_gate, dict)
+                and isinstance(acceptance_gate.get("passed"), bool)
+                and isinstance(acceptance_gate.get("all_retained_tasks_host_accepted"), bool)
+                and isinstance(acceptance_gate.get("no_generation_failures"), bool)
+            )
+            if not gate_valid:
+                if isinstance(acceptance_gate, dict) and acceptance_gate.get("passed") is False:
+                    failure_reasons.append("acceptance_gate_failed")
+                else:
+                    failure_reasons.append("v3_missing_or_invalid_field:acceptance_gate")
+            else:
+                assert isinstance(acceptance_gate, dict)
+                if acceptance_gate["passed"] is not True:
+                    failure_reasons.append("acceptance_gate_failed")
+                if acceptance_gate["all_retained_tasks_host_accepted"] is not True:
+                    failure_reasons.append("acceptance_gate_host_acceptance_false")
+                if acceptance_gate["no_generation_failures"] is not True:
+                    failure_reasons.append("acceptance_gate_generation_failures_present")
+
+            # Cross-field consistency & inventory checks (respecting skills vs tasks vs invocations)
+            if requested_skills_count is not None and requested_skills_count >= 1 and parsed_term is not None:
+                if parsed_term < requested_skills_count:
+                    failure_reasons.append(f"v3_terminal_records_insufficient:{parsed_term}<{requested_skills_count}")
+            if sc_ints is not None and parsed_term is not None:
+                sc_sum = sum(sc_ints.values())
+                if sc_sum != parsed_term:
+                    failure_reasons.append(f"v3_status_counts_mismatch_terminal_records:{sc_sum}!={parsed_term}")
+            if parsed_retained is not None:
+                if parsed_retained <= 0:
+                    failure_reasons.append("v3_no_retained_tasks")
+                if parsed_retained != disk_task_count:
+                    failure_reasons.append(
+                        f"v3_retained_tasks_inventory_mismatch:summary={parsed_retained}!=disk={disk_task_count}"
+                    )
+                if attempts_valid:
+                    assert isinstance(raw_attempts, list)
+                    att_retained = sum(1 for a in raw_attempts if a.get("status") == "retained")
+                    att_failed = sum(1 for a in raw_attempts if a.get("status") in ("failed", "infra_failed"))
+                    if att_retained != parsed_retained:
+                        failure_reasons.append(f"v3_attempts_retained_mismatch:attempts={att_retained}!=retained_tasks={parsed_retained}")
+                    if att_failed > 0:
+                        failure_reasons.append(f"v3_failed_attempts_present:{att_failed}")
+                if parsed_gen_inv is not None and parsed_gen_inv < parsed_retained:
+                    failure_reasons.append(f"v3_invocations_insufficient:{parsed_gen_inv}<{parsed_retained}")
+        else:
+            # Explicit documented legacy summary mode (`planner_calls`/`creator_calls`/`retries`)
+            if isinstance(acceptance_gate, dict) and acceptance_gate.get("passed") is False:
+                failure_reasons.append("acceptance_gate_failed")
+            if disk_task_count <= 0:
+                failure_reasons.append("legacy_no_generated_tasks")
 
     status = (
         "completed"
         if (
             proc_rc == 0
             and not ceiling_violations
-            and not acceptance_gate_failed
-            and not summary_parse_error
+            and not failure_reasons
             and quarantined_imports
         )
         else ("ceiling_exceeded" if ceiling_violations else "failed")

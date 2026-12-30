@@ -1,0 +1,64 @@
+{
+  "positive_single_skill_summary": {
+    "acceptance_gate": {
+      "all_retained_tasks_host_accepted": true,
+      "no_generation_failures": true,
+      "passed": true
+    },
+    "attempts": [
+      {
+        "digest": "0000000000000000000000000000000000000000000000000000000000000000",
+        "path": "/synthetic/out/sample-skill/task_01",
+        "reason": null,
+        "reason_code": null,
+        "status": "retained",
+        "task_name": "task_01",
+        "variant": 0
+      }
+    ],
+    "generator_invocations": 1,
+    "requested_skills": 1,
+    "retained_tasks": 1,
+    "schema_version": "3.0",
+    "status_counts": {
+      "retained": 1
+    },
+    "terminal_records": 1
+  },
+  "positive_summary_sha256": "2ab656206d5af03ce164c1834de6a01325006858b050afbe3f0c8c41f01a64d7",
+  "producer": {
+    "generator_functions": [
+      "skill2env.pipeline.summarize_records",
+      "skill2env.batch._aggregate_summaries"
+    ],
+    "license": "Apache-2.0",
+    "pinned_revision": "8cef4aeeb1e859a9ea9b8963e13af981672724fe",
+    "repo": "https://github.com/NVlabs/Skill2Env"
+  },
+  "rejected_batch_summary": {
+    "acceptance_gate": {
+      "all_retained_tasks_host_accepted": false,
+      "no_generation_failures": false,
+      "passed": false
+    },
+    "attempts": [
+      {
+        "digest": null,
+        "path": null,
+        "reason": "synthetic check failed",
+        "reason_code": "validation_failed",
+        "status": "failed",
+        "task_name": "task_01",
+        "variant": 0
+      }
+    ],
+    "generator_invocations": 1,
+    "requested_skills": 1,
+    "retained_tasks": 0,
+    "schema_version": "3.0",
+    "status_counts": {
+      "failed": 1
+    },
+    "terminal_records": 1
+  }
+}

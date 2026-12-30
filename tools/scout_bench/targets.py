@@ -265,6 +265,7 @@ def evaluate_specialization_observations(
     population_manifest: Mapping[str, Any] | None = None,
     expected_population_digest: str | None = None,
     exploratory_unqualified: bool = False,
+    require_population_manifest: bool = False,
 ) -> dict[str, Any]:
     """R7 / G7 / F01: Evaluate matched base-only vs specialized observations fail-closed.
 
@@ -395,13 +396,37 @@ def evaluate_specialization_observations(
             continue
         confirmed_rows.append(row)
 
-    # M15-R04: Authoritative immutable dataset population membership check
+    # M15-R04 / F1: Authoritative immutable dataset population membership check
+    # Require agreement among EVERY supplied authoritative digest (binding pin,
+    # explicit caller pin, and independently recomputed manifest digest). A caller
+    # may add an extra constraint, but NEVER override a frozen binding pin.
     confirmed_ids = {str(r.get("case_id") or "").strip() for r in confirmed_rows}
-    req_pop_digest = (
+    binding_pop_digest = (
+        str(spec.get("expected_population_digest")).strip()
+        if spec.get("expected_population_digest")
+        else None
+    )
+    explicit_pop_digest = (
         str(expected_population_digest).strip()
         if expected_population_digest
-        else (str(spec.get("expected_population_digest")).strip() if spec.get("expected_population_digest") else None)
+        else None
     )
+    req_pop_digest = binding_pop_digest or explicit_pop_digest
+    pin_conflict = bool(
+        binding_pop_digest and explicit_pop_digest and binding_pop_digest != explicit_pop_digest
+    )
+    if pin_conflict:
+        assert binding_pop_digest is not None and explicit_pop_digest is not None
+        invalid_reasons.append(
+            f"population_digest_pin_conflict:binding={binding_pop_digest[:12]}!=explicit={explicit_pop_digest[:12]}"
+        )
+    manifest_required = bool(
+        require_population_manifest
+        or binding_pop_digest
+        or explicit_pop_digest
+        or dataset_class in ("blind_validation", "sealed_confirmation")
+    )
+
     pop_manifest_verified = False
     pop_digest_used: str | None = None
     pop_expected_count: int | None = None
@@ -416,9 +441,17 @@ def evaluate_specialization_observations(
             vpop = validate_evaluation_population_manifest(population_manifest)
             pop_digest_used = vpop["population_digest"]
             pop_expected_count = int(vpop["case_count"])
-            if req_pop_digest and pop_digest_used != req_pop_digest:
-                invalid_reasons.append(f"population_manifest_digest_mismatch:{pop_digest_used[:12]}!={req_pop_digest[:12]}")
-            else:
+            binding_match = (not binding_pop_digest) or (pop_digest_used == binding_pop_digest)
+            explicit_match = (not explicit_pop_digest) or (pop_digest_used == explicit_pop_digest)
+            if binding_pop_digest and not binding_match:
+                invalid_reasons.append(
+                    f"binding_population_manifest_digest_mismatch:{pop_digest_used[:12]}!={binding_pop_digest[:12]}"
+                )
+            if explicit_pop_digest and not explicit_match:
+                invalid_reasons.append(
+                    f"explicit_population_manifest_digest_mismatch:{pop_digest_used[:12]}!={explicit_pop_digest[:12]}"
+                )
+            if not pin_conflict and binding_match and explicit_match:
                 pop_manifest_verified = True
             pop_case_map: dict[str, dict[str, Any]] = vpop["case_map"]
             exp_set = set(pop_case_map.keys())
@@ -450,19 +483,19 @@ def evaluate_specialization_observations(
                 invalid_reasons.append(f"dataset_membership_missing_required_control:{len(pop_missing_controls)}")
         except BenchError as exc:
             invalid_reasons.append(f"invalid_population_manifest:{exc.code}")
-    elif expected_case_ids is not None:
-        exp_set = {str(c).strip() for c in expected_case_ids if str(c).strip()}
-        pop_expected_count = len(exp_set)
-        pop_missing_cases = sorted(exp_set - seen_case_ids)
-        pop_extra_cases = sorted(seen_case_ids - exp_set)
-        if pop_missing_cases:
-            invalid_reasons.append(f"dataset_membership_missing_cases:{len(pop_missing_cases)}")
-        if pop_extra_cases:
-            invalid_reasons.append(f"dataset_membership_unexpected_cases:{len(pop_extra_cases)}")
-    elif req_pop_digest and not exploratory_unqualified:
-        invalid_reasons.append("missing_authoritative_population_manifest")
-    elif dataset_class in ("blind_validation", "sealed_confirmation") and not exploratory_unqualified:
-        invalid_reasons.append("missing_authoritative_population_manifest")
+    else:
+        if expected_case_ids is not None:
+            exp_set = {str(c).strip() for c in expected_case_ids if str(c).strip()}
+            pop_expected_count = len(exp_set)
+            pop_missing_cases = sorted(exp_set - seen_case_ids)
+            pop_extra_cases = sorted(seen_case_ids - exp_set)
+            if pop_missing_cases:
+                invalid_reasons.append(f"dataset_membership_missing_cases:{len(pop_missing_cases)}")
+            if pop_extra_cases:
+                invalid_reasons.append(f"dataset_membership_unexpected_cases:{len(pop_extra_cases)}")
+        # Legacy expected_case_ids NEVER sidesteps a required population digest or manifest!
+        if manifest_required and not exploratory_unqualified:
+            invalid_reasons.append("missing_authoritative_population_manifest")
 
     if duplicate_case_ids:
         invalid_reasons.append(f"duplicate_case_ids:{len(duplicate_case_ids)}")
@@ -553,11 +586,12 @@ def evaluate_specialization_observations(
         passed = True
         eval_valid = True
 
-    # Monotonic promotion gate: calibration-only bindings, exploratory runs, non-sealed datasets, or invalid evidence NEVER promote!
+    # Monotonic promotion gate: calibration-only bindings, exploratory runs, missing authoritative manifests,
+    # non-sealed datasets, or invalid evidence NEVER qualify/promote!
     qualifying = bool(
         eval_valid
         and not exploratory_unqualified
-        and (pop_manifest_verified or (population_manifest is None and req_pop_digest is None and expected_case_ids is not None))
+        and pop_manifest_verified
     )
     promotion_eligible = bool(
         eval_valid
@@ -588,6 +622,8 @@ def evaluate_specialization_observations(
         "blockers": all_blockers,
         "population_membership": {
             "authoritative_manifest_verified": pop_manifest_verified,
+            "binding_population_digest": binding_pop_digest,
+            "explicit_population_digest": explicit_pop_digest,
             "expected_population_digest": req_pop_digest,
             "observed_population_digest": pop_digest_used,
             "expected_case_count": pop_expected_count,
