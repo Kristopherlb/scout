@@ -835,6 +835,101 @@ class TestF06RealHarnessAdapterAndSmokeContract(unittest.TestCase):
         doc = json.loads(proc.stdout)
         self.assertEqual(doc["status"], "blocked")
 
+    def test_f06_per_attempt_codex_home_seeds_only_auth_and_cleans_up(self):
+        with tempfile.TemporaryDirectory(prefix="scout-f06-ch-") as tmp:
+            src_ch = os.path.join(tmp, "bench-auth")
+            os.makedirs(src_ch, mode=0o700)
+            with open(os.path.join(src_ch, "auth.json"), "w", encoding="utf-8") as f:
+                json.dump({"mode": "synthetic-test"}, f)
+            with open(os.path.join(src_ch, "history.jsonl"), "w", encoding="utf-8") as f:
+                f.write("should-not-copy\n")
+
+            probe_py = os.path.join(tmp, "probe.py")
+            with open(probe_py, "w", encoding="utf-8") as f:
+                f.write(
+                    "import json, os, sys\n"
+                    "stdin_eof = (sys.stdin.read() == '')\n"
+                    "ch = os.environ.get('CODEX_HOME', '')\n"
+                    "print(json.dumps({\n"
+                    "  'codex_home': ch,\n"
+                    "  'stdin_eof': stdin_eof,\n"
+                    "  'has_auth': os.path.isfile(os.path.join(ch, 'auth.json')),\n"
+                    "  'has_history': os.path.isfile(os.path.join(ch, 'history.jsonl')),\n"
+                    "}))\n"
+                )
+
+            old_ch = os.environ.get("CODEX_HOME")
+            os.environ["CODEX_HOME"] = src_ch
+            try:
+                # 1. With CODEX_HOME allowlisted: isolated dir gets ONLY auth.json, then wipes it
+                sub1 = os.path.join(tmp, "allow")
+                ws, ah, at, ac, td = [os.path.join(sub1, d) for d in ("ws", "home", "tmp", "cache", "tel")]
+                for d in (ws, ah, at, ac, td):
+                    os.makedirs(d, mode=0o700)
+                res1 = run_attempt_executor(
+                    arm_config={
+                        "name": "codex-allow",
+                        "env_allowlist": ["CODEX_HOME"],
+                        "executor": {
+                            "kind": "cli_harness",
+                            "command": [sys.executable, probe_py],
+                            "codex_home_mode": "per_attempt",
+                        },
+                    },
+                    attempt_id="att-allow",
+                    case_id="c1",
+                    suite_dir=ws,
+                    workspace_dir=ws,
+                    attempt_home=ah,
+                    attempt_tmp=at,
+                    attempt_cache=ac,
+                    private_paths=[os.path.join(tmp, "private")],
+                    budget_seconds=10.0,
+                    telemetry_dir=td,
+                )
+                self.assertEqual(res1["status"], "completed")
+                seen1 = _read_json(os.path.join(td, "att-allow.stdout.log"))
+                self.assertEqual(seen1["codex_home"], os.path.join(ah, "codex-home"))
+                self.assertTrue(seen1["stdin_eof"])
+                self.assertTrue(seen1["has_auth"])
+                self.assertFalse(seen1["has_history"])
+                self.assertFalse(os.path.exists(os.path.join(ah, "codex-home", "auth.json")))
+
+                # 2. Without CODEX_HOME allowlisted: auth.json is NOT copied
+                sub2 = os.path.join(tmp, "deny")
+                ws2, ah2, at2, ac2, td2 = [os.path.join(sub2, d) for d in ("ws", "home", "tmp", "cache", "tel")]
+                for d in (ws2, ah2, at2, ac2, td2):
+                    os.makedirs(d, mode=0o700)
+                res2 = run_attempt_executor(
+                    arm_config={
+                        "name": "codex-deny",
+                        "executor": {
+                            "kind": "cli_harness",
+                            "command": [sys.executable, probe_py],
+                            "codex_home_mode": "per_attempt",
+                        },
+                    },
+                    attempt_id="att-deny",
+                    case_id="c1",
+                    suite_dir=ws2,
+                    workspace_dir=ws2,
+                    attempt_home=ah2,
+                    attempt_tmp=at2,
+                    attempt_cache=ac2,
+                    private_paths=[os.path.join(tmp, "private")],
+                    budget_seconds=10.0,
+                    telemetry_dir=td2,
+                )
+                self.assertEqual(res2["status"], "completed")
+                seen2 = _read_json(os.path.join(td2, "att-deny.stdout.log"))
+                self.assertFalse(seen2["has_auth"])
+                self.assertFalse(seen2["has_history"])
+            finally:
+                if old_ch is None:
+                    os.environ.pop("CODEX_HOME", None)
+                else:
+                    os.environ["CODEX_HOME"] = old_ch
+
 
 if __name__ == "__main__":
     unittest.main()
