@@ -34,3 +34,22 @@ Per `ADR-001` (`SCOUT-M214WVW7QV05`) and `ADR-002` (`SCOUT-M214WWAJCBC5`):
 - All new M1 benchmark modules live under `tools/scout_bench/` plus the command entry point `tools/lfd_bench.py`, routed solely from `bin/lfd`.
 - `tools/scout_bench/` imports Python 3.9+ stdlib only (zero runtime dependencies, preserving `tools/ci_checks.py zero-deps`), imports no `ops/` modules, maintains a strictly acyclic import graph, and never calls `append_log_row` (bench ledgers use per-run `ledger.jsonl`, keeping `targets/*/log.jsonl` exclusively owned by `ops/log_utils.py`).
 - All public files conform to `tools/ci_checks.py public-release` (no private paths, credentials, RFC1918/CGNAT IPs, or `eval`/`holdout` paths outside `targets/_example`).
+
+## 4. M1 Amendment Schema Migrations, Compatibility & Attribution Semantics
+
+### Exported Versioned Schemas (`schemas/bench/v1/`)
+
+- Existing schemas (`suite`, `experiment`, `ledger_attempt`, `report`, `bundle`, `env_request`, `env_plan`, `telemetry_export`) remain backward-compatible under their `v1` contract identifiers; new optional fields (`model_policy`, `provider`, `model_id`, `model_revision`, `require_exact_revision`, `effort`, `transcript_mode`, `arg_templates`, `provenance`, `eligibility`, `model_identity`, `failure_classification`, `trajectory_summary`) default safely on legacy runs without fabricating missing model observations (`observed.model: null`, `confirmation_level: "unconfirmed"`).
+- Two new versioned schemas are exported by `bin/lfd bench schemas --out schemas/bench/v1`:
+  - `provenance.schema.json` (`scout.provenance/v1`) — sanitized per-arm configuration provenance with canonical `semantic_digest`.
+  - `trajectory.schema.json` (`scout.trajectory/v1`) — adapter-neutral normalized execution events.
+
+### Formulas, Denominators & Missing-Data Rules
+
+- **Token normalization:** Inclusive mode computes `uncached_input = input_tokens - cache_read - cache_write` and `visible_output = output_tokens - reasoning_output`, rejecting inconsistent negative residuals as `status: "unavailable"` (`integrity_error: true`) rather than clamping to `0`. Missing optional subfields remain `null`, distinct from explicit `0`.
+- **Multi-turn latency:** Single-turn executions without explicit per-turn timestamps attribute process `[0.0, elapsed_ms]` to that single turn. Multi-turn executions without explicit per-turn timestamps emit an aggregate process span for wall clock (`elapsed_ms`) and leave per-turn leaf spans unmeasured (`start_ms: null, end_ms: null`, `accumulated_ms: null`, `per_turn_timing_status: "unavailable"`). First-token latency is never inferred from buffered post-exit logs.
+- **Denominators & failure separation:** Infrastructure failures (`infra_invalid`, e.g., `harness_stdin_blocked`, `credential_cleanup_failed`, `model_identity_mismatch` under `verified_model`) are excluded from comparative quality denominators and paired quality/latency deltas (`infra_excluded_pairs`), while 100% of their actual tokens, spend, and wall time remain accounted under `all_run_attempt_seconds` and `study_totals.actual_wall_seconds_all_runs`. Plain timeouts remain product failures (`eligible: true`, `failure_classification: "product"`).
+- **Cost separation:** Subscription usage (`subscription_invoiced_usd: unavailable`), invoiced API charges (`known_invoiced_usd`), synthetic fixture costs, and estimated API-equivalent costs (computed only when a matching model and versioned `pricing_snapshot` exist) are never conflated into a single number or treated as `$0`.
+- **Event-time capture vs. retrospective offline replay (`bin/lfd bench replay`):**
+  - Event-time capture records live wall-clock process boundaries, sanitized telemetry logs, provenance manifests, and normalized trajectories during execution.
+  - Retrospective replay reads existing `run-state.json`, `ledger.jsonl`, and sanitized `telemetry/*.log` strictly read-only into a disjoint output directory without modifying source files or invoking harnesses. Replay explicitly documents unavailable event-time signals (e.g., per-event monotonic timestamps, first-useful-action latency, ephemeral native rollouts, and unemitted serving model identity).
