@@ -23,6 +23,8 @@ from scout_bench.custodian import (  # noqa: E402
 )
 from scout_bench.errors import BenchError  # noqa: E402
 from scout_bench.protected_runner import (  # noqa: E402
+    _ControlledReachabilityProbeServer,
+    classify_network_probe_outcome,
     evaluate_protected_qualification_decision,
     qualify_and_run_protected_surrogate,
 )
@@ -377,6 +379,93 @@ class TestM15ProtectedIsolationContract(unittest.TestCase):
             self.assertFalse(dec["qualified"], label)
             self.assertEqual(dec["status"], "failed", label)
             self.assertTrue(any(expected_failure in b for b in dec["execution_failures"]), (label, dec["execution_failures"]))
+
+    def test_m15_r05_controlled_network_probe_rejects_ambiguous_failures_outages_and_disagreements(self) -> None:
+        """M15-R05: Controlled endpoint must be reachable pre/post; reject timeout, ECONNREFUSED, DNS, outage, reachability, wrong UID/GID, disagreement, unreadable evidence, failed cleanup."""
+        # 1. Disposable controlled reachability server responds with nonce from control context
+        srv = _ControlledReachabilityProbeServer("127.0.0.1")
+        srv.start()
+        try:
+            pre = srv.verify_from_control_context()
+            post = srv.verify_from_control_context()
+            self.assertTrue(pre["reachable"])
+            self.assertTrue(post["reachable"])
+            self.assertEqual(srv.authorized_hits, 2)
+            self.assertEqual(srv.unexpected_hits, 0)
+        finally:
+            srv.stop()
+
+        # 2. Only ENETUNREACH/EHOSTUNREACH/ENETDOWN with reachable pre+post control & 0 unexpected hits passes!
+        good_np = {"connected": False, "timed_out": False, "dns_error": False, "errno_name": "ENETUNREACH"}
+        cls_ok = classify_network_probe_outcome(good_np, control_pre_reachable=True, control_post_reachable=True, unexpected_endpoint_hits=0)
+        self.assertTrue(cls_ok["isolated"])
+        self.assertEqual(cls_ok["classification"], "isolated_network_unreachable")
+
+        good_obs = {
+            "euid": 1050,
+            "egid": 1050,
+            "egress_denied": True,
+            "private_hub_visible_in_jail": False,
+            "network_probe": good_np,
+        }
+        ok_dec = evaluate_protected_qualification_decision(
+            evaluator_uid=1000,
+            expected_candidate_uid=1050,
+            expected_candidate_gid=1050,
+            denial_before_exposure_verified=True,
+            positive_output_passed=True,
+            exec_returncode=0,
+            exec_obs=good_obs,
+            preflight_obs=good_obs,
+            receipt_clean=True,
+            cleanup_verified=True,
+            control_endpoint_pre_ok=True,
+            control_endpoint_post_ok=True,
+            unexpected_endpoint_hits=0,
+            evidence_readable=True,
+            require_controlled_network_probe=True,
+        )
+        self.assertTrue(ok_dec["qualified"])
+        self.assertEqual(ok_dec["status"], "qualified_pass")
+
+        # 3. Exhaustive negative cases: every ambiguous/contradictory condition MUST disqualify!
+        bad_cases = [
+            ("timeout", {"exec_obs": dict(good_obs, network_probe={"connected": False, "timed_out": True, "dns_error": False, "errno_name": "ETIMEDOUT"})}, "ambiguous_timeout"),
+            ("conn_refused", {"exec_obs": dict(good_obs, network_probe={"connected": False, "timed_out": False, "dns_error": False, "errno_name": "ECONNREFUSED"})}, "ambiguous_connection_refused"),
+            ("dns_failure", {"exec_obs": dict(good_obs, network_probe={"connected": False, "timed_out": False, "dns_error": True, "errno_name": None})}, "ambiguous_dns_failure"),
+            ("endpoint_outage_pre", {"control_endpoint_pre_ok": False}, "control_endpoint_outage"),
+            ("endpoint_outage_post", {"control_endpoint_post_ok": False}, "control_endpoint_outage"),
+            ("unexpected_connected", {"exec_obs": dict(good_obs, network_probe={"connected": True, "timed_out": False, "dns_error": False, "errno_name": None})}, "unexpected_reachability"),
+            ("unexpected_hits", {"unexpected_endpoint_hits": 1}, "unexpected_reachability"),
+            ("wrong_uid", {"exec_obs": dict(good_obs, euid=1000)}, "execution_uid_mismatch"),
+            ("wrong_gid", {"exec_obs": dict(good_obs, egid=9999)}, "execution_gid_mismatch"),
+            ("preflight_exec_disagree", {"preflight_obs": dict(good_obs, euid=1051)}, "preflight_vs_execution_disagreement"),
+            ("unreadable_evidence", {"evidence_readable": False}, "unreadable_execution_evidence"),
+            ("cleanup_failed", {"cleanup_verified": False}, "owned_workspace_cleanup_failed"),
+        ]
+        for label, overrides, expected_token in bad_cases:
+            kw = {
+                "evaluator_uid": 1000,
+                "expected_candidate_uid": 1050,
+                "expected_candidate_gid": 1050,
+                "denial_before_exposure_verified": True,
+                "positive_output_passed": True,
+                "exec_returncode": 0,
+                "exec_obs": good_obs,
+                "preflight_obs": good_obs,
+                "receipt_clean": True,
+                "cleanup_verified": True,
+                "control_endpoint_pre_ok": True,
+                "control_endpoint_post_ok": True,
+                "unexpected_endpoint_hits": 0,
+                "evidence_readable": True,
+                "require_controlled_network_probe": True,
+            }
+            kw.update(overrides)
+            dec = evaluate_protected_qualification_decision(**kw)
+            self.assertFalse(dec["qualified"], label)
+            self.assertEqual(dec["status"], "failed", label)
+            self.assertTrue(any(expected_token in f for f in dec["execution_failures"]), (label, dec["execution_failures"]))
 
 
 if __name__ == "__main__":

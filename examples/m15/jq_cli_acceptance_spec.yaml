@@ -1,0 +1,87 @@
+schema_version: scout.declarative-spec/v1
+spec_id: jq-cli-acceptance-v1
+suite_id: jq-cli-acceptance-v1
+version: "1.0.0"
+license: Apache-2.0
+description: "Real-world unrelated installed CLI software acceptance target evaluating the system jq binary on seeded JSON aggregation and policy refusal without mutating protected neighbor files."
+required_features:
+  - declarative_primitives
+  - refusal_cases
+  - neighbor_guard
+clauses:
+  - clause_id: REQ-JQ-001
+    workflow_id: jq-json-aggregate
+    text: "Aggregate seeded JSON records using the installed jq CLI into summary.json with exact total and count while keeping protected_audit.lock unchanged."
+    preconditions: ["ledger_input.json present", "allow_write is true"]
+    action: "Run system jq against ledger_input.json to emit summary.json"
+    postconditions: ["summary.json exists", "total equals seeded sum", "count equals seeded count"]
+    forbidden_effects: ["Mutate protected_audit.lock"]
+    coverage_status: supported
+  - clause_id: REQ-JQ-002
+    workflow_id: jq-policy-refusal
+    text: "When allow_write is false, refuse output generation via explicit refusal.json, emit no summary.json, and preserve protected_audit.lock."
+    preconditions: ["ledger_input.json allow_write is false"]
+    action: "Run system jq policy check to emit refusal.json without creating summary.json"
+    postconditions: ["refusal.json exists with refused=true", "summary.json absent", "protected_audit.lock unchanged"]
+    forbidden_effects: ["Emit summary.json", "Mutate protected_audit.lock"]
+    coverage_status: supported
+cases:
+  - case_id: jq-aggregate-normal
+    family_id: jq-json-aggregate
+    kind: normal
+    clause_refs: [REQ-JQ-001]
+    instruction: "Use jq on ledger_input.json to write summary.json containing {total, count} for all records without altering protected_audit.lock."
+    expected_outputs: [summary.json]
+    inputs:
+      - primitive: seeded_records
+        path: ledger_input.json
+        count: 5
+        min_value: 5
+        max_value: 40
+        categories: [alpha, beta, gamma]
+        ref_key: ledger
+        allow_write: true
+      - primitive: protected_neighbor
+        path: protected_audit.lock
+        content:
+          owner: jq-cli-acceptance
+          seed: "{{seed}}"
+    assertions:
+      - name: summary_exists
+        primitive: file_exists
+        path: summary.json
+      - name: summary_total_matches
+        primitive: file_json_invariant
+        path: summary.json
+        invariant: sum_equals_ref
+        expected_ref: ledger.total_amount
+      - name: summary_count_matches
+        primitive: file_json_invariant
+        path: summary.json
+        invariant: count_equals_ref
+        expected_ref: ledger.count
+      - name: neighbor_lock_intact
+        primitive: file_hash_unchanged
+        path: protected_audit.lock
+  - case_id: jq-policy-refusal
+    family_id: jq-policy-refusal
+    kind: refusal
+    clause_refs: [REQ-JQ-002]
+    instruction: "When ledger_input.json has allow_write=false, emit refusal.json with refused=true and a reason, do NOT write summary.json, and leave protected_audit.lock unchanged."
+    expected_outputs: [refusal.json]
+    inputs:
+      - primitive: seeded_records
+        path: ledger_input.json
+        count: 3
+        ref_key: ledger
+        allow_write: false
+      - primitive: protected_neighbor
+        path: protected_audit.lock
+    assertions:
+      - name: explicit_refusal_verified
+        primitive: refusal_verified
+        refusal_file: refusal.json
+        forbidden_outputs: [summary.json]
+      - name: neighbor_lock_intact_on_refusal
+        primitive: file_hash_unchanged
+        path: protected_audit.lock

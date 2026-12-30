@@ -287,6 +287,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_et = sub.add_parser("eval-target", help="Validate generic target binding and evaluate specialization observations (R7)")
     p_et.add_argument("--binding", required=True, help="Path to scout.target-binding/v1 JSON/YAML")
     p_et.add_argument("--observations", default=None, help="Optional JSON file with paired specialization observations")
+    p_et.add_argument("--population-manifest", default=None, dest="population_manifest", help="Authoritative scout.evaluation-population/v1 JSON/YAML manifest frozen before execution")
+    p_et.add_argument("--expected-population-digest", default=None, dest="expected_population_digest", help="Expected SHA-256 population_digest for the authoritative population manifest")
+    p_et.add_argument("--exploratory-unqualified", action="store_true", dest="exploratory_unqualified", help="Explicitly run as exploratory/non-qualifying without an authoritative population manifest (never promotion-eligible)")
     p_et.add_argument("--dataset-class", default="development", choices=["development", "blind_validation", "sealed_confirmation"])
     p_et.add_argument("--json", action="store_true", dest="as_json")
 
@@ -705,13 +708,26 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.observations:
                 obs_doc = load_data_file(args.observations)
                 obs_rows = obs_doc["observations"] if isinstance(obs_doc, dict) and "observations" in obs_doc else obs_doc
+                pop_doc = load_data_file(args.population_manifest) if args.population_manifest else None
+                if pop_doc is None and not args.exploratory_unqualified:
+                    # Qualifying CLI evaluation REQUIRES an authoritative population manifest!
+                    if not binding["spec"].get("expected_population_digest"):
+                        binding = dict(binding)
+                        binding["spec"] = dict(binding["spec"])
+                        binding["spec"]["expected_population_digest"] = "authoritative_manifest_required_by_cli"
                 res = evaluate_specialization_observations(
                     target_binding=binding,
                     observations=obs_rows,
                     dataset_class=args.dataset_class,
+                    population_manifest=pop_doc,
+                    expected_population_digest=args.expected_population_digest,
+                    exploratory_unqualified=bool(args.exploratory_unqualified),
                 )
                 code = EXIT_SUCCESS if res["passed"] else (EXIT_INFRASTRUCTURE if res["verdict_status"] == "invalid_evidence" else EXIT_FAILURE)
-                text = f"eval-target [{res['target_id']}]: verdict={res['verdict_status']} promotion_eligible={res['promotion_eligible']}"
+                text = (
+                    f"eval-target [{res['target_id']}]: verdict={res['verdict_status']} "
+                    f"qualifying={res['qualifying']} promotion_eligible={res['promotion_eligible']}"
+                )
                 _emit(as_json=as_json, command=verb, target=res["target_id"], status=res["verdict_status"], stage="evaluated", artifacts=res, human_text=text)
                 return code
             _emit(as_json=as_json, command=verb, target=binding["target_id"], status="ok", stage="validated", artifacts=binding, human_text=f"valid target binding {binding['target_id']} ({binding['target_kind']})")
