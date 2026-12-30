@@ -17,9 +17,10 @@ import time
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from . import ATTEMPT_SCHEMA_VERSION, REPORT_SCHEMA_VERSION
+from . import ACCOUNTING_MODEL_VERSION, ATTEMPT_SCHEMA_VERSION, REPORT_SCHEMA_VERSION
 from .accounting import (
     evaluate_budget_guard,
+    reclassify_legacy_grader_rows,
     reconcile_event_tree,
     summarize_study_accounting,
 )
@@ -322,6 +323,17 @@ def _resolve_frozen_case_paths(frozen: dict[str, Any], gen_dir: str) -> dict[str
     return resolved
 
 
+def _build_grader_cost_obj(grader_cost: float, cost_basis: str | None) -> tuple[dict[str, Any] | None, bool]:
+    """Map explicit verifier cost_basis + amount into a separated cost object and cost_applicable flag."""
+    if cost_basis == "invoice_actual":
+        return {"invoice_actual": grader_cost, "currency": "USD", "cost_basis": "invoice_actual"}, True
+    if cost_basis == "synthetic_fixture":
+        return {"synthetic_fixture": grader_cost, "currency": "USD", "cost_basis": "synthetic_fixture"}, True
+    if cost_basis in ("unpriced", "not_applicable") or (cost_basis is None and grader_cost == 0.0):
+        return None, False
+    return {"unclassified_legacy": grader_cost, "currency": "USD", "cost_basis": "unknown"}, True
+
+
 def verify_attempt(
     *,
     suite_real: str,
@@ -334,6 +346,13 @@ def verify_attempt(
     """Independent Stage-2 verification (PRD Section 7)."""
     ver_cfg = manifest["verifier"]
     grader_cost = float(ver_cfg.get("cost_usd_per_grade") or 0.0)
+    raw_cost_basis = ver_cfg.get("cost_basis")
+    if isinstance(raw_cost_basis, str) and raw_cost_basis:
+        grader_cost_basis = raw_cost_basis
+    elif grader_cost == 0.0:
+        grader_cost_basis = "not_applicable"
+    else:
+        grader_cost_basis = "unknown"
     t0 = time.monotonic()
 
     if exec_result.get("status") == "infra_error":
@@ -349,6 +368,7 @@ def verify_attempt(
             "grader_version": ver_cfg["version"],
             "grader_time_ms": round((time.monotonic() - t0) * 1000.0, 3),
             "grader_cost_usd": 0.0,
+            "grader_cost_basis": "not_applicable",
             "reason": "executor infrastructure error",
         }
 
@@ -388,6 +408,7 @@ def verify_attempt(
             "grader_version": ver_cfg["version"],
             "grader_time_ms": round((time.monotonic() - t0) * 1000.0, 3),
             "grader_cost_usd": grader_cost,
+            "grader_cost_basis": grader_cost_basis,
             "reason": f"verifier execution error: {exc}",
         }
 
@@ -405,6 +426,7 @@ def verify_attempt(
             "grader_version": ver_cfg["version"],
             "grader_time_ms": grader_ms,
             "grader_cost_usd": grader_cost,
+            "grader_cost_basis": grader_cost_basis,
             "reason": f"verifier exited {proc.returncode}: {proc.stderr.strip()}",
         }
 
@@ -423,6 +445,7 @@ def verify_attempt(
             "grader_version": ver_cfg["version"],
             "grader_time_ms": grader_ms,
             "grader_cost_usd": grader_cost,
+            "grader_cost_basis": grader_cost_basis,
             "reason": f"verifier returned invalid JSON: {exc}",
         }
 
@@ -489,6 +512,7 @@ def verify_attempt(
         "grader_version": ver_cfg["version"],
         "grader_time_ms": grader_ms,
         "grader_cost_usd": grader_cost,
+        "grader_cost_basis": grader_cost_basis,
         "sentinel_leak": sentinel_leak,
     }
 
@@ -1076,23 +1100,50 @@ def _execute_plan_items(
     family_map = {f["family_id"]: f for f in manifest["task_families"]}
 
     # F02: Durable budget state persisted across restarts (never restores spent wall/cost!)
+    # When missing (e.g. legacy state), reconstruct from known_monetary_subtotal_usd
+    # (NEVER from actual_study_cost_usd which is None when partial!), plus unknown-cost
+    # dispatch count and prior reconciled_uncertain reservations.
     budget_state: dict[str, Any] = dict(run_state.get("budget_state") or {})
     if not budget_state:
-        prior_summary = summarize_study_accounting(existing_rows, pricing_snapshot=pricing_snapshot)
+        norm_existing = reclassify_legacy_grader_rows(existing_rows, run_state=run_state)
+        prior_summary = summarize_study_accounting(norm_existing, pricing_snapshot=pricing_snapshot)
+        st_prior = prior_summary["study_totals"]
+        known_mon_sub = st_prior.get("known_monetary_subtotal_usd")
+        confirmed_mon_total = float(known_mon_sub) if known_mon_sub is not None else 0.0
+        syn_whole = (st_prior.get("synthetic_study_cost") or {}).get("whole_study_usd")
+        syn_total = float(syn_whole) if syn_whole is not None else 0.0
+
+        prior_res_rows = _read_jsonl(reservations_path)
+        prior_uncertain = sum(1 for rr in prior_res_rows if rr.get("event") == "reconciled_uncertain")
+        prior_unk_dispatches = 0
+        for row_item in norm_existing:
+            row_rec = reconcile_event_tree(row_item.get("events") or (), pricing_snapshot=pricing_snapshot)
+            if (
+                int(row_rec["cost"]["monetary"]["coverage"]["missing"]) > 0
+                or row_rec["cost"].get("unclassified_legacy_usd") is not None
+            ):
+                prior_unk_dispatches += 1
+        total_unk_dispatches = prior_unk_dispatches + prior_uncertain
         budget_state = {
             "attempts_count": len([r for r in existing_rows if not r.get("is_rehearsal", False)]),
-            "dispatches_count": len(existing_rows),
+            "dispatches_count": len(existing_rows) + prior_uncertain,
             "model_calls_count": sum(int(r.get("reconciled_usage", {}).get("leaf_calls", 0)) for r in existing_rows),
-            "tokens_total": int(prior_summary["study_totals"]["participant_tokens_all_runs"] or 0),
-            "cost_usd_total": float(prior_summary["study_totals"]["actual_study_cost_usd"] or 0.0),
+            "tokens_total": int(st_prior["participant_tokens_all_runs"] or 0),
+            "cost_usd_total": confirmed_mon_total,
+            "confirmed_monetary_usd_total": confirmed_mon_total,
+            "synthetic_usd_total": syn_total,
             "wall_seconds_spent": round(sum(float(r.get("elapsed_ms", 0.0)) for r in existing_rows) / 1000.0, 6),
-            "unknown_cost_dispatches": 0,
-            "pricing_known": bool(pricing_snapshot) or any(
-                (r.get("reconciled_usage", {}).get("cost", {}).get("status") in ("measured", "derived"))
-                for r in existing_rows
+            "unknown_cost_dispatches": total_unk_dispatches,
+            "pricing_known": bool(pricing_snapshot) or (
+                known_mon_sub is not None and total_unk_dispatches == 0
             ),
-            "uncertain_reservations": 0,
+            "uncertain_reservations": prior_uncertain,
         }
+    else:
+        budget_state.setdefault("confirmed_monetary_usd_total", float(budget_state.get("cost_usd_total") or 0.0))
+        budget_state.setdefault("synthetic_usd_total", 0.0)
+        budget_state.setdefault("unknown_cost_dispatches", 0)
+        budget_state.setdefault("uncertain_reservations", 0)
 
     unresolved_res = _reconcile_unfinished_reservations(reservations_path, budget_state)
     budget_warnings: list[str] = list(run_state.get("budget_warnings") or ())
@@ -1113,20 +1164,28 @@ def _execute_plan_items(
     interrupted = False
 
     def _debit_dispatch(rec: dict[str, Any], elapsed_ms: float, grader_cost_usd: float, grader_ms: float, extra_wait_ms: float = 0.0) -> None:
+        del grader_cost_usd  # Grader cost is already represented with explicit provenance inside `rec`
         budget_state["dispatches_count"] = int(budget_state["dispatches_count"]) + 1
         budget_state["model_calls_count"] = int(budget_state["model_calls_count"]) + int(rec.get("leaf_calls", 0))
         if rec["tokens"]["total_tokens"] is not None:
             budget_state["tokens_total"] = int(budget_state["tokens_total"]) + int(rec["tokens"]["total_tokens"])
-        disp_cost = rec["cost"]["total_usd"]
-        if disp_cost is not None:
-            budget_state["cost_usd_total"] = round(float(budget_state["cost_usd_total"]) + float(disp_cost), 8)
+        mon_block = rec["cost"]["monetary"]
+        mon_sub = mon_block["known_subtotal_usd"]
+        mon_missing = int(mon_block["coverage"]["missing"])
+        syn_tot = rec["cost"]["synthetic"]["total_usd"]
+        unclass_leg = rec["cost"].get("unclassified_legacy_usd")
+
+        if mon_sub is not None:
+            new_mon = round(float(budget_state["confirmed_monetary_usd_total"]) + float(mon_sub), 8)
+            budget_state["confirmed_monetary_usd_total"] = new_mon
+            budget_state["cost_usd_total"] = new_mon
+        if syn_tot is not None:
+            budget_state["synthetic_usd_total"] = round(float(budget_state["synthetic_usd_total"]) + float(syn_tot), 8)
+        if mon_missing > 0 or unclass_leg is not None:
+            budget_state["unknown_cost_dispatches"] = int(budget_state["unknown_cost_dispatches"]) + 1
+        elif mon_sub is not None:
             budget_state["pricing_known"] = True
-        else:
-            # Unknown participant cost (never silently treated as $0)
-            if rec["cost"]["unknown_calls"] > 0:
-                budget_state["unknown_cost_dispatches"] = int(budget_state["unknown_cost_dispatches"]) + 1
-            if grader_cost_usd > 0.0:
-                budget_state["cost_usd_total"] = round(float(budget_state["cost_usd_total"]) + float(grader_cost_usd), 8)
+
         budget_state["wall_seconds_spent"] = round(
             float(budget_state["wall_seconds_spent"]) + (elapsed_ms + grader_ms + extra_wait_ms) / 1000.0,
             6,
@@ -1141,9 +1200,22 @@ def _execute_plan_items(
             and not ex.get("allow_retrospective_cost_estimate", False)
             and not arm.get("allow_retrospective_cost_estimate", False)
         )
+        ver_basis = manifest["verifier"].get("cost_basis")
+        is_sim_mode = bool(
+            not require_enf
+            and not bool(budgets.get("hard_cost_cap", False))
+            and float(budget_state.get("confirmed_monetary_usd_total") or 0.0) == 0.0
+            and int(budget_state.get("unknown_cost_dispatches") or 0) == 0
+            and int(budget_state.get("uncertain_reservations") or 0) == 0
+            and arm.get("usage_mode") != "unavailable"
+            and (
+                float(budget_state.get("synthetic_usd_total") or 0.0) > 0.0
+                or (ver_basis == "synthetic_fixture" and ex.get("output_parser") in (None, "none"))
+            )
+        )
         guard = evaluate_budget_guard(
             budgets,
-            observed_cost_usd=float(budget_state["cost_usd_total"]),
+            observed_cost_usd=float(budget_state["confirmed_monetary_usd_total"]),
             observed_tokens=int(budget_state["tokens_total"]),
             observed_attempts=int(budget_state["attempts_count"]),
             observed_calls=int(budget_state["model_calls_count"]),
@@ -1151,9 +1223,13 @@ def _execute_plan_items(
             observed_wall_seconds=float(budget_state["wall_seconds_spent"]),
             pricing_known=bool(budget_state["pricing_known"]),
             unknown_cost_dispatches=int(budget_state["unknown_cost_dispatches"]),
+            uncertain_reservations=int(budget_state["uncertain_reservations"]),
+            observed_synthetic_cost_usd=float(budget_state["synthetic_usd_total"]),
+            simulation_mode=is_sim_mode,
             scope=scope,
             require_enforceable_cost=require_enf,
         )
+        budget_state["last_cost_enforcement_mode"] = guard["cost_enforcement_mode"]
         for w in guard["warnings"]:
             if w not in budget_warnings:
                 budget_warnings.append(w)
@@ -1327,6 +1403,10 @@ def _execute_plan_items(
             )
             reh_events = list(ex_res["events"])
             if ver.get("grader_cost_usd", 0.0) > 0.0:
+                reh_g_cost, reh_g_app = _build_grader_cost_obj(
+                    float(ver["grader_cost_usd"]),
+                    ver.get("grader_cost_basis"),
+                )
                 reh_events.append({
                     "event_id": f"{run_state['run_id']}:{att_id}:grader",
                     "request_id": f"{run_state['run_id']}:{att_id}",
@@ -1336,9 +1416,19 @@ def _execute_plan_items(
                     "start_ms": ex_res["elapsed_ms"],
                     "end_ms": ex_res["elapsed_ms"] + ver.get("grader_time_ms", 0.0),
                     "usage": {"status": "unavailable", "source": "grader"},
-                    "cost": {"invoice_actual": ver["grader_cost_usd"], "currency": "USD"},
+                    "cost": reh_g_cost,
+                    "cost_applicable": reh_g_app,
                 })
-            rec = reconcile_event_tree(reh_events, pricing_snapshot=pricing_snapshot)
+            reh_mi = ex_res.get("model_identity") or {}
+            reh_defensible = bool(
+                reh_mi.get("policy") == "not_applicable"
+                or (reh_mi.get("observed") or {}).get("model") is not None
+            )
+            rec = reconcile_event_tree(
+                reh_events,
+                pricing_snapshot=pricing_snapshot,
+                model_identity_defensible=reh_defensible,
+            )
             _debit_dispatch(rec, ex_res["elapsed_ms"], ver.get("grader_cost_usd", 0.0), ver.get("grader_time_ms", 0.0))
 
             # Evaluate all rehearsal qualification checks
@@ -1521,6 +1611,7 @@ def _execute_plan_items(
                         "grader_version": manifest["verifier"]["version"],
                         "grader_time_ms": 0.0,
                         "grader_cost_usd": 0.0,
+                        "grader_cost_basis": "not_applicable",
                     },
                     "timestamp": _utc_now(),
                 }
@@ -1716,8 +1807,12 @@ def _execute_plan_items(
                 try_grader_ms = float(ver.get("grader_time_ms", 0.0))
                 try_grader_cost = float(ver.get("grader_cost_usd", 0.0))
 
-                # F03: Record grader charge for EVERY graded retry (not just the last one!)
+                # F03: Record grader charge for EVERY graded retry with explicit provenance
                 if try_grader_cost > 0.0 or try_grader_ms > 0.0:
+                    try_g_cost, try_g_app = _build_grader_cost_obj(
+                        try_grader_cost,
+                        ver.get("grader_cost_basis"),
+                    )
                     try_events.append({
                         "event_id": f"{run_state['run_id']}:{sub_id}:grader",
                         "request_id": f"{run_state['run_id']}:{att_id}",
@@ -1727,11 +1822,21 @@ def _execute_plan_items(
                         "start_ms": round(try_offset_start + try_exec_ms, 3),
                         "end_ms": round(try_offset_start + try_exec_ms + try_grader_ms, 3),
                         "usage": {"status": "unavailable", "source": "grader"},
-                        "cost": {"invoice_actual": try_grader_cost, "currency": "USD"} if try_grader_cost > 0.0 else None,
+                        "cost": try_g_cost,
+                        "cost_applicable": try_g_app,
                     })
 
                 all_attempt_events.extend(try_events)
-                try_rec = reconcile_event_tree(try_events, pricing_snapshot=pricing_snapshot)
+                try_mi = ex_res.get("model_identity") or {}
+                try_defensible = bool(
+                    try_mi.get("policy") == "not_applicable"
+                    or (try_mi.get("observed") or {}).get("model") is not None
+                )
+                try_rec = reconcile_event_tree(
+                    try_events,
+                    pricing_snapshot=pricing_snapshot,
+                    model_identity_defensible=try_defensible,
+                )
                 _debit_dispatch(try_rec, try_exec_ms, try_grader_cost, try_grader_ms)
 
                 if first_response_ms is None and ex_res.get("first_response_ms") is not None:
@@ -1772,8 +1877,16 @@ def _execute_plan_items(
                 all_trajectory_events,
             )
 
-            rec = reconcile_event_tree(all_attempt_events, pricing_snapshot=pricing_snapshot)
             final_mi = final_exec.get("model_identity") or {}
+            final_defensible = bool(
+                final_mi.get("policy") == "not_applicable"
+                or (final_mi.get("observed") or {}).get("model") is not None
+            )
+            rec = reconcile_event_tree(
+                all_attempt_events,
+                pricing_snapshot=pricing_snapshot,
+                model_identity_defensible=final_defensible,
+            )
             infra_reasons: list[str] = []
             if final_ver["outcome_status"] == "infra_invalid":
                 infra_reasons.append(str(final_ver.get("reason") or "verifier_infra_invalid"))
@@ -2031,6 +2144,7 @@ def run_experiment(
         provider_lease = prov.apply(env_plan, state_root=os.path.join(run_dir, "ephemeral", "leases"), source_base_dir=os.path.dirname(req_path))
 
     run_state: dict[str, Any] = {
+        "accounting_model_version": ACCOUNTING_MODEL_VERSION,
         "run_id": run_id,
         "linked_parent_run_id": exp.get("linked_parent_run_id"),
         "experiment_id": exp["experiment_id"],
@@ -2149,9 +2263,10 @@ def report_run(state_dir: str, *, run_id: str | None = None) -> dict[str, Any]:
     with open(os.path.join(run_dir, "run-state.json"), encoding="utf-8") as stream:
         run_state = json.load(stream)
     rows = _read_jsonl(os.path.join(run_dir, "ledger.jsonl"))
+    norm_rows = reclassify_legacy_grader_rows(rows, run_state=run_state)
     exp = run_state.get("experiment") or {}
     accounting = summarize_study_accounting(
-        rows,
+        norm_rows,
         baseline_arm=exp.get("baseline_arm"),
         pricing_snapshot=exp.get("pricing_snapshot"),
         setup_effort_seconds=exp.get("setup_effort_seconds"),
@@ -2267,7 +2382,9 @@ def report_run(state_dir: str, *, run_id: str | None = None) -> dict[str, Any]:
             },
             "cost_ranking": {
                 "eligible": cost_ok,
-                "reason_codes": [] if cost_ok else ["cost_incomplete_or_unavailable"],
+                "simulation_ranking_eligible": bool(summary["cost"].get("simulation_ranking_eligible", False)),
+                "simulation_only": bool(summary["cost"].get("simulation_only", False)),
+                "reason_codes": list(summary["cost"].get("reason_codes") or ([] if cost_ok else ["cost_incomplete_or_unavailable"])),
             },
         }
 
@@ -2284,8 +2401,27 @@ def report_run(state_dir: str, *, run_id: str | None = None) -> dict[str, Any]:
             if os.path.isdir(c.get("private_dir", "")):
                 planted.extend(_extract_private_sentinels(c["private_dir"]))
 
+    def _row_reconciled(r: dict[str, Any]) -> dict[str, Any]:
+        existing = r.get("reconciled_usage")
+        if isinstance(existing, dict) and isinstance(existing.get("cost"), dict) and "monetary" in existing["cost"]:
+            return existing
+        mi = r.get("model_identity") or {}
+        defensible = bool(
+            not isinstance(mi, dict)
+            or mi.get("policy") == "not_applicable"
+            or (mi.get("observed") or {}).get("model") is not None
+        )
+        return reconcile_event_tree(
+            r.get("events") or (),
+            pricing_snapshot=exp.get("pricing_snapshot"),
+            model_identity_defensible=defensible,
+        )
+
+    reconciled_by_idx = [_row_reconciled(r) for r in norm_rows]
+
     report: dict[str, Any] = {
         "schema_version": REPORT_SCHEMA_VERSION,
+        "accounting_model_version": ACCOUNTING_MODEL_VERSION,
         "run_id": run_state["run_id"],
         "linked_parent_run_id": run_state.get("linked_parent_run_id"),
         "experiment_id": run_state["experiment_id"],
@@ -2374,13 +2510,17 @@ def report_run(state_dir: str, *, run_id: str | None = None) -> dict[str, Any]:
                 "phases_ms": r.get("phases_ms"),
                 "milestones_ms": r.get("milestones_ms"),
                 "tries": r.get("tries") or [],
-                "tokens_total": (r.get("reconciled_usage") or {}).get("tokens", {}).get("total_tokens"),
-                "tokens_status": (r.get("reconciled_usage") or {}).get("tokens", {}).get("status"),
-                "cost_usd": (r.get("reconciled_usage") or {}).get("cost", {}).get("total_usd"),
-                "cost_status": (r.get("reconciled_usage") or {}).get("cost", {}).get("status"),
+                "tokens_total": reconciled_by_idx[idx]["tokens"]["total_tokens"],
+                "tokens_status": reconciled_by_idx[idx]["tokens"]["status"],
+                "cost_usd": reconciled_by_idx[idx]["cost"]["confirmed_total_usd"],
+                "known_monetary_subtotal_usd": reconciled_by_idx[idx]["cost"]["known_monetary_subtotal_usd"],
+                "synthetic_cost_usd": reconciled_by_idx[idx]["cost"]["synthetic"]["total_usd"],
+                "api_equivalent_cost_usd": reconciled_by_idx[idx]["cost"]["api_equivalent"]["total_usd"],
+                "unclassified_legacy_cost_usd": reconciled_by_idx[idx]["cost"]["unclassified_legacy_usd"],
+                "cost_status": reconciled_by_idx[idx]["cost"]["status"],
                 "retry_count": r.get("retry_count", 0),
             }
-            for r in rows
+            for idx, r in enumerate(norm_rows)
         ],
     }
 
@@ -2394,7 +2534,8 @@ def report_run(state_dir: str, *, run_id: str | None = None) -> dict[str, Any]:
         "slot_index", "phase", "attempt_id", "pair_id", "arm", "cache_profile", "case_id", "family_id",
         "is_rehearsal", "eligible", "failure_classification", "status", "outcome_status", "passed",
         "weighted_score", "elapsed_ms", "summed_effort_ms", "accumulated_ms", "tokens_total",
-        "tokens_status", "cost_usd", "cost_status", "retry_count",
+        "tokens_status", "cost_usd", "known_monetary_subtotal_usd", "synthetic_cost_usd",
+        "api_equivalent_cost_usd", "unclassified_legacy_cost_usd", "cost_status", "retry_count",
     ]
     writer = csv.DictWriter(csv_buf, fieldnames=fieldnames)
     writer.writeheader()
@@ -2458,11 +2599,31 @@ def format_report_text(report: dict[str, Any]) -> str:
             f"elapsed_s={summary['latency']['total_attempt_seconds']:.3f})"
         )
     st = report["study_accounting"]
+    sub_tag = " [partial]" if st.get("known_monetary_subtotal_partial") else ""
     lines.append(
         f"  study spend:       eligible_usd={st['eligible_study_cost_usd']}  "
         f"actual_usd={st['actual_study_cost_usd']}  "
+        f"known_subtotal_usd={st.get('known_monetary_subtotal_usd')}{sub_tag}  "
         f"grading_usd={st['grading_cost_usd']}  rehearsal_usd={st['rehearsal_cost_usd']}"
     )
+    syn_st = st.get("synthetic_study_cost") or {}
+    if syn_st.get("whole_study_usd") is not None:
+        lines.append(
+            f"  synthetic (sim):   eligible_usd={syn_st.get('eligible_usd')}  "
+            f"rehearsal_usd={syn_st.get('rehearsal_usd')}  "
+            f"whole_study_usd={syn_st.get('whole_study_usd')} (simulation_only)"
+        )
+    api_st = st.get("api_equivalent_study_cost") or {}
+    if api_st.get("known_subtotal_usd") is not None:
+        lines.append(
+            f"  api_equiv (est):   eligible_usd={api_st.get('eligible_usd')}  "
+            f"whole_study_usd={api_st.get('whole_study_usd')}  "
+            f"known_subtotal_usd={api_st.get('known_subtotal_usd')}"
+        )
+    if st.get("unclassified_legacy_cost_usd") is not None:
+        lines.append(
+            f"  legacy_unclass:    unclassified_legacy_cost_usd={st['unclassified_legacy_cost_usd']}"
+        )
     for warn in report.get("budget_warnings") or ():
         lines.append(f"  warning:           {warn}")
     for br in report.get("budget_breaches") or ():
@@ -2595,9 +2756,10 @@ def inspect_run(
     with open(os.path.join(run_dir, "run-state.json"), encoding="utf-8") as stream:
         run_state = json.load(stream)
     rows = _read_jsonl(os.path.join(run_dir, "ledger.jsonl"))
+    norm_rows = reclassify_legacy_grader_rows(rows, run_state=run_state)
     exp = run_state.get("experiment") or {}
     accounting = summarize_study_accounting(
-        rows,
+        norm_rows,
         baseline_arm=exp.get("baseline_arm"),
         pricing_snapshot=exp.get("pricing_snapshot"),
         setup_effort_seconds=exp.get("setup_effort_seconds"),
@@ -2606,11 +2768,25 @@ def inspect_run(
 
     traj_dir = os.path.join(run_dir, "trajectories")
     inspected_attempts: list[dict[str, Any]] = []
-    for r in rows:
+    for r in norm_rows:
         att_id = str(r.get("attempt_id") or "")
         if attempt_id and att_id != attempt_id:
             continue
-        rec = r.get("reconciled_usage") or {}
+        existing_rec = r.get("reconciled_usage")
+        if isinstance(existing_rec, dict) and isinstance(existing_rec.get("cost"), dict) and "monetary" in existing_rec["cost"]:
+            rec = existing_rec
+        else:
+            mi = r.get("model_identity") or {}
+            defensible = bool(
+                not isinstance(mi, dict)
+                or mi.get("policy") == "not_applicable"
+                or (mi.get("observed") or {}).get("model") is not None
+            )
+            rec = reconcile_event_tree(
+                r.get("events") or (),
+                pricing_snapshot=exp.get("pricing_snapshot"),
+                model_identity_defensible=defensible,
+            )
         rec_lat = rec.get("latency") or {}
         rec_tok = rec.get("tokens") or {}
         rec_cost = rec.get("cost") or {}
@@ -2710,6 +2886,7 @@ def replay_runs(
     *,
     out_dir: str,
     transcript_mode: str = "metadata_only",
+    evidence_manifest_path: str | None = None,
 ) -> dict[str, Any]:
     """Strictly read-only offline derivation of normalized trajectories & reconciliation from existing runs."""
     if not source_run_dirs:
@@ -2731,6 +2908,7 @@ def replay_runs(
             source_run_dirs,
             out_dir=out_dir,
             transcript_mode=transcript_mode,
+            evidence_manifest_path=evidence_manifest_path,
         )
     except (ValueError, FileNotFoundError) as exc:
         msg = str(exc)

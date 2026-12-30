@@ -31,7 +31,7 @@ class TestM1Accounting(unittest.TestCase):
                 "eligible": True,
                 "is_rehearsal": False,
                 "elapsed_ms": 1200.0,
-                "verdict": {"passed": True, "grader_cost_usd": 0.01},
+                "verdict": {"passed": True, "grader_cost_usd": 0.01, "grader_cost_basis": "invoice_actual"},
                 "events": [{
                     "event_id": "ev-1",
                     "request_id": "req-1",
@@ -59,7 +59,7 @@ class TestM1Accounting(unittest.TestCase):
                 "eligible": True,
                 "is_rehearsal": False,
                 "elapsed_ms": 800.0,
-                "verdict": {"passed": False, "grader_cost_usd": 0.01},
+                "verdict": {"passed": False, "grader_cost_usd": 0.01, "grader_cost_basis": "invoice_actual"},
                 "events": [{
                     "event_id": "ev-2",
                     "request_id": "req-2",

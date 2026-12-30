@@ -44,7 +44,7 @@ def _emit_usage(mode_label):
             "output_tokens": out_tok,
             "reasoning_output": 20,
         },
-        "cost": {"invoice_actual": cost_usd, "currency": "USD"},
+        "cost": {"synthetic_fixture": cost_usd, "currency": "USD", "cost_basis": "synthetic_fixture"},
     }]
     with open(usage_out, "w", encoding="utf-8") as f:
         json.dump(events, f)

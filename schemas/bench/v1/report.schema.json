@@ -2,6 +2,9 @@
   "$id": "https://scout.local/schemas/bench/v1/report.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "properties": {
+    "accounting_model_version": {
+      "const": "2.0.0"
+    },
     "arms": {
       "type": "object"
     },
@@ -16,6 +19,53 @@
     },
     "schema_version": {
       "const": "scout.report/v1"
+    },
+    "study_accounting": {
+      "properties": {
+        "accounting_model_version": {
+          "type": "string"
+        },
+        "actual_study_cost_usd": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "api_equivalent_study_cost": {
+          "type": "object"
+        },
+        "cost_coverage": {
+          "type": "object"
+        },
+        "eligible_known_monetary_subtotal_usd": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "eligible_study_cost_usd": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "known_monetary_subtotal_usd": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "synthetic_study_cost": {
+          "type": "object"
+        },
+        "unclassified_legacy_cost_usd": {
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
     }
   },
   "required": [

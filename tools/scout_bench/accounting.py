@@ -1,4 +1,4 @@
-"""M1 Measurement, Economics, and Accounting Engine (PRD Section 6).
+"""M1 Measurement, Economics, and Accounting Engine (PRD Section 6 + Accounting Model v2).
 
 Core invariants:
 - The unit of accounting is the complete user request (parent/child span tree).
@@ -8,26 +8,42 @@ Core invariants:
   `inclusive` subsets from `additive` categories (never double-counting).
 - Unavailable usage or pricing stays `unavailable` (None) — never substituted
   with zero.
+- Confirmed monetary charges (`invoice_actual`, `local_incremental_compute`),
+  independent API-equivalent estimates (`published_rate_equivalent`),
+  subscription allocations (`subscription_allocation`), synthetic/simulation
+  fixtures (`synthetic_fixture`), and unclassified legacy amounts are strictly
+  separated and never summed across incompatible channels.
+- Complete actual/eligible monetary totals return `None` whenever ANY applicable
+  monetary component in that scope is unknown; confirmed partial amounts appear
+  only in `known_monetary_subtotal_usd` with explicit incomplete coverage.
 - Elapsed wall time merges overlapping spans; accumulated span time is reported
   separately.
-- Participant (eligible vs all-run), setup, rehearsal, grading, and training
-  spend are tracked separately and reconciled into the study total.
+- Participant (eligible vs all-run), setup, rehearsal, grading, invalid, and
+  training spend are tracked separately and reconciled into study totals.
 """
 
 from __future__ import annotations
 
 import math
 import random
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
-METRIC_STATUSES = frozenset({"measured", "derived", "estimated", "unavailable"})
+from . import ACCOUNTING_MODEL_VERSION
+
+METRIC_STATUSES = frozenset({"measured", "derived", "estimated", "synthetic", "unavailable"})
 SPEND_CATEGORIES = frozenset({"participant", "setup", "rehearsal", "grading", "training"})
+CONFIRMED_MONETARY_CHANNELS = frozenset({
+    "invoice_actual",
+    "local_incremental_compute",
+})
+SYNTHETIC_CHANNELS = frozenset({"synthetic_fixture"})
 COST_CHANNELS = frozenset({
     "invoice_actual",
+    "local_incremental_compute",
     "published_rate_equivalent",
     "subscription_allocation",
-    "local_incremental_compute",
+    "synthetic_fixture",
 })
 
 PERCENTILE_FLOORS = {
@@ -35,6 +51,20 @@ PERCENTILE_FLOORS = {
     "p95": 40,
     "p99": 200,
 }
+
+
+def _parse_nonneg_float(val: Any, label: str) -> tuple[float | None, str | None]:
+    """Validate an optional finite non-negative float; reject bools, NaN, inf, and negatives."""
+    if val is None:
+        return None, None
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None, f"{label} must be a finite non-negative number (got {type(val).__name__})"
+    fval = float(val)
+    if math.isnan(fval) or math.isinf(fval):
+        return None, f"{label} must be finite (got {val!r})"
+    if fval < 0.0:
+        return None, f"{label} must be >= 0.0 (got {fval})"
+    return round(fval, 8), None
 
 
 def metric(
@@ -79,8 +109,8 @@ def merge_intervals(intervals: Sequence[tuple[float, float]]) -> float:
 def normalize_token_usage(raw: dict[str, Any] | None) -> dict[str, Any]:
     """Normalize provider token counts without double-counting cache or reasoning.
 
-    Preserves `raw_counts`. Missing usage returns `status: "unavailable"` with
-    `total_tokens: None` (never substitutes 0).
+    Preserves `raw_counts`. Missing or invalid usage returns `status: "unavailable"`
+    with `total_tokens: None` (never substitutes 0).
     """
     if not isinstance(raw, dict) or raw.get("status") == "unavailable":
         return {
@@ -106,9 +136,18 @@ def normalize_token_usage(raw: dict[str, Any] | None) -> dict[str, Any]:
     in_mode = str(raw.get("input_accounting_mode") or "inclusive")
     out_mode = str(raw.get("output_accounting_mode") or "inclusive")
 
+    integrity_error: str | None = None
+
     def _opt_int(key: str) -> int | None:
+        nonlocal integrity_error
         v = raw.get(key)
-        if v is None or isinstance(v, bool):
+        if v is None:
+            return None
+        if isinstance(v, bool) or not isinstance(v, int):
+            integrity_error = integrity_error or f"{key} must be an integer"
+            return None
+        if v < 0:
+            integrity_error = integrity_error or f"negative {key} ({v})"
             return None
         return int(v)
 
@@ -122,9 +161,7 @@ def normalize_token_usage(raw: dict[str, Any] | None) -> dict[str, Any]:
     raw_reasoning = _opt_int("reasoning_output")
 
     # Normalize input tokens (reject inconsistent negative residuals!)
-    integrity_error: str | None = None
     if in_mode == "inclusive":
-        # `input_tokens` already includes cache_read / cache_write subsets.
         input_total = raw_in
         if input_total is None and raw_uncached is not None:
             input_total = raw_uncached + (raw_cache_read or 0) + (raw_cache_write or 0)
@@ -132,24 +169,25 @@ def normalize_token_usage(raw: dict[str, Any] | None) -> dict[str, Any]:
         if uncached_in is None and input_total is not None:
             residual_in = input_total - (raw_cache_read or 0) - (raw_cache_write or 0)
             if residual_in < 0:
-                integrity_error = f"inclusive input residual is negative ({input_total} - {(raw_cache_read or 0) + (raw_cache_write or 0)} = {residual_in})"
+                integrity_error = integrity_error or (
+                    f"inclusive input residual is negative ({input_total} - "
+                    f"{(raw_cache_read or 0) + (raw_cache_write or 0)} = {residual_in})"
+                )
             else:
                 uncached_in = residual_in
         elif uncached_in is not None and uncached_in < 0:
-            integrity_error = f"negative uncached_input ({uncached_in})"
+            integrity_error = integrity_error or f"negative uncached_input ({uncached_in})"
     else:
-        # `additive`: uncached_input, cache_read, and cache_write are disjoint.
         if raw_uncached is None and raw_in is not None:
             raw_uncached = raw_in
         parts = [p for p in (raw_uncached, raw_cache_read, raw_cache_write) if p is not None]
         if any(p < 0 for p in parts):
-            integrity_error = "negative additive input token component"
+            integrity_error = integrity_error or "negative additive input token component"
         input_total = sum(parts) if parts else None
         uncached_in = raw_uncached
 
     # Normalize output tokens (reject inconsistent negative residuals!)
     if out_mode == "inclusive":
-        # `output_tokens` already includes reasoning_output subset.
         output_total = raw_out
         if output_total is None and raw_visible is not None:
             output_total = raw_visible + (raw_reasoning or 0)
@@ -157,13 +195,15 @@ def normalize_token_usage(raw: dict[str, Any] | None) -> dict[str, Any]:
         if visible_out is None and output_total is not None:
             residual_out = output_total - (raw_reasoning or 0)
             if residual_out < 0:
-                integrity_error = integrity_error or f"inclusive output residual is negative ({output_total} - {raw_reasoning or 0} = {residual_out})"
+                integrity_error = integrity_error or (
+                    f"inclusive output residual is negative ({output_total} - "
+                    f"{raw_reasoning or 0} = {residual_out})"
+                )
             else:
                 visible_out = residual_out
         elif visible_out is not None and visible_out < 0:
             integrity_error = integrity_error or f"negative visible_output ({visible_out})"
     else:
-        # `additive`: visible_output and reasoning_output are disjoint.
         if raw_visible is None and raw_out is not None:
             raw_visible = raw_out
         parts = [p for p in (raw_visible, raw_reasoning) if p is not None]
@@ -190,7 +230,11 @@ def normalize_token_usage(raw: dict[str, Any] | None) -> dict[str, Any]:
             "raw_counts": dict(raw),
         }
 
-    total_tokens = (input_total or 0) + (output_total or 0) if (input_total is not None and output_total is not None) else None
+    total_tokens = (
+        (input_total or 0) + (output_total or 0)
+        if (input_total is not None and output_total is not None)
+        else None
+    )
     return {
         "status": status,
         "source": source,
@@ -213,17 +257,36 @@ def price_usage(
     *,
     cost_record: dict[str, Any] | None = None,
     pricing_entry: dict[str, Any] | None = None,
+    model_identity_defensible: bool = True,
 ) -> dict[str, Any]:
-    """Compute monetary spend by channel without summing alternative pricing bases."""
+    """Compute monetary, API-equivalent, and synthetic spend by channel without summing alternatives."""
     channels: dict[str, float | None] = {ch: None for ch in COST_CHANNELS}
+    integrity_errors: list[str] = []
     fixed_tool_usd = 0.0
+    unclassified_legacy_usd: float | None = None
+
     if isinstance(cost_record, dict):
         if cost_record.get("fixed_tool_usd") is not None:
-            fixed_tool_usd = float(cost_record["fixed_tool_usd"])
+            ft, err = _parse_nonneg_float(cost_record["fixed_tool_usd"], "fixed_tool_usd")
+            if err:
+                integrity_errors.append(err)
+            elif ft is not None:
+                fixed_tool_usd = ft
+
         for ch in COST_CHANNELS:
-            val = cost_record.get(ch)
-            if val is not None and not isinstance(val, bool):
-                channels[ch] = round(float(val), 8)
+            if ch in cost_record and cost_record[ch] is not None:
+                parsed_v, err = _parse_nonneg_float(cost_record[ch], ch)
+                if err:
+                    integrity_errors.append(err)
+                else:
+                    channels[ch] = parsed_v
+
+        if "unclassified_legacy" in cost_record and cost_record["unclassified_legacy"] is not None:
+            ul_v, err = _parse_nonneg_float(cost_record["unclassified_legacy"], "unclassified_legacy")
+            if err:
+                integrity_errors.append(err)
+            else:
+                unclassified_legacy_usd = ul_v
 
     currency = (
         (cost_record or {}).get("currency")
@@ -236,41 +299,90 @@ def price_usage(
         "model": (cost_record or {}).get("model") or (pricing_entry or {}).get("model"),
         "effective_date": (pricing_entry or {}).get("effective_date"),
         "currency": currency,
+        "cost_basis": (cost_record or {}).get("cost_basis"),
     }
 
-    # Derive published_rate_equivalent if pricing snapshot is present and tokens are known.
-    if (
-        channels["published_rate_equivalent"] is None
-        and isinstance(pricing_entry, dict)
-        and normalized_tokens.get("status") != "unavailable"
-        and normalized_tokens.get("input_tokens") is not None
-        and normalized_tokens.get("output_tokens") is not None
-    ):
-        uncached_rate = float(pricing_entry.get("input_per_1m_usd", 0.0))
-        cache_read_rate = float(pricing_entry.get("cache_read_per_1m_usd", uncached_rate))
-        cache_write_rate = float(pricing_entry.get("cache_write_per_1m_usd", uncached_rate))
-        out_rate = float(pricing_entry.get("output_per_1m_usd", 0.0))
-        uncached_in = normalized_tokens.get("uncached_input") or 0
-        c_read = normalized_tokens.get("cache_read") or 0
-        c_write = normalized_tokens.get("cache_write") or 0
-        out_tok = normalized_tokens.get("output_tokens") or 0
-        derived = (
-            (uncached_in / 1_000_000.0) * uncached_rate
-            + (c_read / 1_000_000.0) * cache_read_rate
-            + (c_write / 1_000_000.0) * cache_write_rate
-            + (out_tok / 1_000_000.0) * out_rate
-            + fixed_tool_usd
-        )
-        channels["published_rate_equivalent"] = round(derived, 8)
+    # Independently derive `published_rate_equivalent` when pricing snapshot + tokens + defensible model identity exist.
+    # This coexists alongside `invoice_actual` in its own channel and is NEVER added to confirmed charges.
+    api_equiv_reason: str | None = None
+    if channels["published_rate_equivalent"] is None and isinstance(pricing_entry, dict):
+        if not model_identity_defensible:
+            api_equiv_reason = "unconfirmed_model_identity"
+        elif (
+            normalized_tokens.get("status") != "unavailable"
+            and normalized_tokens.get("input_tokens") is not None
+            and normalized_tokens.get("output_tokens") is not None
+        ):
+            r_in, e1 = _parse_nonneg_float(pricing_entry.get("input_per_1m_usd", 0.0), "input_per_1m_usd")
+            r_cr, e2 = _parse_nonneg_float(
+                pricing_entry.get("cache_read_per_1m_usd", r_in if r_in is not None else 0.0),
+                "cache_read_per_1m_usd",
+            )
+            r_cw, e3 = _parse_nonneg_float(
+                pricing_entry.get("cache_write_per_1m_usd", r_in if r_in is not None else 0.0),
+                "cache_write_per_1m_usd",
+            )
+            r_out, e4 = _parse_nonneg_float(pricing_entry.get("output_per_1m_usd", 0.0), "output_per_1m_usd")
+            r_reas_raw = pricing_entry.get("reasoning_output_per_1m_usd")
+            r_reas, e5 = (
+                _parse_nonneg_float(r_reas_raw, "reasoning_output_per_1m_usd")
+                if r_reas_raw is not None
+                else (r_out, None)
+            )
+            rate_errs = [e for e in (e1, e2, e3, e4, e5) if e]
+            if rate_errs:
+                integrity_errors.extend(rate_errs)
+                api_equiv_reason = "invalid_pricing_rates"
+            else:
+                uncached_in = normalized_tokens.get("uncached_input") or 0
+                c_read = normalized_tokens.get("cache_read") or 0
+                c_write = normalized_tokens.get("cache_write") or 0
+                vis_out = normalized_tokens.get("visible_output")
+                reas_out = normalized_tokens.get("reasoning_output") or 0
+                out_tok = normalized_tokens.get("output_tokens") or 0
+                if vis_out is not None and r_reas_raw is not None:
+                    out_cost = (
+                        (vis_out / 1_000_000.0) * (r_out or 0.0)
+                        + (reas_out / 1_000_000.0) * (r_reas or 0.0)
+                    )
+                else:
+                    out_cost = (out_tok / 1_000_000.0) * (r_out or 0.0)
+                derived = (
+                    (uncached_in / 1_000_000.0) * (r_in or 0.0)
+                    + (c_read / 1_000_000.0) * (r_cr or 0.0)
+                    + (c_write / 1_000_000.0) * (r_cw or 0.0)
+                    + out_cost
+                    + fixed_tool_usd
+                )
+                channels["published_rate_equivalent"] = round(derived, 8)
+        else:
+            api_equiv_reason = "missing_token_usage"
+    elif channels["published_rate_equivalent"] is None and channels["synthetic_fixture"] is None:
+        api_equiv_reason = "missing_pricing_snapshot"
 
-    # Select canonical primary monetary value WITHOUT summing alternative channels.
+    # Separate confirmed monetary vs API-equivalent vs synthetic vs subscription allocation
+    confirmed_monetary_usd: float | None = None
+    confirmed_monetary_channel: str | None = None
+    if channels["invoice_actual"] is not None:
+        confirmed_monetary_usd = channels["invoice_actual"]
+        confirmed_monetary_channel = "invoice_actual"
+    elif channels["local_incremental_compute"] is not None:
+        confirmed_monetary_usd = channels["local_incremental_compute"]
+        confirmed_monetary_channel = "local_incremental_compute"
+
+    api_equivalent_usd = channels["published_rate_equivalent"]
+    synthetic_usd = channels["synthetic_fixture"]
+    subscription_allocation_usd = channels["subscription_allocation"]
+
+    # Canonical primary channel (never sums alternatives; never promotes synthetic to measured!)
     primary_channel: str | None = None
     primary_usd: float | None = None
     status = "unavailable"
     for ch, st in (
         ("invoice_actual", "measured"),
+        ("local_incremental_compute", "measured"),
         ("published_rate_equivalent", "derived"),
-        ("local_incremental_compute", "estimated"),
+        ("synthetic_fixture", "synthetic"),
         ("subscription_allocation", "estimated"),
     ):
         if channels[ch] is not None:
@@ -283,9 +395,45 @@ def price_usage(
         "primary_usd": primary_usd,
         "primary_channel": primary_channel,
         "status": status,
+        "confirmed_monetary_usd": confirmed_monetary_usd,
+        "confirmed_monetary_channel": confirmed_monetary_channel,
+        "api_equivalent_usd": api_equivalent_usd,
+        "api_equivalent_reason": api_equiv_reason,
+        "synthetic_usd": synthetic_usd,
+        "subscription_allocation_usd": subscription_allocation_usd,
+        "unclassified_legacy_usd": unclassified_legacy_usd,
+        "integrity_error": "; ".join(integrity_errors) if integrity_errors else None,
         "fixed_tool_usd": round(fixed_tool_usd, 8) if fixed_tool_usd else 0.0,
         "channels": channels,
         "provenance": provenance,
+    }
+
+
+def _build_channel_coverage(
+    *,
+    known: int,
+    missing: int,
+    inapplicable: int,
+    reason_codes: Sequence[str] = (),
+) -> dict[str, Any]:
+    applicable = known + missing
+    complete = applicable > 0 and missing == 0
+    if applicable == 0:
+        status = "not_applicable"
+    elif missing == 0:
+        status = "complete"
+    elif known > 0:
+        status = "partial"
+    else:
+        status = "unavailable"
+    return {
+        "applicable": applicable,
+        "known": known,
+        "missing": missing,
+        "inapplicable": inapplicable,
+        "complete": complete,
+        "status": status,
+        "reason_codes": sorted(set(reason_codes)),
     }
 
 
@@ -293,19 +441,9 @@ def reconcile_event_tree(
     events: Sequence[dict[str, Any]],
     *,
     pricing_snapshot: dict[str, dict[str, Any]] | None = None,
+    model_identity_defensible: bool = True,
 ) -> dict[str, Any]:
-    """Deduplicate streamed events and aggregate ONLY leaf billable spans.
-
-    Rules enforced:
-    1. Duplicate `event_id` records are deduplicated (last final update wins).
-    2. Parent spans marked `is_aggregate: True` OR having child billable events
-       are excluded from leaf token/cost summation so host aggregates and child
-       calls are never double-counted.
-    3. Overlapping `[start_ms, end_ms]` spans produce merged wall-clock
-       `elapsed_ms` alongside raw `accumulated_ms`.
-    4. Missing usage/cost on any leaf is tracked explicitly in coverage — never
-       substituted with 0.
-    """
+    """Deduplicate streamed events and aggregate ONLY leaf billable spans across separated cost channels."""
     pricing_snapshot = pricing_snapshot or {}
 
     # Step 1: Deduplicate by event_id while preserving order of last update
@@ -343,7 +481,7 @@ def reconcile_event_tree(
             continue
         leaf_events.append(ev)
 
-    # Step 3: Aggregate tokens, cost, context footprint, local resources, and latency
+    # Step 3: Aggregate tokens, separated cost channels, context footprint, local resources, and latency
     input_sum = 0
     output_sum = 0
     total_sum = 0
@@ -359,9 +497,24 @@ def reconcile_event_tree(
     token_unknown_calls = 0
     missing_subagent_usage = 0
 
-    cost_sum = 0.0
-    cost_known_calls = 0
-    cost_unknown_calls = 0
+    monetary_known_sum = 0.0
+    monetary_known_calls = 0
+    monetary_missing_calls = 0
+    monetary_inapplicable_calls = 0
+
+    synthetic_sum = 0.0
+    synthetic_known_calls = 0
+
+    api_equiv_sum = 0.0
+    api_equiv_known_calls = 0
+    api_equiv_missing_calls = 0
+    api_equiv_reasons: list[str] = []
+    api_equiv_sources: list[dict[str, Any]] = []
+
+    unclassified_legacy_sum = 0.0
+    unclassified_legacy_calls = 0
+    cost_integrity_errors: list[str] = []
+
     cost_channels_sum: dict[str, float] = {}
 
     intervals: list[tuple[float, float]] = []
@@ -372,8 +525,8 @@ def reconcile_event_tree(
     turn_timing_unknown_calls = 0
     phase_ms: dict[str, float] = {}
 
-    peak_context = None
-    context_limit = None
+    peak_context: int | None = None
+    context_limit: int | None = None
     repeated_prefix_total = 0
     compactions_total = 0
     attribution_totals: dict[str, int] = {}
@@ -389,16 +542,24 @@ def reconcile_event_tree(
     amortization_usd_sum = 0.0
     amortization_known = False
 
-    by_category_cost: dict[str, float | None] = {}
     by_category_tokens: dict[str, int | None] = {}
-    by_category_unknown_cost: dict[str, int] = {}
     by_category_unknown_tokens: dict[str, int] = {}
+    by_category_monetary_known: dict[str, float] = {}
+    by_category_monetary_known_calls: dict[str, int] = {}
+    by_category_monetary_missing_calls: dict[str, int] = {}
+    by_category_synthetic_known: dict[str, float] = {}
+    by_category_synthetic_calls: dict[str, int] = {}
+    by_category_api_equiv_known: dict[str, float] = {}
+    by_category_api_equiv_calls: dict[str, int] = {}
+    by_category_api_equiv_missing: dict[str, int] = {}
+    by_category_unclassified_legacy: dict[str, float] = {}
 
     for ev in leaf_events:
         cat = str(ev.get("category") or "participant")
         if cat not in SPEND_CATEGORIES:
             cat = "participant"
         is_subagent = bool(ev.get("subagent") or ev.get("parent_span_id"))
+        cost_applicable = bool(ev.get("cost_applicable", True))
 
         # Timing
         start_ms = ev.get("start_ms")
@@ -449,21 +610,72 @@ def reconcile_event_tree(
             prev_t = by_category_tokens.get(cat) or 0
             by_category_tokens[cat] = prev_t + (norm_tok["total_tokens"] or 0)
 
-        # Cost
-        pkey = ev.get("pricing_key") or (ev.get("cost") or {}).get("model")
+        # Separated Cost Channels
+        raw_cost = ev.get("cost") if isinstance(ev.get("cost"), dict) else None
+        pkey = ev.get("pricing_key") or (raw_cost.get("model") if isinstance(raw_cost, dict) else None)
         pricing_entry = pricing_snapshot.get(pkey) if isinstance(pkey, str) else None
-        priced = price_usage(norm_tok, cost_record=ev.get("cost"), pricing_entry=pricing_entry)
-        if priced["status"] == "unavailable" or priced["primary_usd"] is None:
-            cost_unknown_calls += 1
-            by_category_unknown_cost[cat] = by_category_unknown_cost.get(cat, 0) + 1
+        ev_defensible = bool(ev.get("model_identity_defensible", model_identity_defensible))
+        priced = price_usage(
+            norm_tok,
+            cost_record=raw_cost,
+            pricing_entry=pricing_entry,
+            model_identity_defensible=ev_defensible,
+        )
+        if priced["integrity_error"]:
+            cost_integrity_errors.append(priced["integrity_error"])
+
+        # Track each populated channel independently (never sum alternatives!)
+        for ch_name, ch_val in priced["channels"].items():
+            if ch_val is not None:
+                cost_channels_sum[ch_name] = round(cost_channels_sum.get(ch_name, 0.0) + ch_val, 8)
+
+        mon_v = priced["confirmed_monetary_usd"]
+        syn_v = priced["synthetic_usd"]
+        api_v = priced["api_equivalent_usd"]
+        leg_v = priced["unclassified_legacy_usd"]
+
+        if mon_v is not None:
+            monetary_known_sum = round(monetary_known_sum + mon_v, 8)
+            monetary_known_calls += 1
+            by_category_monetary_known[cat] = round(by_category_monetary_known.get(cat, 0.0) + mon_v, 8)
+            by_category_monetary_known_calls[cat] = by_category_monetary_known_calls.get(cat, 0) + 1
+        elif not cost_applicable:
+            monetary_inapplicable_calls += 1
+        elif syn_v is not None:
+            monetary_inapplicable_calls += 1
         else:
-            cost_known_calls += 1
-            cost_sum = round(cost_sum + priced["primary_usd"], 8)
-            ch = priced["primary_channel"]
-            if ch:
-                cost_channels_sum[ch] = round(cost_channels_sum.get(ch, 0.0) + priced["primary_usd"], 8)
-            prev_c = by_category_cost.get(cat) or 0.0
-            by_category_cost[cat] = round(prev_c + priced["primary_usd"], 8)
+            monetary_missing_calls += 1
+            by_category_monetary_missing_calls[cat] = by_category_monetary_missing_calls.get(cat, 0) + 1
+
+        if syn_v is not None:
+            synthetic_sum = round(synthetic_sum + syn_v, 8)
+            synthetic_known_calls += 1
+            by_category_synthetic_known[cat] = round(by_category_synthetic_known.get(cat, 0.0) + syn_v, 8)
+            by_category_synthetic_calls[cat] = by_category_synthetic_calls.get(cat, 0) + 1
+
+        if api_v is not None:
+            api_equiv_sum = round(api_equiv_sum + api_v, 8)
+            api_equiv_known_calls += 1
+            by_category_api_equiv_known[cat] = round(by_category_api_equiv_known.get(cat, 0.0) + api_v, 8)
+            by_category_api_equiv_calls[cat] = by_category_api_equiv_calls.get(cat, 0) + 1
+            if isinstance(pkey, str):
+                src_entry = {
+                    "pricing_key": pkey,
+                    "model": priced["provenance"].get("model"),
+                    "effective_date": priced["provenance"].get("effective_date"),
+                }
+                if src_entry not in api_equiv_sources:
+                    api_equiv_sources.append(src_entry)
+        elif cost_applicable and syn_v is None and cat != "grading" and ev.get("phase") != "grader":
+            api_equiv_missing_calls += 1
+            by_category_api_equiv_missing[cat] = by_category_api_equiv_missing.get(cat, 0) + 1
+            if priced["api_equivalent_reason"]:
+                api_equiv_reasons.append(priced["api_equivalent_reason"])
+
+        if leg_v is not None:
+            unclassified_legacy_sum = round(unclassified_legacy_sum + leg_v, 8)
+            unclassified_legacy_calls += 1
+            by_category_unclassified_legacy[cat] = round(by_category_unclassified_legacy.get(cat, 0.0) + leg_v, 8)
 
         # Context footprint (diagnostic only, never added to billable tokens)
         cf = ev.get("context_footprint")
@@ -508,9 +720,6 @@ def reconcile_event_tree(
                 amortization_usd_sum += float(lr["hardware_amortization_usd"])
                 amortization_known = True
 
-    # If leaf events lack per-turn timing (e.g. multi-turn adapter aggregates),
-    # retain process-level wall clock and local resources from parent aggregate spans
-    # WITHOUT fabricating per-turn accumulated_ms or double-counting tokens/costs.
     agg_intervals: list[tuple[float, float]] = []
     if timing_unknown_calls > 0:
         for agg in aggregate_spans:
@@ -538,12 +747,27 @@ def reconcile_event_tree(
     else:
         tok_status = "measured"
 
-    if total_leaf_calls == 0 or cost_known_calls == 0:
-        cost_status = "unavailable"
-    elif cost_unknown_calls > 0:
+    mon_complete = monetary_known_calls > 0 and monetary_missing_calls == 0 and unclassified_legacy_calls == 0 and not cost_integrity_errors
+    mon_subtotal = round(monetary_known_sum, 6) if monetary_known_calls > 0 else None
+    mon_confirmed_total = mon_subtotal if mon_complete else None
+
+    api_complete = api_equiv_known_calls > 0 and api_equiv_missing_calls == 0
+    api_subtotal = round(api_equiv_sum, 6) if api_equiv_known_calls > 0 else None
+    api_total = api_subtotal if api_complete else None
+
+    syn_total = round(synthetic_sum, 6) if synthetic_known_calls > 0 else None
+    legacy_total = round(unclassified_legacy_sum, 6) if unclassified_legacy_calls > 0 else None
+
+    if mon_complete:
+        cost_status = "measured"
+    elif monetary_known_calls > 0:
         cost_status = "estimated"
+    elif api_equiv_known_calls > 0 and synthetic_known_calls == 0:
+        cost_status = "derived"
+    elif synthetic_known_calls > 0 and monetary_missing_calls == 0:
+        cost_status = "synthetic"
     else:
-        cost_status = "measured" if "invoice_actual" in cost_channels_sum else "derived"
+        cost_status = "unavailable"
 
     elapsed_ms = merge_intervals(intervals + agg_intervals)
     if turn_timing_unknown_calls > 0:
@@ -558,6 +782,16 @@ def reconcile_event_tree(
         accumulated_ms_out = round(accumulated_ms, 6)
         overlapping_out = accumulated_ms > elapsed_ms + 1e-6
         per_turn_timing_status = "measured" if timing_known_calls > 0 else "unavailable"
+
+    mon_reasons: list[str] = []
+    if cost_integrity_errors:
+        mon_reasons.append("invalid_cost_input")
+    if unclassified_legacy_calls > 0:
+        mon_reasons.append("unclassified_legacy_cost")
+    if monetary_missing_calls > 0:
+        mon_reasons.append("missing_monetary_cost")
+    if monetary_known_calls == 0 and synthetic_known_calls > 0 and monetary_missing_calls == 0:
+        mon_reasons.append("synthetic_only")
 
     return {
         "leaf_calls": total_leaf_calls,
@@ -579,11 +813,40 @@ def reconcile_event_tree(
         },
         "cost": {
             "status": cost_status,
-            "total_usd": round(cost_sum, 6) if cost_known_calls > 0 else None,
+            "total_usd": mon_subtotal,
+            "confirmed_total_usd": mon_confirmed_total,
+            "known_monetary_subtotal_usd": mon_subtotal,
             "channels": cost_channels_sum,
-            "known_calls": cost_known_calls,
-            "unknown_calls": cost_unknown_calls,
-            "pricing_gaps": cost_unknown_calls,
+            "known_calls": monetary_known_calls,
+            "unknown_calls": monetary_missing_calls,
+            "pricing_gaps": monetary_missing_calls,
+            "integrity_errors": cost_integrity_errors,
+            "monetary": {
+                "confirmed_total_usd": mon_confirmed_total,
+                "known_subtotal_usd": mon_subtotal,
+                "coverage": _build_channel_coverage(
+                    known=monetary_known_calls,
+                    missing=monetary_missing_calls,
+                    inapplicable=monetary_inapplicable_calls,
+                    reason_codes=mon_reasons,
+                ),
+            },
+            "synthetic": {
+                "total_usd": syn_total,
+                "known_calls": synthetic_known_calls,
+                "status": "synthetic" if synthetic_known_calls > 0 else "not_applicable",
+            },
+            "api_equivalent": {
+                "total_usd": api_total,
+                "known_subtotal_usd": api_subtotal,
+                "known_calls": api_equiv_known_calls,
+                "missing_calls": api_equiv_missing_calls,
+                "complete": api_complete,
+                "status": "derived" if api_complete else ("partial" if api_equiv_known_calls > 0 else "unavailable"),
+                "sources": api_equiv_sources,
+                "reason_codes": sorted(set(api_equiv_reasons)),
+            },
+            "unclassified_legacy_usd": legacy_total,
         },
         "latency": {
             "elapsed_ms": elapsed_ms,
@@ -612,9 +875,16 @@ def reconcile_event_tree(
         },
         "by_category": {
             "tokens": by_category_tokens,
-            "cost_usd": by_category_cost,
+            "cost_usd": {k: round(v, 8) for k, v in by_category_monetary_known.items()},
+            "monetary_known_calls": by_category_monetary_known_calls,
+            "synthetic_cost_usd": {k: round(v, 8) for k, v in by_category_synthetic_known.items()},
+            "synthetic_calls": by_category_synthetic_calls,
+            "api_equivalent_cost_usd": {k: round(v, 8) for k, v in by_category_api_equiv_known.items()},
+            "api_equivalent_calls": by_category_api_equiv_calls,
+            "api_equivalent_missing_calls": by_category_api_equiv_missing,
+            "unclassified_legacy_usd": {k: round(v, 8) for k, v in by_category_unclassified_legacy.items()},
             "unknown_tokens_calls": by_category_unknown_tokens,
-            "unknown_cost_calls": by_category_unknown_cost,
+            "unknown_cost_calls": by_category_monetary_missing_calls,
         },
     }
 
@@ -635,7 +905,7 @@ def summarize_latency_samples(samples_ms: Sequence[float]) -> dict[str, Any]:
     """Summarize latency respecting PRD descriptive percentile floors (5 / 40 / 200)."""
     clean = sorted(float(x) for x in samples_ms if isinstance(x, (int, float)) and not isinstance(x, bool))
     n = len(clean)
-    out: dict[str, Any] = {
+    return {
         "n": n,
         "samples_ms": [round(x, 3) for x in clean] if n <= 20 else None,
         "mean_ms": round(sum(clean) / n, 3) if n > 0 else None,
@@ -651,7 +921,6 @@ def summarize_latency_samples(samples_ms: Sequence[float]) -> dict[str, Any]:
         },
         "floors": dict(PERCENTILE_FLOORS),
     }
-    return out
 
 
 def compute_break_even(
@@ -704,6 +973,20 @@ def _clustered_bootstrap_diff_ci(
     }
 
 
+def _attempt_model_identity_defensible(attempt: Mapping[str, Any]) -> bool:
+    """Return True if an attempt has defensible model identity for API-equivalent pricing."""
+    mi = attempt.get("model_identity")
+    if not isinstance(mi, Mapping):
+        return True  # Legacy synthetic/unit-test attempt without explicit model_identity block
+    policy = mi.get("policy")
+    if policy == "not_applicable":
+        return True
+    obs = mi.get("observed")
+    if isinstance(obs, Mapping) and obs.get("model") is not None:
+        return True
+    return False
+
+
 def summarize_study_accounting(
     attempts: Sequence[dict[str, Any]],
     *,
@@ -713,126 +996,330 @@ def summarize_study_accounting(
     setup_effort_seconds: float | None = None,
     setup_cost_usd: float | None = None,
 ) -> dict[str, Any]:
-    """Compute full M1 arm + study accounting from persisted attempt records.
-
-    Exact adherence to PRD Section 6:
-    - Verified success rate = verified successes / eligible attempts.
-    - Infrastructure-invalid attempts excluded from eligible denominator,
-      retained in actual spend.
-    - Zero successes -> `None` per-success ratios + `no_successful_outcome`
-      while retaining actual totals.
-    - Separate participant, setup, rehearsal, grading, training spend -> study total.
-    """
+    """Compute full M1 arm + study accounting with strict channel separation and completeness rules."""
     arms_map: dict[str, list[dict[str, Any]]] = {}
-    all_reconciled_attempts: list[dict[str, Any]] = []
 
+    # Study-wide token tracking
     study_participant_tokens_known = 0
     study_participant_tokens_any = False
     study_participant_tokens_incomplete = False
 
-    study_participant_cost_known = 0.0
-    study_participant_cost_any = False
-    study_participant_cost_incomplete = False
+    # Confirmed monetary accumulators (explicitly separated by scope & role)
+    mon_elig_part_sum = 0.0
+    mon_elig_part_known = 0
+    mon_elig_part_missing = 0
+    mon_elig_part_inapp = 0
 
-    study_grading_cost = 0.0
-    study_grading_any = False
-    eligible_grading_cost = 0.0
-    eligible_grading_any = False
-    study_rehearsal_cost = 0.0
-    study_rehearsal_any = False
-    study_setup_cost = 0.0
-    study_setup_any = False
-    study_training_cost = 0.0
-    study_training_any = False
+    mon_invalid_part_sum = 0.0
+    mon_invalid_part_known = 0
+    mon_invalid_part_missing = 0
+    mon_invalid_part_inapp = 0
+
+    mon_elig_grad_sum = 0.0
+    mon_elig_grad_known = 0
+    mon_elig_grad_missing = 0
+    mon_elig_grad_inapp = 0
+
+    mon_invalid_grad_sum = 0.0
+    mon_invalid_grad_known = 0
+    mon_invalid_grad_missing = 0
+
+    mon_reh_sum = 0.0
+    mon_reh_known = 0
+    mon_reh_missing = 0
+    mon_reh_inapp = 0
+
+    mon_setup_sum = 0.0
+    mon_setup_known = 0
+    mon_setup_missing = 0
+
+    mon_train_sum = 0.0
+    mon_train_known = 0
+    mon_train_missing = 0
+
+    # Synthetic / simulation accumulators (strictly separated from confirmed monetary!)
+    syn_elig_part_sum = 0.0
+    syn_elig_part_known = 0
+    syn_invalid_part_sum = 0.0
+    syn_invalid_part_known = 0
+    syn_elig_grad_sum = 0.0
+    syn_elig_grad_known = 0
+    syn_invalid_grad_sum = 0.0
+    syn_invalid_grad_known = 0
+    syn_reh_sum = 0.0
+    syn_reh_known = 0
+    syn_setup_sum = 0.0
+    syn_setup_known = 0
+    syn_train_sum = 0.0
+    syn_train_known = 0
+
+    # Independent API-equivalent estimate accumulators
+    api_elig_sum = 0.0
+    api_elig_known = 0
+    api_elig_missing = 0
+    api_whole_sum = 0.0
+    api_whole_known = 0
+    api_whole_missing = 0
+    api_sources_all: list[dict[str, Any]] = []
+    api_reasons_all: list[str] = []
+
+    # Unclassified legacy accumulators (never silently upgraded to invoiced!)
+    unclassified_legacy_sum = 0.0
+    unclassified_legacy_any = False
+    unclassified_legacy_elig_any = False
+    cost_integrity_errors_all: list[str] = []
 
     for attempt in attempts:
         arm_name = str(attempt.get("arm") or "default")
-        reconciled = attempt.get("reconciled_usage")
-        if not isinstance(reconciled, dict):
+        # Always re-reconcile from raw events when present so v1 ledgers get v2 separated channels!
+        raw_events = attempt.get("events")
+        if isinstance(raw_events, list) and (raw_events or not isinstance(attempt.get("reconciled_usage"), dict)):
             reconciled = reconcile_event_tree(
-                attempt.get("events") or (),
+                raw_events,
                 pricing_snapshot=pricing_snapshot,
+                model_identity_defensible=_attempt_model_identity_defensible(attempt),
             )
+        else:
+            existing_rec = attempt.get("reconciled_usage")
+            if isinstance(existing_rec, dict) and isinstance(existing_rec.get("cost"), dict) and "monetary" in existing_rec["cost"]:
+                reconciled = existing_rec
+            else:
+                reconciled = reconcile_event_tree(
+                    raw_events or (),
+                    pricing_snapshot=pricing_snapshot,
+                    model_identity_defensible=_attempt_model_identity_defensible(attempt),
+                )
+
         enriched = dict(attempt)
         enriched["reconciled_usage"] = reconciled
-        all_reconciled_attempts.append(enriched)
         arms_map.setdefault(arm_name, []).append(enriched)
 
-        cat_cost = reconciled["by_category"]["cost_usd"]
-        cat_tok = reconciled["by_category"]["tokens"]
-        cat_unk_c = reconciled["by_category"]["unknown_cost_calls"]
-        cat_unk_t = reconciled["by_category"]["unknown_tokens_calls"]
+        by_cat = reconciled["by_category"]
+        cat_tok = by_cat["tokens"]
+        cat_unk_t = by_cat["unknown_tokens_calls"]
+        cat_mon_sum = by_cat["cost_usd"]
+        cat_mon_known = by_cat.get("monetary_known_calls") or {}
+        cat_mon_miss = by_cat["unknown_cost_calls"]
+        cat_syn_sum = by_cat.get("synthetic_cost_usd") or {}
+        cat_syn_calls = by_cat.get("synthetic_calls") or {}
+        cat_api_sum = by_cat.get("api_equivalent_cost_usd") or {}
+        cat_api_calls = by_cat.get("api_equivalent_calls") or {}
+        cat_api_miss = by_cat.get("api_equivalent_missing_calls") or {}
+        cat_leg_sum = by_cat.get("unclassified_legacy_usd") or {}
 
-        # Participant & non-participant category totals across ALL attempts (incl. invalid)
+        for err in reconciled["cost"].get("integrity_errors") or ():
+            cost_integrity_errors_all.append(str(err))
+        for src in reconciled["cost"]["api_equivalent"].get("sources") or ():
+            if src not in api_sources_all:
+                api_sources_all.append(src)
+        for rcode in reconciled["cost"]["api_equivalent"].get("reason_codes") or ():
+            api_reasons_all.append(rcode)
+
+        is_reh = bool(attempt.get("is_rehearsal", False))
+        is_elig = bool(attempt.get("eligible", True) and not is_reh)
+        is_infra_invalid = bool(not attempt.get("eligible", True) and not is_reh)
+
+        # Tokens
         if cat_tok.get("participant") is not None:
             study_participant_tokens_known += int(cat_tok["participant"])
             study_participant_tokens_any = True
         if cat_unk_t.get("participant", 0) > 0:
             study_participant_tokens_incomplete = True
 
-        if cat_cost.get("participant") is not None:
-            study_participant_cost_known = round(study_participant_cost_known + float(cat_cost["participant"]), 8)
-            study_participant_cost_any = True
-        if cat_unk_c.get("participant", 0) > 0:
-            study_participant_cost_incomplete = True
+        # Participant cost by scope (eligible vs infra-invalid)
+        if is_elig:
+            if cat_mon_known.get("participant", 0) > 0:
+                mon_elig_part_sum = round(mon_elig_part_sum + float(cat_mon_sum.get("participant", 0.0)), 8)
+                mon_elig_part_known += int(cat_mon_known["participant"])
+            mon_elig_part_missing += int(cat_mon_miss.get("participant", 0))
+            if cat_syn_calls.get("participant", 0) > 0:
+                syn_elig_part_sum = round(syn_elig_part_sum + float(cat_syn_sum.get("participant", 0.0)), 8)
+                syn_elig_part_known += int(cat_syn_calls["participant"])
+                mon_elig_part_inapp += int(cat_syn_calls["participant"])
+            if cat_api_calls.get("participant", 0) > 0:
+                api_elig_sum = round(api_elig_sum + float(cat_api_sum.get("participant", 0.0)), 8)
+                api_elig_known += int(cat_api_calls["participant"])
+                api_whole_sum = round(api_whole_sum + float(cat_api_sum.get("participant", 0.0)), 8)
+                api_whole_known += int(cat_api_calls["participant"])
+            api_elig_missing += int(cat_api_miss.get("participant", 0))
+            api_whole_missing += int(cat_api_miss.get("participant", 0))
+            if cat_leg_sum.get("participant") is not None:
+                unclassified_legacy_sum = round(unclassified_legacy_sum + float(cat_leg_sum["participant"]), 8)
+                unclassified_legacy_any = True
+                unclassified_legacy_elig_any = True
+        elif is_infra_invalid:
+            if cat_mon_known.get("participant", 0) > 0:
+                mon_invalid_part_sum = round(mon_invalid_part_sum + float(cat_mon_sum.get("participant", 0.0)), 8)
+                mon_invalid_part_known += int(cat_mon_known["participant"])
+            mon_invalid_part_missing += int(cat_mon_miss.get("participant", 0))
+            if cat_syn_calls.get("participant", 0) > 0:
+                syn_invalid_part_sum = round(syn_invalid_part_sum + float(cat_syn_sum.get("participant", 0.0)), 8)
+                syn_invalid_part_known += int(cat_syn_calls["participant"])
+                mon_invalid_part_inapp += int(cat_syn_calls["participant"])
+            if cat_api_calls.get("participant", 0) > 0:
+                api_whole_sum = round(api_whole_sum + float(cat_api_sum.get("participant", 0.0)), 8)
+                api_whole_known += int(cat_api_calls["participant"])
+            api_whole_missing += int(cat_api_miss.get("participant", 0))
+            if cat_leg_sum.get("participant") is not None:
+                unclassified_legacy_sum = round(unclassified_legacy_sum + float(cat_leg_sum["participant"]), 8)
+                unclassified_legacy_any = True
 
-        is_eligible_attempt = bool(attempt.get("eligible", True) and not attempt.get("is_rehearsal", False))
-        if cat_cost.get("grading") is not None:
-            study_grading_cost = round(study_grading_cost + float(cat_cost["grading"]), 8)
-            study_grading_any = True
-            if is_eligible_attempt:
-                eligible_grading_cost = round(eligible_grading_cost + float(cat_cost["grading"]), 8)
-                eligible_grading_any = True
-        if cat_cost.get("rehearsal") is not None:
-            study_rehearsal_cost = round(study_rehearsal_cost + float(cat_cost["rehearsal"]), 8)
-            study_rehearsal_any = True
-        if cat_cost.get("setup") is not None:
-            study_setup_cost = round(study_setup_cost + float(cat_cost["setup"]), 8)
-            study_setup_any = True
-        if cat_cost.get("training") is not None:
-            study_training_cost = round(study_training_cost + float(cat_cost["training"]), 8)
-            study_training_any = True
+        # Rehearsal category events
+        if cat_mon_known.get("rehearsal", 0) > 0:
+            mon_reh_sum = round(mon_reh_sum + float(cat_mon_sum.get("rehearsal", 0.0)), 8)
+            mon_reh_known += int(cat_mon_known["rehearsal"])
+        mon_reh_missing += int(cat_mon_miss.get("rehearsal", 0))
+        if cat_syn_calls.get("rehearsal", 0) > 0:
+            syn_reh_sum = round(syn_reh_sum + float(cat_syn_sum.get("rehearsal", 0.0)), 8)
+            syn_reh_known += int(cat_syn_calls["rehearsal"])
+            mon_reh_inapp += int(cat_syn_calls["rehearsal"])
+        if cat_api_calls.get("rehearsal", 0) > 0:
+            api_whole_sum = round(api_whole_sum + float(cat_api_sum.get("rehearsal", 0.0)), 8)
+            api_whole_known += int(cat_api_calls["rehearsal"])
+        api_whole_missing += int(cat_api_miss.get("rehearsal", 0))
+        if cat_leg_sum.get("rehearsal") is not None:
+            unclassified_legacy_sum = round(unclassified_legacy_sum + float(cat_leg_sum["rehearsal"]), 8)
+            unclassified_legacy_any = True
 
-        # Also incorporate explicit grader_cost_usd on verdict ONLY if no grader span event was already recorded
-        verdict = attempt.get("verdict") or {}
+        # Grading category events
+        if cat_mon_known.get("grading", 0) > 0:
+            g_val = float(cat_mon_sum.get("grading", 0.0))
+            g_cnt = int(cat_mon_known["grading"])
+            if is_elig:
+                mon_elig_grad_sum = round(mon_elig_grad_sum + g_val, 8)
+                mon_elig_grad_known += g_cnt
+            else:
+                mon_invalid_grad_sum = round(mon_invalid_grad_sum + g_val, 8)
+                mon_invalid_grad_known += g_cnt
+        if cat_mon_miss.get("grading", 0) > 0:
+            if is_elig:
+                mon_elig_grad_missing += int(cat_mon_miss["grading"])
+            else:
+                mon_invalid_grad_missing += int(cat_mon_miss["grading"])
+        if cat_syn_calls.get("grading", 0) > 0:
+            sg_val = float(cat_syn_sum.get("grading", 0.0))
+            sg_cnt = int(cat_syn_calls["grading"])
+            if is_elig:
+                syn_elig_grad_sum = round(syn_elig_grad_sum + sg_val, 8)
+                syn_elig_grad_known += sg_cnt
+                mon_elig_grad_inapp += sg_cnt
+            elif is_reh:
+                syn_reh_sum = round(syn_reh_sum + sg_val, 8)
+                syn_reh_known += sg_cnt
+                mon_reh_inapp += sg_cnt
+            else:
+                syn_invalid_grad_sum = round(syn_invalid_grad_sum + sg_val, 8)
+                syn_invalid_grad_known += sg_cnt
+        if cat_leg_sum.get("grading") is not None:
+            unclassified_legacy_sum = round(unclassified_legacy_sum + float(cat_leg_sum["grading"]), 8)
+            unclassified_legacy_any = True
+            if is_elig:
+                unclassified_legacy_elig_any = True
+
+        # Setup & training category events
+        if cat_mon_known.get("setup", 0) > 0:
+            mon_setup_sum = round(mon_setup_sum + float(cat_mon_sum.get("setup", 0.0)), 8)
+            mon_setup_known += int(cat_mon_known["setup"])
+        mon_setup_missing += int(cat_mon_miss.get("setup", 0))
+        if cat_syn_calls.get("setup", 0) > 0:
+            syn_setup_sum = round(syn_setup_sum + float(cat_syn_sum.get("setup", 0.0)), 8)
+            syn_setup_known += int(cat_syn_calls["setup"])
+
+        if cat_mon_known.get("training", 0) > 0:
+            mon_train_sum = round(mon_train_sum + float(cat_mon_sum.get("training", 0.0)), 8)
+            mon_train_known += int(cat_mon_known["training"])
+        mon_train_missing += int(cat_mon_miss.get("training", 0))
+        if cat_syn_calls.get("training", 0) > 0:
+            syn_train_sum = round(syn_train_sum + float(cat_syn_sum.get("training", 0.0)), 8)
+            syn_train_known += int(cat_syn_calls["training"])
+
+        # Fallback to verdict.grader_cost_usd ONLY if no grader span event exists,
+        # strictly respecting explicit provenance (`grader_cost_basis`) without silently upgrading legacy rows!
+        verdict = attempt.get("verdict") if isinstance(attempt.get("verdict"), dict) else {}
         has_grader_event = any(
             isinstance(ev, dict) and (ev.get("phase") == "grader" or ev.get("category") == "grading")
-            for ev in (attempt.get("events") or ())
+            for ev in (raw_events or ())
         )
-        if isinstance(verdict, dict) and verdict.get("grader_cost_usd") is not None:
-            if cat_cost.get("grading") is None and not has_grader_event:
-                gc = float(verdict["grader_cost_usd"])
-                if is_eligible_attempt:
-                    study_grading_cost = round(study_grading_cost + gc, 8)
-                    study_grading_any = True
-                    eligible_grading_cost = round(eligible_grading_cost + gc, 8)
-                    eligible_grading_any = True
-                elif attempt.get("is_rehearsal", False):
-                    study_rehearsal_cost = round(study_rehearsal_cost + gc, 8)
-                    study_rehearsal_any = True
+        if not has_grader_event and isinstance(verdict, dict) and verdict.get("grader_cost_usd") is not None:
+            gc_val, gc_err = _parse_nonneg_float(verdict["grader_cost_usd"], "verdict.grader_cost_usd")
+            if gc_err:
+                cost_integrity_errors_all.append(gc_err)
+            elif gc_val is not None:
+                gbasis = verdict.get("grader_cost_basis")
+                if gbasis == "invoice_actual":
+                    if is_elig:
+                        mon_elig_grad_sum = round(mon_elig_grad_sum + gc_val, 8)
+                        mon_elig_grad_known += 1
+                    elif is_reh:
+                        mon_reh_sum = round(mon_reh_sum + gc_val, 8)
+                        mon_reh_known += 1
+                    else:
+                        mon_invalid_grad_sum = round(mon_invalid_grad_sum + gc_val, 8)
+                        mon_invalid_grad_known += 1
+                elif gbasis == "synthetic_fixture":
+                    if is_elig:
+                        syn_elig_grad_sum = round(syn_elig_grad_sum + gc_val, 8)
+                        syn_elig_grad_known += 1
+                        mon_elig_grad_inapp += 1
+                    elif is_reh:
+                        syn_reh_sum = round(syn_reh_sum + gc_val, 8)
+                        syn_reh_known += 1
+                        mon_reh_inapp += 1
+                    else:
+                        syn_invalid_grad_sum = round(syn_invalid_grad_sum + gc_val, 8)
+                        syn_invalid_grad_known += 1
+                elif gbasis == "not_applicable" or (gbasis is None and gc_val == 0.0):
+                    pass
                 else:
-                    study_grading_cost = round(study_grading_cost + gc, 8)
-                    study_grading_any = True
+                    # Unknown legacy provenance: preserve amount visibly WITHOUT promoting to invoice_actual!
+                    unclassified_legacy_sum = round(unclassified_legacy_sum + gc_val, 8)
+                    unclassified_legacy_any = True
+                    if is_elig:
+                        unclassified_legacy_elig_any = True
 
     # Reconcile standalone study-level events (e.g. rehearsal, setup, grading, training)
     if non_participant_events:
         np_rec = reconcile_event_tree(non_participant_events, pricing_snapshot=pricing_snapshot)
-        np_cost = np_rec["by_category"]["cost_usd"]
-        if np_cost.get("grading") is not None:
-            study_grading_cost = round(study_grading_cost + float(np_cost["grading"]), 8)
-            study_grading_any = True
-            eligible_grading_cost = round(eligible_grading_cost + float(np_cost["grading"]), 8)
-            eligible_grading_any = True
-        if np_cost.get("rehearsal") is not None:
-            study_rehearsal_cost = round(study_rehearsal_cost + float(np_cost["rehearsal"]), 8)
-            study_rehearsal_any = True
-        if np_cost.get("setup") is not None:
-            study_setup_cost = round(study_setup_cost + float(np_cost["setup"]), 8)
-            study_setup_any = True
-        if np_cost.get("training") is not None:
-            study_training_cost = round(study_training_cost + float(np_cost["training"]), 8)
-            study_training_any = True
+        np_by = np_rec["by_category"]
+        np_mon = np_by["cost_usd"]
+        np_mon_k = np_by.get("monetary_known_calls") or {}
+        np_mon_m = np_by["unknown_cost_calls"]
+        np_syn = np_by.get("synthetic_cost_usd") or {}
+        np_syn_c = np_by.get("synthetic_calls") or {}
 
+        if np_mon_k.get("grading", 0) > 0:
+            mon_elig_grad_sum = round(mon_elig_grad_sum + float(np_mon.get("grading", 0.0)), 8)
+            mon_elig_grad_known += int(np_mon_k["grading"])
+        mon_elig_grad_missing += int(np_mon_m.get("grading", 0))
+        if np_syn_c.get("grading", 0) > 0:
+            syn_elig_grad_sum = round(syn_elig_grad_sum + float(np_syn.get("grading", 0.0)), 8)
+            syn_elig_grad_known += int(np_syn_c["grading"])
+
+        if np_mon_k.get("rehearsal", 0) > 0:
+            mon_reh_sum = round(mon_reh_sum + float(np_mon.get("rehearsal", 0.0)), 8)
+            mon_reh_known += int(np_mon_k["rehearsal"])
+        mon_reh_missing += int(np_mon_m.get("rehearsal", 0))
+        if np_syn_c.get("rehearsal", 0) > 0:
+            syn_reh_sum = round(syn_reh_sum + float(np_syn.get("rehearsal", 0.0)), 8)
+            syn_reh_known += int(np_syn_c["rehearsal"])
+
+        if np_mon_k.get("setup", 0) > 0:
+            mon_setup_sum = round(mon_setup_sum + float(np_mon.get("setup", 0.0)), 8)
+            mon_setup_known += int(np_mon_k["setup"])
+        mon_setup_missing += int(np_mon_m.get("setup", 0))
+        if np_syn_c.get("setup", 0) > 0:
+            syn_setup_sum = round(syn_setup_sum + float(np_syn.get("setup", 0.0)), 8)
+            syn_setup_known += int(np_syn_c["setup"])
+
+        if np_mon_k.get("training", 0) > 0:
+            mon_train_sum = round(mon_train_sum + float(np_mon.get("training", 0.0)), 8)
+            mon_train_known += int(np_mon_k["training"])
+        mon_train_missing += int(np_mon_m.get("training", 0))
+        if np_syn_c.get("training", 0) > 0:
+            syn_train_sum = round(syn_train_sum + float(np_syn.get("training", 0.0)), 8)
+            syn_train_known += int(np_syn_c["training"])
+
+    # Per-arm summaries
     arm_summaries: dict[str, dict[str, Any]] = {}
     study_infra_invalid_attempts = 0
     study_all_wall_seconds = 0.0
@@ -849,18 +1336,36 @@ def summarize_study_accounting(
         false_successes = [a for a in eligible if a.get("participant_claimed_success") and not bool((a.get("verdict") or {}).get("passed"))]
         study_infra_invalid_attempts += len(infra_invalid_items)
 
-        # Eligible participant tokens & spend
         elig_tok_sum = 0
         elig_tok_known = 0
         elig_tok_missing = 0
-        elig_cost_sum = 0.0
-        elig_cost_known = 0
-        elig_cost_missing = 0
-
         all_tok_sum = 0
         all_tok_known = 0
-        all_cost_sum = 0.0
-        all_cost_known = 0
+
+        # Confirmed monetary participant accumulators for this arm
+        elig_mon_sum = 0.0
+        elig_mon_known = 0
+        elig_mon_any_confirmed = False
+        elig_mon_missing = 0
+        elig_mon_inapp = 0
+        all_mon_sum = 0.0
+        all_mon_known = 0
+        all_mon_any_confirmed = False
+        all_mon_missing = 0
+
+        # Synthetic participant accumulators for this arm
+        elig_syn_sum = 0.0
+        elig_syn_known = 0
+        all_syn_sum = 0.0
+        all_syn_known = 0
+
+        # API-equivalent participant accumulators for this arm
+        elig_api_sum = 0.0
+        elig_api_known = 0
+        elig_api_missing = 0
+        all_api_sum = 0.0
+        all_api_known = 0
+        arm_api_reasons: list[str] = []
 
         elig_wall_sec_sum = 0.0
         all_non_rehearsal_wall_sec_sum = 0.0
@@ -870,36 +1375,46 @@ def summarize_study_accounting(
         failure_latencies_ms: list[float] = []
         interventions_total = 0
         avoidable_rescues = 0
-        known_invoiced_usd = 0.0
-        known_invoiced_any = False
-        est_api_equiv_usd = 0.0
-        est_api_equiv_any = False
 
         for a in items:
             rec = a["reconciled_usage"]
-            p_tok = rec["by_category"]["tokens"].get("participant")
-            p_unk_t = rec["by_category"]["unknown_tokens_calls"].get("participant", 0)
-            p_cost = rec["by_category"]["cost_usd"].get("participant")
-            p_unk_c = rec["by_category"]["unknown_cost_calls"].get("participant", 0)
+            by_c = rec["by_category"]
+            p_tok = by_c["tokens"].get("participant")
+            p_unk_t = by_c["unknown_tokens_calls"].get("participant", 0)
+            p_mon_k = (by_c.get("monetary_known_calls") or {}).get("participant", 0)
+            p_mon_sum = by_c["cost_usd"].get("participant")
+            p_mon_miss = by_c["unknown_cost_calls"].get("participant", 0)
+            p_syn_k = (by_c.get("synthetic_calls") or {}).get("participant", 0)
+            p_syn_sum = (by_c.get("synthetic_cost_usd") or {}).get("participant")
+            p_api_k = (by_c.get("api_equivalent_calls") or {}).get("participant", 0)
+            p_api_sum = (by_c.get("api_equivalent_cost_usd") or {}).get("participant")
+            p_api_miss = (by_c.get("api_equivalent_missing_calls") or {}).get("participant", 0)
+            for rc in rec["cost"]["api_equivalent"].get("reason_codes") or ():
+                arm_api_reasons.append(rc)
+
             wall_ms_any = float(a.get("elapsed_ms", rec["latency"]["elapsed_ms"]) or 0.0)
             study_all_wall_seconds += wall_ms_any / 1000.0
             if not a.get("is_rehearsal", False):
                 all_non_rehearsal_wall_sec_sum += wall_ms_any / 1000.0
 
-            ch_map = rec["cost"].get("channels") or {}
-            if "invoice_actual" in ch_map and p_cost is not None:
-                known_invoiced_usd = round(known_invoiced_usd + float(p_cost), 8)
-                known_invoiced_any = True
-            if "published_rate_equivalent" in ch_map and p_cost is not None:
-                est_api_equiv_usd = round(est_api_equiv_usd + float(p_cost), 8)
-                est_api_equiv_any = True
-
             if p_tok is not None:
                 all_tok_sum += int(p_tok)
                 all_tok_known += 1
-            if p_cost is not None:
-                all_cost_sum = round(all_cost_sum + float(p_cost), 8)
-                all_cost_known += 1
+
+            if not a.get("is_rehearsal", False):
+                if p_mon_k > 0 and p_mon_sum is not None:
+                    all_mon_sum = round(all_mon_sum + float(p_mon_sum), 8)
+                    all_mon_any_confirmed = True
+                    if p_mon_miss == 0:
+                        all_mon_known += 1
+                if p_mon_miss > 0:
+                    all_mon_missing += 1
+                if p_syn_k > 0 and p_syn_sum is not None:
+                    all_syn_sum = round(all_syn_sum + float(p_syn_sum), 8)
+                    all_syn_known += 1
+                if p_api_k > 0 and p_api_sum is not None:
+                    all_api_sum = round(all_api_sum + float(p_api_sum), 8)
+                    all_api_known += 1
 
             if a in eligible:
                 if p_tok is not None and p_unk_t == 0:
@@ -910,13 +1425,29 @@ def summarize_study_accounting(
                         elig_tok_sum += int(p_tok)
                     elig_tok_missing += 1
 
-                if p_cost is not None and p_unk_c == 0:
-                    elig_cost_sum = round(elig_cost_sum + float(p_cost), 8)
-                    elig_cost_known += 1
+                if p_mon_k > 0 and p_mon_miss == 0 and p_mon_sum is not None:
+                    elig_mon_sum = round(elig_mon_sum + float(p_mon_sum), 8)
+                    elig_mon_known += 1
+                    elig_mon_any_confirmed = True
+                elif p_syn_k > 0 and p_mon_k == 0 and p_mon_miss == 0:
+                    elig_mon_inapp += 1
                 else:
-                    if p_cost is not None:
-                        elig_cost_sum = round(elig_cost_sum + float(p_cost), 8)
-                    elig_cost_missing += 1
+                    if p_mon_k > 0 and p_mon_sum is not None:
+                        elig_mon_sum = round(elig_mon_sum + float(p_mon_sum), 8)
+                        elig_mon_any_confirmed = True
+                    elig_mon_missing += 1
+
+                if p_syn_k > 0 and p_syn_sum is not None:
+                    elig_syn_sum = round(elig_syn_sum + float(p_syn_sum), 8)
+                    elig_syn_known += 1
+
+                if p_api_k > 0 and p_api_miss == 0 and p_api_sum is not None:
+                    elig_api_sum = round(elig_api_sum + float(p_api_sum), 8)
+                    elig_api_known += 1
+                elif p_syn_k == 0:
+                    if p_api_k > 0 and p_api_sum is not None:
+                        elig_api_sum = round(elig_api_sum + float(p_api_sum), 8)
+                    elig_api_missing += 1
 
                 wall_ms = float(a.get("elapsed_ms", rec["latency"]["elapsed_ms"]))
                 raw_accum = rec["latency"]["accumulated_ms"]
@@ -941,15 +1472,29 @@ def summarize_study_accounting(
         first_pass_rate = round(len(first_pass) / n_elig, 6) if n_elig > 0 else None
 
         tok_complete = n_elig > 0 and elig_tok_missing == 0 and elig_tok_known == n_elig
-        cost_complete = n_elig > 0 and elig_cost_missing == 0 and elig_cost_known == n_elig
 
-        tokens_per_attempt = round(elig_tok_sum / n_elig, 4) if (n_elig > 0 and elig_tok_known > 0 and elig_tok_missing == 0) else None
+        # Confirmed monetary arm completeness: EVERY eligible attempt must have confirmed monetary cost!
+        mon_elig_complete = n_elig > 0 and elig_mon_missing == 0 and elig_mon_inapp == 0 and elig_mon_known == n_elig
+        mon_all_complete = len(eligible) + len(infra_invalid_items) > 0 and all_mon_missing == 0 and all_mon_known == (len(eligible) + len(infra_invalid_items))
+        arm_mon_subtotal = round(elig_mon_sum, 6) if elig_mon_any_confirmed else None
+        arm_all_mon_subtotal = round(all_mon_sum, 6) if all_mon_any_confirmed else None
+
+        syn_elig_complete = n_elig > 0 and elig_syn_known == n_elig and elig_mon_known == 0 and elig_mon_missing == 0
+        api_elig_complete = n_elig > 0 and elig_api_missing == 0 and elig_api_known == n_elig
+
+        tokens_per_attempt = round(elig_tok_sum / n_elig, 4) if tok_complete else None
         tokens_per_success = round(elig_tok_sum / n_succ, 4) if (n_succ > 0 and tok_complete) else None
-        cost_per_success = round(elig_cost_sum / n_succ, 6) if (n_succ > 0 and cost_complete) else None
+
+        cost_per_attempt = round(elig_mon_sum / n_elig, 6) if mon_elig_complete else None
+        cost_per_success = round(elig_mon_sum / n_succ, 6) if (n_succ > 0 and mon_elig_complete) else None
+        syn_per_attempt = round(elig_syn_sum / n_elig, 6) if syn_elig_complete else None
+        syn_per_success = round(elig_syn_sum / n_succ, 6) if (n_succ > 0 and syn_elig_complete) else None
         attempt_sec_per_success = round(elig_wall_sec_sum / n_succ, 6) if n_succ > 0 else None
 
         cost_reason_codes: list[str] = []
-        if not cost_complete:
+        if syn_elig_complete:
+            cost_reason_codes.append("simulation_only_not_real_money")
+        elif not mon_elig_complete:
             cost_reason_codes.append("participant_cost_unavailable")
 
         arm_summaries[arm_name] = {
@@ -982,20 +1527,47 @@ def summarize_study_accounting(
                 },
             },
             "cost": {
-                "eligible_total_usd": round(elig_cost_sum, 6) if (elig_cost_known > 0 or elig_cost_sum > 0.0) else None,
-                "all_run_total_usd": round(all_cost_sum, 6) if all_cost_known > 0 else None,
+                "eligible_total_usd": round(elig_mon_sum, 6) if mon_elig_complete else None,
+                "known_monetary_subtotal_usd": arm_mon_subtotal,
+                "all_run_total_usd": round(all_mon_sum, 6) if mon_all_complete else None,
+                "all_run_known_monetary_subtotal_usd": arm_all_mon_subtotal,
+                "per_eligible_attempt_usd": cost_per_attempt,
                 "per_verified_success_usd": cost_per_success,
                 "coverage": {
-                    "known_attempts": elig_cost_known,
-                    "missing_attempts": elig_cost_missing,
-                    "complete": cost_complete,
+                    "known_attempts": elig_mon_known,
+                    "missing_attempts": elig_mon_missing,
+                    "inapplicable_attempts": elig_mon_inapp,
+                    "complete": mon_elig_complete,
+                    "status": (
+                        "not_applicable"
+                        if (elig_mon_known == 0 and elig_mon_missing == 0 and elig_mon_inapp > 0)
+                        else ("complete" if mon_elig_complete else ("partial" if arm_mon_subtotal is not None else "unavailable"))
+                    ),
                 },
-                "bargain_ranking_eligible": cost_complete,
+                "bargain_ranking_eligible": mon_elig_complete,
+                "simulation_ranking_eligible": syn_elig_complete,
+                "simulation_only": syn_elig_complete,
                 "reason_codes": cost_reason_codes,
+                "synthetic": {
+                    "eligible_total_usd": round(elig_syn_sum, 6) if elig_syn_known > 0 else None,
+                    "all_run_total_usd": round(all_syn_sum, 6) if all_syn_known > 0 else None,
+                    "per_eligible_attempt_usd": syn_per_attempt,
+                    "per_verified_success_usd": syn_per_success,
+                    "complete": syn_elig_complete,
+                    "simulation_only": True,
+                },
+                "api_equivalent": {
+                    "eligible_total_usd": round(elig_api_sum, 6) if api_elig_complete else None,
+                    "known_subtotal_usd": round(elig_api_sum, 6) if elig_api_known > 0 else None,
+                    "all_run_total_usd": round(all_api_sum, 6) if all_api_known > 0 else None,
+                    "complete": api_elig_complete,
+                    "reason_codes": sorted(set(arm_api_reasons)),
+                },
                 "channels_summary": {
                     "subscription_invoiced_usd": metric(None, units="USD", source="subscription_unpriced", status="unavailable"),
-                    "known_invoiced_usd": metric(round(known_invoiced_usd, 6) if known_invoiced_any else None, units="USD", source="invoice_actual", status="measured" if known_invoiced_any else "unavailable"),
-                    "estimated_api_equivalent_usd": metric(round(est_api_equiv_usd, 6) if est_api_equiv_any else None, units="USD", source="published_rate_equivalent", status="derived" if est_api_equiv_any else "unavailable"),
+                    "known_invoiced_usd": metric(arm_all_mon_subtotal, units="USD", source="invoice_actual", status="measured" if arm_all_mon_subtotal is not None else "unavailable"),
+                    "estimated_api_equivalent_usd": metric(round(all_api_sum, 6) if all_api_known > 0 else None, units="USD", source="published_rate_equivalent", status="derived" if all_api_known > 0 else "unavailable"),
+                    "synthetic_fixture_usd": metric(round(all_syn_sum, 6) if all_syn_known > 0 else None, units="USD", source="synthetic_fixture", status="synthetic" if all_syn_known > 0 else "unavailable"),
                 },
             },
             "latency": {
@@ -1043,6 +1615,7 @@ def summarize_study_accounting(
             quality_diffs: list[float] = []
             cluster_quality: dict[str, list[float]] = {}
             money_diffs: list[float] = []
+            syn_diffs: list[float] = []
             token_diffs: list[int] = []
             intervention_diffs: list[int] = []
 
@@ -1053,23 +1626,37 @@ def summarize_study_accounting(
                 o_pass = 1.0 if bool((oa.get("verdict") or {}).get("passed")) else 0.0
                 q_diff = o_pass - b_pass
                 quality_diffs.append(q_diff)
-                cluster_key = str(oa.get("family_id") or oa.get("seed") or k)
-                cluster_quality.setdefault(cluster_key, []).append(q_diff)
+                cluster_quality.setdefault(str(ba.get("case_id") or k), []).append(q_diff)
 
-                if b_pass == 1.0 and o_pass == 1.0:
+                if b_pass > 0.0 and o_pass > 0.0:
                     b_s = float(ba.get("elapsed_ms", ba["reconciled_usage"]["latency"]["elapsed_ms"])) / 1000.0
                     o_s = float(oa.get("elapsed_ms", oa["reconciled_usage"]["latency"]["elapsed_ms"])) / 1000.0
                     both_pass_time_diffs_s.append(o_s - b_s)
                 else:
                     unmatched_count += 1
 
-                bc = ba["reconciled_usage"]["by_category"]["cost_usd"].get("participant")
-                oc = oa["reconciled_usage"]["by_category"]["cost_usd"].get("participant")
-                if bc is not None and oc is not None:
-                    money_diffs.append(float(oc) - float(bc))
+                # Confirmed monetary delta ONLY when both arms have confirmed monetary participant costs!
+                b_by = ba["reconciled_usage"]["by_category"]
+                o_by = oa["reconciled_usage"]["by_category"]
+                b_mk = (b_by.get("monetary_known_calls") or {}).get("participant", 0) > 0 and b_by["unknown_cost_calls"].get("participant", 0) == 0
+                o_mk = (o_by.get("monetary_known_calls") or {}).get("participant", 0) > 0 and o_by["unknown_cost_calls"].get("participant", 0) == 0
+                if b_mk and o_mk:
+                    bc = b_by["cost_usd"].get("participant")
+                    oc = o_by["cost_usd"].get("participant")
+                    if bc is not None and oc is not None:
+                        money_diffs.append(float(oc) - float(bc))
 
-                bt = ba["reconciled_usage"]["by_category"]["tokens"].get("participant")
-                ot = oa["reconciled_usage"]["by_category"]["tokens"].get("participant")
+                # Separate synthetic delta ONLY when both arms have synthetic participant costs!
+                b_sk = (b_by.get("synthetic_calls") or {}).get("participant", 0) > 0
+                o_sk = (o_by.get("synthetic_calls") or {}).get("participant", 0) > 0
+                if b_sk and o_sk:
+                    bs = (b_by.get("synthetic_cost_usd") or {}).get("participant")
+                    os_v = (o_by.get("synthetic_cost_usd") or {}).get("participant")
+                    if bs is not None and os_v is not None:
+                        syn_diffs.append(float(os_v) - float(bs))
+
+                bt = b_by["tokens"].get("participant")
+                ot = o_by["tokens"].get("participant")
                 if bt is not None and ot is not None:
                     token_diffs.append(int(ot) - int(bt))
 
@@ -1079,7 +1666,11 @@ def summarize_study_accounting(
 
             mean_q_pp = round((sum(quality_diffs) / len(quality_diffs)) * 100.0, 4) if quality_diffs else None
             mean_time_saved_s = round(-sum(both_pass_time_diffs_s) / len(both_pass_time_diffs_s), 6) if both_pass_time_diffs_s else None
-            mean_cost_saved_usd = round(-sum(money_diffs) / len(money_diffs), 6) if money_diffs else None
+            mon_pair_complete = len(shared_keys) > 0 and len(money_diffs) == len(shared_keys)
+            syn_pair_complete = len(shared_keys) > 0 and len(syn_diffs) == len(shared_keys)
+            mean_cost_delta = round(sum(money_diffs) / len(money_diffs), 6) if mon_pair_complete else None
+            mean_cost_saved_usd = round(-mean_cost_delta, 6) if mean_cost_delta is not None else None
+            mean_syn_delta = round(sum(syn_diffs) / len(syn_diffs), 6) if syn_pair_complete else None
 
             paired_comparisons[f"{other_name}_vs_{base_name}"] = {
                 "baseline_arm": base_name,
@@ -1091,7 +1682,9 @@ def summarize_study_accounting(
                 "success_delta_pp": mean_q_pp,
                 "clustered_ci_95_quality_diff": _clustered_bootstrap_diff_ci(cluster_quality),
                 "both_pass_mean_time_delta_seconds": round(sum(both_pass_time_diffs_s) / len(both_pass_time_diffs_s), 6) if both_pass_time_diffs_s else None,
-                "mean_cost_delta_usd": round(sum(money_diffs) / len(money_diffs), 6) if money_diffs else None,
+                "mean_cost_delta_usd": mean_cost_delta,
+                "mean_synthetic_cost_delta_usd": mean_syn_delta,
+                "simulation_only_cost_comparison": bool(syn_pair_complete and not mon_pair_complete),
                 "mean_token_delta": round(sum(token_diffs) / len(token_diffs), 4) if token_diffs else None,
                 "mean_intervention_delta": round(sum(intervention_diffs) / len(intervention_diffs), 4) if intervention_diffs else None,
                 "break_even": compute_break_even(
@@ -1102,48 +1695,230 @@ def summarize_study_accounting(
                 ),
             }
 
-    # Eligible study cost = eligible participant + grading (excluding invalid/rehearsal)
-    eligible_participant_cost = sum(
-        float(summary["cost"]["eligible_total_usd"] or 0.0)
-        for summary in arm_summaries.values()
-        if summary["cost"]["eligible_total_usd"] is not None
-    )
-    eligible_participant_cost_any = any(
-        summary["cost"]["eligible_total_usd"] is not None
-        for summary in arm_summaries.values()
-    )
+    # Study-level Confirmed Monetary Scope Completeness & Totals
+    part_mon_known_total = mon_elig_part_known + mon_invalid_part_known
+    part_mon_missing_total = mon_elig_part_missing + mon_invalid_part_missing
+    part_mon_inapp_total = mon_elig_part_inapp + mon_invalid_part_inapp
+    part_mon_sum_total = round(mon_elig_part_sum + mon_invalid_part_sum, 6)
 
-    eligible_study_usd = (
-        round(eligible_participant_cost + (eligible_grading_cost if eligible_grading_any else 0.0), 6)
-        if (eligible_participant_cost_any or eligible_grading_any)
+    elig_mon_known_total = mon_elig_part_known + mon_elig_grad_known
+    elig_mon_missing_total = mon_elig_part_missing + mon_elig_grad_missing
+    elig_mon_inapp_total = mon_elig_part_inapp + mon_elig_grad_inapp
+    elig_mon_subtotal = round(mon_elig_part_sum + mon_elig_grad_sum, 6) if elig_mon_known_total > 0 else None
+
+    whole_mon_known_total = (
+        mon_elig_part_known
+        + mon_invalid_part_known
+        + mon_elig_grad_known
+        + mon_invalid_grad_known
+        + mon_reh_known
+        + mon_setup_known
+        + mon_train_known
+    )
+    whole_mon_missing_total = (
+        mon_elig_part_missing
+        + mon_invalid_part_missing
+        + mon_elig_grad_missing
+        + mon_invalid_grad_missing
+        + mon_reh_missing
+        + mon_setup_missing
+        + mon_train_missing
+    )
+    whole_mon_inapp_total = mon_elig_part_inapp + mon_invalid_part_inapp + mon_elig_grad_inapp + mon_reh_inapp
+    whole_mon_subtotal = (
+        round(
+            mon_elig_part_sum
+            + mon_invalid_part_sum
+            + mon_elig_grad_sum
+            + mon_invalid_grad_sum
+            + mon_reh_sum
+            + mon_setup_sum
+            + mon_train_sum,
+            6,
+        )
+        if whole_mon_known_total > 0
         else None
     )
-    actual_study_parts = [
-        v for v, present in (
-            (study_participant_cost_known, study_participant_cost_any),
-            (study_grading_cost, study_grading_any),
-            (study_rehearsal_cost, study_rehearsal_any),
-            (study_setup_cost, study_setup_any),
-            (study_training_cost, study_training_any),
+
+    elig_reasons: list[str] = []
+    if mon_elig_part_missing > 0:
+        elig_reasons.append("missing_eligible_participant_cost")
+    if mon_elig_grad_missing > 0:
+        elig_reasons.append("missing_eligible_grading_cost")
+    if unclassified_legacy_elig_any:
+        elig_reasons.append("unclassified_legacy_cost")
+    if cost_integrity_errors_all:
+        elig_reasons.append("invalid_cost_input")
+    if elig_mon_known_total == 0 and elig_mon_missing_total == 0 and elig_mon_inapp_total > 0:
+        elig_reasons.append("synthetic_only")
+
+    whole_reasons: list[str] = list(elig_reasons)
+    if mon_invalid_part_missing > 0:
+        whole_reasons.append("missing_invalid_participant_cost")
+    if mon_invalid_grad_missing > 0:
+        whole_reasons.append("missing_invalid_grading_cost")
+    if mon_reh_missing > 0:
+        whole_reasons.append("missing_rehearsal_cost")
+    if mon_setup_missing > 0:
+        whole_reasons.append("missing_setup_cost")
+    if mon_train_missing > 0:
+        whole_reasons.append("missing_training_cost")
+    if unclassified_legacy_any and "unclassified_legacy_cost" not in whole_reasons:
+        whole_reasons.append("unclassified_legacy_cost")
+    if whole_mon_known_total == 0 and whole_mon_missing_total == 0 and whole_mon_inapp_total > 0:
+        if "synthetic_only" not in whole_reasons:
+            whole_reasons.append("synthetic_only")
+
+    # Complete confirmed monetary totals MUST be None if ANY applicable component is missing or unclassified!
+    elig_mon_complete = (
+        elig_mon_known_total > 0
+        and elig_mon_missing_total == 0
+        and not unclassified_legacy_elig_any
+        and not cost_integrity_errors_all
+    )
+    whole_mon_complete = (
+        whole_mon_known_total > 0
+        and whole_mon_missing_total == 0
+        and not unclassified_legacy_any
+        and not cost_integrity_errors_all
+    )
+
+    eligible_study_usd = elig_mon_subtotal if elig_mon_complete else None
+    actual_study_usd = whole_mon_subtotal if whole_mon_complete else None
+
+    # Synthetic / simulation totals (disjoint breakdown, NEVER added to confirmed monetary totals!)
+    syn_elig_count = syn_elig_part_known + syn_elig_grad_known
+    syn_invalid_count = syn_invalid_part_known + syn_invalid_grad_known
+    syn_whole_count = syn_elig_count + syn_invalid_count + syn_reh_known + syn_setup_known + syn_train_known
+
+    syn_elig_usd = round(syn_elig_part_sum + syn_elig_grad_sum, 6) if syn_elig_count > 0 else None
+    syn_invalid_usd = round(syn_invalid_part_sum + syn_invalid_grad_sum, 6) if syn_invalid_count > 0 else None
+    syn_whole_usd = (
+        round(
+            syn_elig_part_sum
+            + syn_invalid_part_sum
+            + syn_elig_grad_sum
+            + syn_invalid_grad_sum
+            + syn_reh_sum
+            + syn_setup_sum
+            + syn_train_sum,
+            6,
         )
-        if present
-    ]
-    actual_study_usd = round(sum(actual_study_parts), 6) if actual_study_parts else None
+        if syn_whole_count > 0
+        else None
+    )
+    study_simulation_only = bool(syn_whole_count > 0 and whole_mon_known_total == 0 and whole_mon_missing_total == 0)
+
+    # API-equivalent totals (independent of confirmed invoices!)
+    api_elig_complete = api_elig_known > 0 and api_elig_missing == 0
+    api_whole_complete = api_whole_known > 0 and api_whole_missing == 0
+
+    mon_grading_all_known = mon_elig_grad_known + mon_invalid_grad_known
+    mon_grading_all_sum = round(mon_elig_grad_sum + mon_invalid_grad_sum, 6)
+    mon_invalid_all_known = mon_invalid_part_known + mon_invalid_grad_known
+    mon_invalid_all_sum = round(mon_invalid_part_sum + mon_invalid_grad_sum, 6)
 
     return {
         "arms": arm_summaries,
         "paired_comparisons": paired_comparisons,
         "study_totals": {
+            "accounting_model_version": ACCOUNTING_MODEL_VERSION,
             "participant_tokens_all_runs": study_participant_tokens_known if study_participant_tokens_any else None,
             "participant_tokens_complete": study_participant_tokens_any and not study_participant_tokens_incomplete,
-            "participant_cost_all_runs_usd": round(study_participant_cost_known, 6) if study_participant_cost_any else None,
-            "participant_cost_complete": study_participant_cost_any and not study_participant_cost_incomplete,
-            "grading_cost_usd": round(study_grading_cost, 6) if study_grading_any else None,
-            "rehearsal_cost_usd": round(study_rehearsal_cost, 6) if study_rehearsal_any else None,
-            "setup_cost_usd": round(study_setup_cost, 6) if study_setup_any else None,
-            "training_cost_usd": round(study_training_cost, 6) if study_training_any else None,
+            "participant_cost_all_runs_usd": part_mon_sum_total if (part_mon_known_total > 0 and part_mon_missing_total == 0) else None,
+            "participant_known_monetary_subtotal_usd": part_mon_sum_total if part_mon_known_total > 0 else None,
+            "participant_cost_complete": part_mon_known_total > 0 and part_mon_missing_total == 0,
+            "grading_cost_usd": mon_grading_all_sum if mon_grading_all_known > 0 else None,
+            "rehearsal_cost_usd": round(mon_reh_sum, 6) if mon_reh_known > 0 else None,
+            "invalid_attempts_cost_usd": mon_invalid_all_sum if mon_invalid_all_known > 0 else None,
+            "setup_cost_usd": round(mon_setup_sum, 6) if mon_setup_known > 0 else None,
+            "training_cost_usd": round(mon_train_sum, 6) if mon_train_known > 0 else None,
             "eligible_study_cost_usd": eligible_study_usd,
             "actual_study_cost_usd": actual_study_usd,
+            "eligible_known_monetary_subtotal_usd": elig_mon_subtotal,
+            "known_monetary_subtotal_usd": whole_mon_subtotal,
+            "known_monetary_subtotal_partial": bool(whole_mon_subtotal is not None and not whole_mon_complete),
+            "unclassified_legacy_cost_usd": round(unclassified_legacy_sum, 6) if unclassified_legacy_any else None,
+            "simulation_only": study_simulation_only,
+            "api_equivalent_study_cost": {
+                "eligible_usd": round(api_elig_sum, 6) if api_elig_complete else None,
+                "whole_study_usd": round(api_whole_sum, 6) if api_whole_complete else None,
+                "known_subtotal_usd": round(api_whole_sum, 6) if api_whole_known > 0 else None,
+                "coverage": _build_channel_coverage(
+                    known=api_whole_known,
+                    missing=api_whole_missing,
+                    inapplicable=whole_mon_inapp_total,
+                    reason_codes=api_reasons_all,
+                ),
+                "sources": api_sources_all,
+                "assumptions": [
+                    "Derived independently from measured token counts and pinned pricing_snapshot rates.",
+                    "Never added to confirmed monetary totals for the same usage.",
+                    "Suppressed when model identity is unconfirmed or pricing rates are missing.",
+                ],
+            },
+            "synthetic_study_cost": {
+                "participant_eligible_usd": round(syn_elig_part_sum, 6) if syn_elig_part_known > 0 else None,
+                "participant_all_runs_usd": round(syn_elig_part_sum + syn_invalid_part_sum, 6) if (syn_elig_part_known + syn_invalid_part_known) > 0 else None,
+                "grading_eligible_usd": round(syn_elig_grad_sum, 6) if syn_elig_grad_known > 0 else None,
+                "grading_all_runs_usd": round(syn_elig_grad_sum + syn_invalid_grad_sum, 6) if (syn_elig_grad_known + syn_invalid_grad_known) > 0 else None,
+                "rehearsal_usd": round(syn_reh_sum, 6) if syn_reh_known > 0 else None,
+                "invalid_attempts_usd": syn_invalid_usd,
+                "setup_usd": round(syn_setup_sum, 6) if syn_setup_known > 0 else None,
+                "training_usd": round(syn_train_sum, 6) if syn_train_known > 0 else None,
+                "eligible_usd": syn_elig_usd,
+                "whole_study_usd": syn_whole_usd,
+                "complete": syn_whole_count > 0,
+                "simulation_only": True,
+            },
+            "cost_coverage": {
+                "participant": {
+                    "monetary": _build_channel_coverage(
+                        known=part_mon_known_total,
+                        missing=part_mon_missing_total,
+                        inapplicable=part_mon_inapp_total,
+                        reason_codes=["missing_participant_cost"] if part_mon_missing_total > 0 else (["synthetic_only"] if (part_mon_known_total == 0 and part_mon_inapp_total > 0) else []),
+                    ),
+                },
+                "eligible": {
+                    "monetary": _build_channel_coverage(
+                        known=elig_mon_known_total,
+                        missing=elig_mon_missing_total + (1 if unclassified_legacy_elig_any else 0),
+                        inapplicable=elig_mon_inapp_total,
+                        reason_codes=elig_reasons,
+                    ),
+                    "api_equivalent": _build_channel_coverage(
+                        known=api_elig_known,
+                        missing=api_elig_missing,
+                        inapplicable=elig_mon_inapp_total,
+                        reason_codes=api_reasons_all,
+                    ),
+                    "synthetic": _build_channel_coverage(
+                        known=syn_elig_count,
+                        missing=0,
+                        inapplicable=elig_mon_known_total + elig_mon_missing_total,
+                    ),
+                },
+                "whole_study": {
+                    "monetary": _build_channel_coverage(
+                        known=whole_mon_known_total,
+                        missing=whole_mon_missing_total + (1 if unclassified_legacy_any else 0),
+                        inapplicable=whole_mon_inapp_total,
+                        reason_codes=whole_reasons,
+                    ),
+                    "api_equivalent": _build_channel_coverage(
+                        known=api_whole_known,
+                        missing=api_whole_missing,
+                        inapplicable=whole_mon_inapp_total,
+                        reason_codes=api_reasons_all,
+                    ),
+                    "synthetic": _build_channel_coverage(
+                        known=syn_whole_count,
+                        missing=0,
+                        inapplicable=whole_mon_known_total + whole_mon_missing_total,
+                    ),
+                },
+            },
             "infra_invalid_attempts": study_infra_invalid_attempts,
             "actual_wall_seconds_all_runs": round(study_all_wall_seconds, 6),
         },
@@ -1161,10 +1936,13 @@ def evaluate_budget_guard(
     pricing_known: bool,
     observed_dispatches: int = 0,
     unknown_cost_dispatches: int = 0,
+    uncertain_reservations: int = 0,
+    observed_synthetic_cost_usd: float | None = None,
+    simulation_mode: bool = False,
     scope: str = "study",
     require_enforceable_cost: bool = False,
 ) -> dict[str, Any]:
-    """Check pre-dispatch budgets; halt cleanly and distinguish enforceable vs retrospective caps."""
+    """Check pre-dispatch budgets; halt cleanly and separate monetary, simulation, and retrospective caps."""
     budgets = budgets or {}
     breached: list[str] = []
     warnings: list[str] = []
@@ -1174,15 +1952,28 @@ def evaluate_budget_guard(
         reh_cap = float(budgets["rehearsal_max_cost_usd"])
         max_cost = reh_cap if max_cost is None else min(float(max_cost), reh_cap)
 
+    max_syn_cost = budgets.get("max_synthetic_cost_usd")
+    if max_syn_cost is not None:
+        syn_cap = float(max_syn_cost)
+        if syn_cap <= 0.0 or (observed_synthetic_cost_usd is not None and observed_synthetic_cost_usd >= syn_cap):
+            breached.append(
+                f"max_synthetic_cost_usd reached ({observed_synthetic_cost_usd or 0.0:.6f} >= {syn_cap:.6f})"
+            )
+
     hard_cost_cap = bool(budgets.get("hard_cost_cap", False) or require_enforceable_cost)
     if max_cost is not None:
         cap_val = float(max_cost)
         if cap_val <= 0.0:
             breached.append(f"max_cost_usd exhausted ({observed_cost_usd or 0.0:.6f} >= {cap_val:.6f})")
-        elif not pricing_known or unknown_cost_dispatches > 0:
+        elif simulation_mode and not require_enforceable_cost:
+            if observed_synthetic_cost_usd is not None and observed_synthetic_cost_usd >= cap_val:
+                breached.append(
+                    f"max_cost_usd (simulation_only) reached ({observed_synthetic_cost_usd:.6f} >= {cap_val:.6f})"
+                )
+        elif not pricing_known or unknown_cost_dispatches > 0 or uncertain_reservations > 0:
             if hard_cost_cap:
                 breached.append(
-                    "unenforceable_cost_cap: unknown pricing/usage cannot guarantee max_cost_usd"
+                    "unenforceable_cost_cap: unknown pricing/usage or uncertain reservations cannot guarantee max_cost_usd"
                 )
             else:
                 warnings.append(
@@ -1218,13 +2009,147 @@ def evaluate_budget_guard(
             breached.append(f"max_wall_seconds reached ({observed_wall_seconds:.3f} >= {float(max_wall):.3f})")
 
     enforceable_ceiling = bool(
-        max_cost is not None and pricing_known and unknown_cost_dispatches == 0
+        max_cost is not None
+        and not simulation_mode
+        and pricing_known
+        and unknown_cost_dispatches == 0
+        and uncertain_reservations == 0
     )
+    if simulation_mode and (max_cost is not None or max_syn_cost is not None):
+        mode_str = "simulation_ceiling"
+    elif enforceable_ceiling:
+        mode_str = "enforceable_ceiling"
+    else:
+        mode_str = "retrospective_estimate"
+
     return {
         "allow_dispatch": len(breached) == 0,
         "breached": breached,
         "warnings": warnings,
         "hard_dollar_cap_guaranteed": enforceable_ceiling,
-        "cost_enforcement_mode": "enforceable_ceiling" if enforceable_ceiling else "retrospective_estimate",
+        "cost_enforcement_mode": mode_str,
         "remaining_wall_seconds": remaining_wall_seconds,
     }
+
+
+def reclassify_legacy_grader_rows(
+    rows: Sequence[dict[str, Any]],
+    *,
+    run_state: Mapping[str, Any],
+    manifest_overrides: Sequence[Mapping[str, Any]] = (),
+) -> list[dict[str, Any]]:
+    """Return in-memory copies of legacy ledger rows with explicit grader provenance.
+
+    Never mutates input rows or on-disk files. For legacy v1 runs (lacking
+    `accounting_model_version`), unannotated `phase == "grader"` spans that
+    previously defaulted to `invoice_actual` are reclassified as
+    `unclassified_legacy` unless an external offline evidence manifest provides
+    an explicit `cost_basis` override.
+    """
+    is_v2_run = bool(run_state.get("accounting_model_version"))
+    if is_v2_run and not manifest_overrides:
+        return list(rows)
+
+    run_id = str(run_state.get("run_id") or "")
+    suite_id = str(run_state.get("suite_id") or "")
+
+    def _find_override(amount: float | None) -> Mapping[str, Any] | None:
+        for ov in manifest_overrides:
+            ov_rid = ov.get("run_id")
+            ov_sid = ov.get("suite_id")
+            if ov_rid not in (None, "*", run_id):
+                continue
+            if ov_sid not in (None, "*", suite_id):
+                continue
+            ov_amt = ov.get("grader_cost_usd")
+            if ov_amt is not None and amount is not None:
+                if abs(float(ov_amt) - float(amount)) > 1e-9:
+                    continue
+            return ov
+        return None
+
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        verdict_val = row.get("verdict")
+        verdict: dict[str, Any] = verdict_val if isinstance(verdict_val, dict) else {}
+        has_ver_basis = verdict.get("grader_cost_basis") is not None
+        raw_events_val = row.get("events")
+        raw_events: list[Any] = raw_events_val if isinstance(raw_events_val, list) else []
+
+        modified = False
+        new_events: list[dict[str, Any]] = []
+        for ev in raw_events:
+            if not isinstance(ev, dict):
+                continue
+            ev_cost = ev.get("cost") if isinstance(ev.get("cost"), dict) else None
+            if (
+                ev.get("phase") == "grader"
+                and ev_cost is not None
+                and "cost_basis" not in ev_cost
+                and "invoice_actual" in ev_cost
+                and not is_v2_run
+                and not has_ver_basis
+            ):
+                amt_raw = ev_cost.get("invoice_actual")
+                amt_f = float(amt_raw) if isinstance(amt_raw, (int, float)) and not isinstance(amt_raw, bool) else None
+                ov = _find_override(amt_f)
+                ev_copy = dict(ev)
+                cur = ev_cost.get("currency", "USD")
+                if ov is not None:
+                    basis = str(ov.get("cost_basis") or "unknown")
+                    if basis == "synthetic_fixture":
+                        ev_copy["cost"] = {
+                            "synthetic_fixture": amt_raw,
+                            "currency": cur,
+                            "cost_basis": "synthetic_fixture",
+                            "provenance_source": "external_evidence_manifest",
+                        }
+                    elif basis == "invoice_actual":
+                        ev_copy["cost"] = {
+                            "invoice_actual": amt_raw,
+                            "currency": cur,
+                            "cost_basis": "invoice_actual",
+                            "provenance_source": "external_evidence_manifest",
+                        }
+                    elif basis in ("unpriced", "not_applicable"):
+                        ev_copy["cost"] = None
+                        ev_copy["cost_applicable"] = False
+                    else:
+                        ev_copy["cost"] = {
+                            "unclassified_legacy": amt_raw,
+                            "currency": cur,
+                            "cost_basis": "unknown",
+                            "legacy_raw_channel": "invoice_actual",
+                        }
+                else:
+                    ev_copy["cost"] = {
+                        "unclassified_legacy": amt_raw,
+                        "currency": cur,
+                        "cost_basis": "unknown",
+                        "legacy_raw_channel": "invoice_actual",
+                    }
+                new_events.append(ev_copy)
+                modified = True
+            else:
+                new_events.append(ev)
+
+        new_verdict = dict(verdict) if isinstance(verdict, dict) else verdict
+        if isinstance(new_verdict, dict) and not has_ver_basis and new_verdict.get("grader_cost_usd") is not None:
+            v_amt = new_verdict.get("grader_cost_usd")
+            v_amt_f = float(v_amt) if isinstance(v_amt, (int, float)) and not isinstance(v_amt, bool) else None
+            ov = _find_override(v_amt_f)
+            if ov is not None and ov.get("cost_basis"):
+                new_verdict["grader_cost_basis"] = str(ov["cost_basis"])
+                modified = True
+
+        if modified:
+            row_copy = dict(row)
+            row_copy["events"] = new_events
+            row_copy["verdict"] = new_verdict
+            row_copy.pop("reconciled_usage", None)
+            out.append(row_copy)
+        else:
+            out.append(row)
+    return out

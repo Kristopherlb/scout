@@ -312,6 +312,7 @@ class TestF02BudgetsAtEveryDispatch(unittest.TestCase):
             s_path = os.path.join(suite_dir, "suite.json")
             s_doc = _read_json(s_path)
             s_doc["verifier"]["cost_usd_per_grade"] = 0.02
+            s_doc["verifier"]["cost_basis"] = "invoice_actual"
             _write_json(s_path, s_doc)
 
             # 1. Exhausted before rehearsal (max_cost_usd=0.0): ZERO invocations allowed
@@ -472,6 +473,7 @@ class TestF03CompleteLatencyAndSpend(unittest.TestCase):
             s_path = os.path.join(suite_dir, "suite.json")
             s_doc = _read_json(s_path)
             s_doc["verifier"]["cost_usd_per_grade"] = 0.02
+            s_doc["verifier"]["cost_basis"] = "invoice_actual"
             _write_json(s_path, s_doc)
 
             c_a = os.path.join(tmp, "ca.count")
@@ -542,14 +544,14 @@ class TestF03CompleteLatencyAndSpend(unittest.TestCase):
             prd = summarize_study_accounting([
                 {
                     "attempt_id": "p1", "arm": "prd", "case_id": "c1", "eligible": True, "elapsed_ms": 100.0,
-                    "verdict": {"passed": True, "grader_cost_usd": 0.01},
+                    "verdict": {"passed": True, "grader_cost_usd": 0.01, "grader_cost_basis": "invoice_actual"},
                     "events": [{"event_id": "e1", "span_id": "s1", "category": "participant", "start_ms": 0.0, "end_ms": 100.0,
                                 "usage": {"input_accounting_mode": "inclusive", "output_accounting_mode": "inclusive", "input_tokens": 10000, "cache_read": 6000, "output_tokens": 2000, "reasoning_output": 500},
                                 "cost": {"invoice_actual": 0.12}}],
                 },
                 {
                     "attempt_id": "p2", "arm": "prd", "case_id": "c2", "eligible": True, "elapsed_ms": 100.0,
-                    "verdict": {"passed": False, "grader_cost_usd": 0.01},
+                    "verdict": {"passed": False, "grader_cost_usd": 0.01, "grader_cost_basis": "invoice_actual"},
                     "events": [{"event_id": "e2", "span_id": "s2", "category": "participant", "start_ms": 0.0, "end_ms": 100.0,
                                 "usage": {"input_accounting_mode": "inclusive", "output_accounting_mode": "inclusive", "input_tokens": 3000, "output_tokens": 1000},
                                 "cost": {"invoice_actual": 0.04}}],

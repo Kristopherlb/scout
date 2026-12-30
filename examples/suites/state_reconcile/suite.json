@@ -45,6 +45,7 @@
     "command": ["python3", "scripts/verify.py"],
     "timeout_seconds": 15.0,
     "cost_usd_per_grade": 0.02,
+    "cost_basis": "synthetic_fixture",
     "score_dimensions": [
       {"name": "completeness", "weight": 0.6, "min_pass": 0.9, "kind": "outcome"},
       {"name": "minimality", "weight": 0.4, "min_pass": 0.8, "kind": "outcome"}

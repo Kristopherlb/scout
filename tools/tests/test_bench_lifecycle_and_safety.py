@@ -142,10 +142,14 @@ class TestBenchLifecycleAndSafety(unittest.TestCase):
             self.assertEqual(resumed["completed_slots"], 8)
             self.assertEqual(resumed["arms"]["fresh-deterministic"]["verified_successes"], 4)
             self.assertEqual(resumed["arms"]["warmed-cli-harness"]["verified_successes"], 4)
-            # Fresh vs warmed state comparison: warmed arm costs strictly less per success
+            # Fresh vs warmed state comparison: record-transform is a synthetic fixture suite,
+            # so real-money ranking is ineligible and simulation comparison lives in synthetic channel
+            self.assertIsNone(resumed["arms"]["warmed-cli-harness"]["cost"]["per_verified_success_usd"])
+            self.assertFalse(resumed["arms"]["warmed-cli-harness"]["cost"]["bargain_ranking_eligible"])
+            self.assertTrue(resumed["arms"]["warmed-cli-harness"]["cost"]["simulation_only"])
             self.assertLess(
-                resumed["arms"]["warmed-cli-harness"]["cost"]["per_verified_success_usd"],
-                resumed["arms"]["fresh-deterministic"]["cost"]["per_verified_success_usd"],
+                resumed["arms"]["warmed-cli-harness"]["cost"]["synthetic"]["per_verified_success_usd"],
+                resumed["arms"]["fresh-deterministic"]["cost"]["synthetic"]["per_verified_success_usd"],
             )
 
             # Clean dry-run previews owned ephemeral paths without deleting them

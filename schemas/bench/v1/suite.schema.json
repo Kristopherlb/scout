@@ -94,6 +94,20 @@
       "type": "array"
     },
     "verifier": {
+      "properties": {
+        "cost_basis": {
+          "enum": [
+            "invoice_actual",
+            "synthetic_fixture",
+            "unpriced"
+          ],
+          "type": "string"
+        },
+        "cost_usd_per_grade": {
+          "minimum": 0.0,
+          "type": "number"
+        }
+      },
       "required": [
         "version",
         "type",
