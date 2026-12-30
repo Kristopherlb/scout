@@ -127,6 +127,112 @@ class TestM15TargetsAndSpecialization(unittest.TestCase):
         self.assertFalse(res_reg["passed"])
         self.assertTrue(any("mandatory_general_regression" in b for b in res_reg["blockers"]))
 
+    def test_f01_calibration_exploit_and_missing_evidence_rejected_fail_closed(self) -> None:
+        """F01 regression: calibration-only binding + missing artifacts/base/baseline/general + duplicate case_ids MUST NEVER pass or promote."""
+        base_sha = "1" * 96
+        adapter_sha = "2" * 96
+        cal_binding = {
+            "schema_version": "scout.target-binding/v1",
+            "target_id": "harmony.capability_manifest@v1:W0:oscal",
+            "target_kind": "model_specialization",
+            "spec": {
+                "base_model_digest": base_sha,
+                "adapter_digest": adapter_sha,
+                "serving_scale": 0.75,
+                "runtime": "vwd-shim+llama-server",
+                "tokenizer_digest": "3" * 96,
+                "routing_policy": "capability_slot:harmony.capability_manifest@v1",
+                "calibration_only_non_promotable": True,
+                "verified_on_disk": {
+                    "base_model_present": False,
+                    "adapter_present": False,
+                    "calibration_manifest_present": False,
+                    "base_digest_verified": False,
+                    "adapter_digest_verified": False,
+                    "manifest_digest_verified": False,
+                },
+            },
+        }
+        # Exact F01 exploit payload: missing base digest, missing baseline outcome, missing general cases, duplicate case_id!
+        exploit_obs = [
+            {
+                "case_id": "dup-case-1",
+                "source_family_id": "fam-a",
+                "case_kind": "ordinary",
+                "base_passed": None,
+                "specialized_passed": True,
+                "execution_path": "model_invoked",
+                "observed_served_base_digest": None,
+                "observed_served_adapter_digest": adapter_sha,
+            },
+            {
+                "case_id": "dup-case-1",
+                "source_family_id": "fam-b",
+                "case_kind": "ordinary",
+                "base_passed": None,
+                "specialized_passed": True,
+                "execution_path": "model_invoked",
+                "observed_served_base_digest": None,
+                "observed_served_adapter_digest": adapter_sha,
+            },
+        ]
+        res_exploit = evaluate_specialization_observations(
+            target_binding=cal_binding,
+            observations=exploit_obs,
+            dataset_class="sealed_confirmation",
+            consumer_promotion_policy_allows=True,
+        )
+        self.assertEqual(res_exploit["verdict_status"], "invalid_evidence")
+        self.assertFalse(res_exploit["passed"])
+        self.assertFalse(res_exploit["promotion_eligible"])
+        reasons_joined = " ".join(res_exploit["invalid_reasons"])
+        self.assertIn("unverified_target_artifacts", reasons_joined)
+        self.assertIn("duplicate_case_ids", reasons_joined)
+        self.assertIn("missing_paired_outcomes", reasons_joined)
+        self.assertIn("missing_general_regression_coverage", reasons_joined)
+
+        # Even with 100% valid, complete, attested observations + verified_on_disk + sealed_confirmation + affirmative consumer policy,
+        # calibration_only_non_promotable=True MUST remain monotonically non-promotable!
+        verified_cal_binding = json.loads(json.dumps(cal_binding))
+        verified_cal_binding["spec"]["verified_on_disk"] = {k: True for k in cal_binding["spec"]["verified_on_disk"]}
+        complete_obs = [
+            {"case_id": "c1", "source_family_id": "fam-a", "case_kind": "ordinary", "base_passed": False, "specialized_passed": True, "execution_path": "model_invoked", "observed_served_base_digest": base_sha, "observed_served_adapter_digest": adapter_sha},
+            {"case_id": "c2", "source_family_id": "fam-b", "case_kind": "ordinary", "base_passed": False, "specialized_passed": True, "execution_path": "model_invoked", "observed_served_base_digest": base_sha, "observed_served_adapter_digest": adapter_sha},
+            {"case_id": "g1", "source_family_id": "fam-gen", "case_kind": "general", "base_passed": True, "specialized_passed": True, "execution_path": "model_invoked", "observed_served_base_digest": base_sha, "observed_served_adapter_digest": adapter_sha},
+        ]
+        res_cal_sealed = evaluate_specialization_observations(
+            target_binding=verified_cal_binding,
+            observations=complete_obs,
+            dataset_class="sealed_confirmation",
+            consumer_promotion_policy_allows=True,
+            expected_case_ids=["c1", "c2", "g1"],
+        )
+        self.assertEqual(res_cal_sealed["verdict_status"], "pass")
+        self.assertTrue(res_cal_sealed["passed"])
+        self.assertFalse(res_cal_sealed["promotion_eligible"])
+        self.assertTrue(res_cal_sealed["calibration_only_non_promotable"])
+
+        # Missing base digest on an otherwise valid binding -> invalid_evidence
+        missing_base_obs = list(complete_obs)
+        missing_base_obs[0] = dict(missing_base_obs[0], observed_served_base_digest=None)
+        res_no_base = evaluate_specialization_observations(
+            target_binding=verified_cal_binding,
+            observations=missing_base_obs,
+            dataset_class="development",
+        )
+        self.assertEqual(res_no_base["verdict_status"], "invalid_evidence")
+        self.assertEqual(res_no_base["attribution"]["unconfirmed_base_model_count"], 1)
+
+        # Immutable dataset membership mismatch -> invalid_evidence
+        res_membership = evaluate_specialization_observations(
+            target_binding=verified_cal_binding,
+            observations=complete_obs,
+            dataset_class="development",
+            expected_case_ids=["c1", "c2", "g1", "c-missing"],
+        )
+        self.assertEqual(res_membership["verdict_status"], "invalid_evidence")
+        self.assertTrue(any("dataset_membership_missing_cases" in r for r in res_membership["invalid_reasons"]))
+
 
 class TestM15EconomicsAndEvidenceRefs(unittest.TestCase):
     def test_economics_separates_authoring_rejected_unknown_and_rerun_marginal_cost(self) -> None:

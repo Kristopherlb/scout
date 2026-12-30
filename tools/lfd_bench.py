@@ -60,7 +60,10 @@ from scout_bench.schemas import (  # noqa: E402
     scaffold_suite,
     validate_env_request,
 )
-from scout_bench.targets import evaluate_specialization_observations, validate_target_binding  # noqa: E402
+from scout_bench.targets import (  # noqa: E402
+    evaluate_specialization_observations,
+    validate_target_binding,
+)
 from scout_bench.yaml_loader import load_data_file  # noqa: E402
 
 
@@ -252,12 +255,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_s2e.add_argument("--live-authorized", action="store_true")
     p_s2e.add_argument("--network-authorized", action="store_true")
     p_s2e.add_argument("--budget-usd", type=float, default=None)
+    p_s2e.add_argument("--subscription-authorized", action="store_true")
     p_s2e.add_argument("--max-calls", type=int, default=None)
     p_s2e.add_argument("--max-wall-seconds", type=float, default=1800.0)
     p_s2e.add_argument("--max-tasks-per-skill", type=int, default=2)
+    p_s2e.add_argument("--codex-max-attempts", type=int, default=1)
     p_s2e.add_argument("--model", default="gpt-5.6-sol")
     p_s2e.add_argument("--reasoning-effort", default="high")
     p_s2e.add_argument("--auth-json", default=None)
+    p_s2e.add_argument("--skill2env-repo-dir", default=None)
+    p_s2e.add_argument("--expected-executable-sha256", default=None)
     p_s2e.add_argument("--json", action="store_true", dest="as_json")
 
     p_acc = sub.add_parser("accept", help="Run direct software acceptance against a declarative requirements spec (Slice A)")
@@ -613,13 +620,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 out_dir=args.out,
                 live_authorized=args.live_authorized,
                 budget_usd=args.budget_usd,
+                subscription_authorized=args.subscription_authorized,
                 max_calls=args.max_calls,
                 max_wall_seconds=args.max_wall_seconds,
                 max_tasks_per_skill=args.max_tasks_per_skill,
+                codex_max_attempts=args.codex_max_attempts,
                 model=args.model,
                 reasoning_effort=args.reasoning_effort,
                 network_authorized=args.network_authorized,
                 auth_json_path=args.auth_json,
+                skill2env_repo_dir=args.skill2env_repo_dir,
+                expected_executable_sha256=args.expected_executable_sha256,
             )
             code = EXIT_SUCCESS if s2e["status"] == "completed" else EXIT_INFRASTRUCTURE
             text = f"author-skill2env: status={s2e['status']} evidence_id={s2e['evidence_id']}"

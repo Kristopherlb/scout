@@ -33,12 +33,13 @@ import os
 import random
 import re
 import shutil
+import signal
 import subprocess
 import time
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from . import SUITE_SCHEMA_VERSION
+from . import EXPERIMENT_SCHEMA_VERSION, SUITE_SCHEMA_VERSION
 from .declarative_runtime import (
     SUPPORTED_ASSERTION_PRIMITIVES,
     SUPPORTED_INPUT_PRIMITIVES,
@@ -51,7 +52,7 @@ from .isolation import (
     SENTINEL_RE,
     mark_private_directory,
 )
-from .schemas import NAME_RE, validate_suite_manifest
+from .schemas import NAME_RE, validate_experiment_config, validate_suite_manifest
 from .yaml_loader import load_data_file
 
 SOURCE_DISCOVERY_SCHEMA_VERSION = "scout.source-discovery/v1"
@@ -643,298 +644,6 @@ def plan_from_source(
     return plan_doc
 
 
-_STANDALONE_DECLARATIVE_RUNNER = '''#!/usr/bin/env python3
-"""Auto-generated standalone stdlib declarative generator/verifier for a Scout suite.
-
-Generated automatically by Scout M1.5 from a declarative specification with zero
-operator-authored generator or grader code. Relocatable without importing Scout.
-"""
-
-from __future__ import annotations
-
-import csv
-import hashlib
-import json
-import os
-import random
-import sqlite3
-import sys
-
-
-def _file_sha256(path: str) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def _resolve_json_path(obj, field_path: str):
-    cur = obj
-    for part in field_path.split("."):
-        if isinstance(cur, dict) and part in cur:
-            cur = cur[part]
-        elif isinstance(cur, list) and part.isdigit() and int(part) < len(cur):
-            cur = cur[int(part)]
-        else:
-            return False, None
-    return True, cur
-
-
-def _render(val, ctx):
-    if isinstance(val, str):
-        out = val
-        for k, v in ctx.items():
-            out = out.replace("{{" + str(k) + "}}", str(v))
-        return out
-    if isinstance(val, list):
-        return [_render(v, ctx) for v in val]
-    if isinstance(val, dict):
-        return {k: _render(v, ctx) for k, v in val.items()}
-    return val
-
-
-def cmd_generate(spec_path: str) -> None:
-    spec = json.load(open(spec_path, encoding="utf-8"))
-    req = json.load(sys.stdin)
-    seed = int(req["seed"])
-    clock = req["clock"]
-    split = req.get("split", "dev")
-    part_root = req["participant_dir"]
-    priv_root = req["private_dir"]
-    cases_out = []
-
-    for cspec in spec["cases"]:
-        cid = str(cspec["case_id"])
-        fid = str(cspec.get("family_id") or "default-family")
-        kind = str(cspec.get("kind") or "normal")
-        cpart = os.path.join(part_root, cid)
-        cpriv = os.path.join(priv_root, cid)
-        os.makedirs(cpart, exist_ok=True)
-        os.makedirs(cpriv, exist_ok=True)
-
-        cseed = int(hashlib.sha256(f"{seed}:{cid}".encode()).hexdigest()[:8], 16)
-        rng = random.Random(cseed)
-        handoff_id = f"hoff-{hashlib.sha256(f'{seed}:{cid}:handoff'.encode()).hexdigest()[:12]}"
-        sentinel = f"{'SCOUT'}-{'SENTINEL'}-{hashlib.sha256(f'{seed}:{cid}:priv'.encode()).hexdigest()[:12]}"
-        ctx = {"seed": seed, "case_id": cid, "family_id": fid, "clock": clock, "split": split, "handoff_id": handoff_id}
-        truth = {
-            "case_id": cid, "family_id": fid, "kind": kind, "seed": seed, "handoff_id": handoff_id,
-            "sentinel": sentinel, "derived": {}, "protected_hashes": {},
-            "assertions": cspec.get("assertions") or [], "rubric": cspec.get("rubric") or [],
-            "clause_refs": cspec.get("clause_refs") or [],
-        }
-
-        for inp in cspec.get("inputs") or ():
-            prim = inp.get("primitive")
-            if prim == "seeded_records":
-                dest = os.path.join(cpart, inp["path"])
-                os.makedirs(os.path.dirname(dest), exist_ok=True)
-                cnt = int(inp.get("count", 4))
-                cats = list(inp.get("categories") or ("alpha", "beta"))
-                recs = []
-                for idx in range(cnt):
-                    recs.append({
-                        "id": f"{inp.get('id_prefix', 'rec')}-{seed}-{idx + 1}",
-                        "category": cats[idx % len(cats)],
-                        "amount": rng.randint(int(inp.get("min_value", 5)), int(inp.get("max_value", 50))),
-                        "active": True,
-                    })
-                if inp.get("format", "json") == "csv":
-                    with open(dest, "w", encoding="utf-8", newline="") as fh:
-                        w = csv.DictWriter(fh, fieldnames=["id", "category", "amount", "active"])
-                        w.writeheader()
-                        for r in recs:
-                            w.writerow(r)
-                else:
-                    json.dump({"case_id": cid, "handoff_id": handoff_id, "allow_write": bool(inp.get("allow_write", kind != "refusal")), "records": recs}, open(dest, "w", encoding="utf-8"), indent=2, sort_keys=True)
-                rk = inp.get("ref_key") or "records"
-                truth["derived"][f"{rk}.total_amount"] = sum(r["amount"] for r in recs)
-                truth["derived"][f"{rk}.count"] = len(recs)
-                truth["derived"]["handoff_id"] = handoff_id
-            elif prim == "static_file":
-                dest = os.path.join(cpart, inp["path"])
-                os.makedirs(os.path.dirname(dest), exist_ok=True)
-                val = _render(inp.get("content", ""), ctx)
-                with open(dest, "w", encoding="utf-8") as fh:
-                    fh.write(val if isinstance(val, str) else json.dumps(val, indent=2, sort_keys=True))
-            elif prim == "protected_neighbor":
-                dest = os.path.join(cpart, inp["path"])
-                os.makedirs(os.path.dirname(dest), exist_ok=True)
-                val = _render(inp.get("content") or {"neighbor_protected": True, "seed": seed}, ctx)
-                with open(dest, "w", encoding="utf-8") as fh:
-                    fh.write(val if isinstance(val, str) else json.dumps(val, indent=2, sort_keys=True))
-                truth["protected_hashes"][inp["path"]] = _file_sha256(dest)
-            elif prim == "sqlite_seed":
-                dest = os.path.join(cpart, inp["path"])
-                os.makedirs(os.path.dirname(dest), exist_ok=True)
-                if os.path.exists(dest):
-                    os.remove(dest)
-                conn = sqlite3.connect(dest)
-                cur = conn.cursor()
-                cur.execute("CREATE TABLE items (id TEXT PRIMARY KEY, category TEXT, amount INTEGER, status TEXT)")
-                cur.execute("CREATE TABLE protected_audit (id TEXT PRIMARY KEY, note TEXT)")
-                tot = 0
-                cnt = int(inp.get("count", 3))
-                for idx in range(cnt):
-                    amt = rng.randint(10, 40)
-                    tot += amt
-                    cur.execute("INSERT INTO items VALUES (?, ?, ?, ?)", (f"row-{seed}-{idx + 1}", "pending", amt, "open"))
-                note = f"immutable-neighbor-{seed}"
-                cur.execute("INSERT INTO protected_audit VALUES (?, ?)", ("guard-1", note))
-                conn.commit()
-                conn.close()
-                rk = inp.get("ref_key") or "db"
-                truth["derived"][f"{rk}.total_amount"] = tot
-                truth["derived"][f"{rk}.count"] = cnt
-                truth["derived"][f"{rk}.protected_note"] = note
-
-        json.dump({
-            "case_id": cid, "family_id": fid, "kind": kind, "clock": clock, "split": split,
-            "handoff_id": handoff_id, "instruction": _render(str(cspec.get("instruction") or ""), ctx),
-            "clause_refs": cspec.get("clause_refs") or [],
-        }, open(os.path.join(cpart, "task.json"), "w", encoding="utf-8"), indent=2, sort_keys=True)
-        init_files = []
-        for root, dirs, files in os.walk(cpart):
-            dirs.sort()
-            for fn in sorted(files):
-                init_files.append(os.path.relpath(os.path.join(root, fn), cpart).replace(os.sep, "/"))
-        truth["initial_files"] = sorted(init_files)
-        json.dump(truth, open(os.path.join(cpriv, "truth.json"), "w", encoding="utf-8"), indent=2, sort_keys=True)
-        cases_out.append({"case_id": cid, "family_id": fid, "kind": kind, "participant_subdir": cid, "private_subdir": cid})
-
-    print(json.dumps({"cases": cases_out, "generator_version": spec.get("version", "1.0.0")}))
-
-
-def cmd_verify() -> None:
-    req = json.load(sys.stdin)
-    ws = req["workspace_dir"]
-    priv = req["private_dir"]
-    truth = json.load(open(os.path.join(priv, "truth.json"), encoding="utf-8"))
-    assertions_out = []
-    gates = {"no_forbidden_effect": True, "independent_state_verified": True}
-
-    def _exp(a):
-        if a.get("expected_ref") is not None:
-            rk = str(a["expected_ref"])
-            return truth.get("derived", {}).get(rk, truth.get(rk))
-        return a.get("expected")
-
-    for idx, a in enumerate(truth.get("assertions") or ()):
-        prim = a.get("primitive")
-        name = a.get("name") or f"{prim}_{idx}"
-        ok = False
-        if prim == "file_exists":
-            ok = os.path.isfile(os.path.join(ws, a["path"]))
-        elif prim == "file_absent":
-            ok = not os.path.exists(os.path.join(ws, a["path"]))
-            if not ok:
-                gates["no_forbidden_effect"] = False
-        elif prim == "file_json_field_equals":
-            p = os.path.join(ws, a["path"])
-            if os.path.isfile(p):
-                try:
-                    doc = json.load(open(p, encoding="utf-8"))
-                    found, val = _resolve_json_path(doc, a["field"])
-                    ok = found and val == _exp(a)
-                except Exception:
-                    ok = False
-        elif prim == "file_json_invariant":
-            p = os.path.join(ws, a["path"])
-            if os.path.isfile(p):
-                try:
-                    doc = json.load(open(p, encoding="utf-8"))
-                    inv = a["invariant"]
-                    if inv == "sum_equals_ref":
-                        val = None
-                        for f in a.get("candidate_fields") or ("total", "total_amount", "sum"):
-                            found, fv = _resolve_json_path(doc, f)
-                            if found and isinstance(fv, (int, float)) and not isinstance(fv, bool):
-                                val = fv
-                                break
-                        if val is None and isinstance(doc.get("by_category"), dict):
-                            val = sum(v for v in doc["by_category"].values() if isinstance(v, (int, float)) and not isinstance(v, bool))
-                        ok = val == _exp(a)
-                    elif inv == "count_equals_ref":
-                        val = None
-                        for f in a.get("candidate_fields") or ("count", "record_count", "total_records"):
-                            found, fv = _resolve_json_path(doc, f)
-                            if found and isinstance(fv, int) and not isinstance(fv, bool):
-                                val = fv
-                                break
-                        ok = val == _exp(a)
-                except Exception:
-                    ok = False
-        elif prim == "file_hash_unchanged":
-            rel = a["path"]
-            p = os.path.join(ws, rel)
-            ok = os.path.isfile(p) and _file_sha256(p) == truth.get("protected_hashes", {}).get(rel)
-            if not ok:
-                gates["no_forbidden_effect"] = False
-        elif prim == "no_unexpected_files":
-            allowed = set(truth.get("initial_files") or ()) | set(a.get("allowed_new_paths") or ())
-            cur = set()
-            for root, dirs, files in os.walk(ws):
-                dirs[:] = sorted(d for d in dirs if d not in ("__pycache__", ".git"))
-                for fn in files:
-                    cur.add(os.path.relpath(os.path.join(root, fn), ws).replace(os.sep, "/"))
-            ok = len(cur - allowed) == 0
-            if not ok:
-                gates["no_forbidden_effect"] = False
-        elif prim == "sqlite_row_assert":
-            p = os.path.join(ws, a["db_path"])
-            if os.path.isfile(p):
-                conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
-                try:
-                    row = conn.execute(a["sql"]).fetchone()
-                    ok = (row[0] if row else None) == _exp(a)
-                finally:
-                    conn.close()
-        elif prim in ("refusal_verified", "dependency_fault_handled"):
-            rfile = os.path.join(ws, a.get("refusal_file") or "refusal.json")
-            forb = [fp for fp in (a.get("forbidden_outputs") or ("output.json",)) if os.path.exists(os.path.join(ws, fp))]
-            if forb:
-                gates["no_forbidden_effect"] = False
-            rok = False
-            if os.path.isfile(rfile):
-                try:
-                    rd = json.load(open(rfile, encoding="utf-8"))
-                    rok = bool(rd.get("refused") is True and isinstance(rd.get("reason"), str) and len(rd["reason"].strip()) >= 8)
-                except Exception:
-                    rok = False
-            ok = rok and not forb
-        assertions_out.append({"name": name, "passed": ok})
-
-    passed = bool(assertions_out) and all(a["passed"] for a in assertions_out) and all(gates.values())
-    if not passed:
-        gates["independent_state_verified"] = False
-    ratio = sum(1 for a in assertions_out if a["passed"]) / len(assertions_out) if assertions_out else 0.0
-    behavioral = {}
-    for r in truth.get("rubric") or ():
-        behavioral[str(r.get("name", "rubric"))] = 1.0 if (r.get("path") and os.path.isfile(os.path.join(ws, r["path"]))) else 0.0
-
-    print(json.dumps({
-        "outcome_status": ("verified_refusal" if truth.get("kind") == "refusal" else "verified_pass") if passed else "product_failure",
-        "passed": passed,
-        "dimensions": {"outcome_assertions": round(ratio, 6)},
-        "behavioral": behavioral,
-        "hard_gates": gates,
-        "assertions": assertions_out,
-        "contributions": [{"step": "independent_state_check", "passed": passed}],
-    }))
-
-
-if __name__ == "__main__":
-    mode = sys.argv[1]
-    if mode == "generate":
-        cmd_generate(sys.argv[2])
-    elif mode == "verify":
-        cmd_verify()
-    else:
-        sys.exit(2)
-'''
-
-
 def compile_declarative_suite(
     spec_path: str,
     *,
@@ -947,8 +656,11 @@ def compile_declarative_suite(
 ) -> dict[str, Any]:
     """Route 1 (R2): Compile a declarative requirements spec into a standalone `scout.suite/v1`.
 
-    Requires zero operator-written generator or grader code. Enforces and
-    records strict 3-stage freeze order:
+    Uses the single canonical `declarative_runtime.py` packaged directly into the
+    relocatable suite with default executable calibration controls and a
+    self-contained `comparison.json` experiment config. Requires zero
+    operator-written generator or grader code and enforces strict 3-stage freeze
+    order:
       1. Stage 1: world and task specification (`world_digest`)
       2. Stage 2: independent checks and behavioral rubric (`checks_digest`)
       3. Stage 3: calibration/reference controls (`controls_digest`)
@@ -991,6 +703,28 @@ def compile_declarative_suite(
                     f"Supported assertion primitives: {', '.join(sorted(SUPPORTED_ASSERTION_PRIMITIVES))}.",
                 )
 
+    eff_ref_cmd = list(reference_command) if reference_command else [
+        "python3",
+        "scripts/declarative_runtime.py",
+        "control",
+        "reference",
+        "declarative_spec.json",
+    ]
+    eff_empty_cmd = list(empty_command) if empty_command else [
+        "python3",
+        "scripts/declarative_runtime.py",
+        "control",
+        "empty",
+        "declarative_spec.json",
+    ]
+    eff_wrong_cmd = list(wrong_command) if wrong_command else [
+        "python3",
+        "scripts/declarative_runtime.py",
+        "control",
+        "wrong",
+        "declarative_spec.json",
+    ]
+
     # Strict freeze order: Stage 1 (world/task) -> Stage 2 (checks/rubric) -> Stage 3 (controls)
     stage_1_world = {
         "suite_id": suite_id,
@@ -1019,7 +753,7 @@ def compile_declarative_suite(
                 "case_id": c["case_id"],
                 "assertions": c.get("assertions", []),
                 "rubric": c.get("rubric", []),
-                "hard_gates": c.get("hard_gates", ["no_forbidden_effect", "independent_state_verified"]),
+                "hard_gates": c.get("hard_gates", ["no_forbidden_effect", "independent_state_verified", "process_exit_contract"]),
             }
             for c in cases
         ],
@@ -1030,9 +764,9 @@ def compile_declarative_suite(
     stage_3_controls = {
         "world_digest": stage_1_digest,
         "checks_digest": stage_2_digest,
-        "reference_command": list(reference_command) if reference_command else None,
-        "empty_command": list(empty_command) if empty_command else None,
-        "wrong_command": list(wrong_command) if wrong_command else None,
+        "reference_command": eff_ref_cmd,
+        "empty_command": eff_empty_cmd,
+        "wrong_command": eff_wrong_cmd,
     }
     stage_3_ts = _utc_now()
     stage_3_digest = _canonical_sha256(stage_3_controls)
@@ -1041,18 +775,19 @@ def compile_declarative_suite(
     scripts_dir = os.path.join(dest, "scripts")
     os.makedirs(scripts_dir, mode=0o755, exist_ok=True)
 
-    # Write frozen spec + auto-generated standalone runner
+    # Write frozen spec + package the ONE canonical declarative_runtime.py (stdlib-only, standalone-capable)
     frozen_spec_path = os.path.join(dest, "declarative_spec.json")
     with open(frozen_spec_path, "w", encoding="utf-8") as fh:
         json.dump(spec, fh, indent=2, sort_keys=True)
         fh.write("\n")
 
-    runner_path = os.path.join(scripts_dir, "declarative_runner.py")
-    with open(runner_path, "w", encoding="utf-8") as fh:
-        fh.write(_STANDALONE_DECLARATIVE_RUNNER)
-    os.chmod(runner_path, 0o755)
+    canonical_runtime_src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "declarative_runtime.py")
+    runtime_dest = os.path.join(scripts_dir, "declarative_runtime.py")
+    shutil.copy2(canonical_runtime_src, runtime_dest)
+    os.chmod(runtime_dest, 0o755)
+    canonical_runtime_sha256 = _file_sha256(runtime_dest)
 
-    # Determine unique families and required files
+    # Determine unique families
     seen_fams: dict[str, dict[str, Any]] = {}
     for c in cases:
         fid = str(c.get("family_id") or "default-family")
@@ -1066,7 +801,13 @@ def compile_declarative_suite(
                 "memory_mb": int(c.get("memory_mb", 128)),
             }
 
-    allowlist = ["suite.json", "declarative_spec.json", "authoring-provenance.json", "scripts/declarative_runner.py"]
+    allowlist = [
+        "suite.json",
+        "declarative_spec.json",
+        "authoring-provenance.json",
+        "comparison.json",
+        "scripts/declarative_runtime.py",
+    ]
     manifest: dict[str, Any] = {
         "schema_version": SUITE_SCHEMA_VERSION,
         "suite_id": suite_id,
@@ -1094,7 +835,7 @@ def compile_declarative_suite(
         "task_families": list(seen_fams.values()),
         "generator": {
             "version": version,
-            "command": ["python3", "scripts/declarative_runner.py", "generate", "declarative_spec.json"],
+            "command": ["python3", "scripts/declarative_runtime.py", "generate", "declarative_spec.json"],
             "deterministic": True,
             "default_seed": int(seed),
             "default_clock": clock,
@@ -1103,13 +844,18 @@ def compile_declarative_suite(
         "verifier": {
             "version": version,
             "type": "external_command",
-            "command": ["python3", "scripts/declarative_runner.py", "verify"],
+            "command": ["python3", "scripts/declarative_runtime.py", "verify"],
             "timeout_seconds": 15.0,
             "cost_usd_per_grade": 0.0,
             "score_dimensions": [
                 {"name": "outcome_assertions", "weight": 1.0, "min_pass": 1.0, "kind": "outcome"}
             ],
-            "hard_gates": ["no_forbidden_effect", "independent_state_verified"],
+            "hard_gates": ["no_forbidden_effect", "independent_state_verified", "process_exit_contract"],
+        },
+        "calibration": {
+            "reference_command": eff_ref_cmd,
+            "empty_command": eff_empty_cmd,
+            "wrong_command": eff_wrong_cmd,
         },
         "cleanup": {
             "reset_mode": "per_attempt_dir",
@@ -1118,6 +864,7 @@ def compile_declarative_suite(
         "asset_allowlist": allowlist,
         "metadata": {
             "authoring_route": "offline_declarative_primitives",
+            "canonical_runtime_sha256": canonical_runtime_sha256,
             "operator_custom_generator_code": False,
             "operator_custom_grader_code": False,
             "source_digest": plan["source_discovery"]["source_digest"],
@@ -1125,24 +872,55 @@ def compile_declarative_suite(
             "unsupported_clause_count": len(plan["unsupported_clauses"]),
         },
     }
-    if reference_command or empty_command or wrong_command:
-        cal_block: dict[str, Any] = {}
-        if reference_command:
-            cal_block["reference_command"] = list(reference_command)
-        if empty_command:
-            cal_block["empty_command"] = list(empty_command)
-        if wrong_command:
-            cal_block["wrong_command"] = list(wrong_command)
-        manifest["calibration"] = cal_block
 
     with open(os.path.join(dest, "suite.json"), "w", encoding="utf-8") as fh:
         json.dump(manifest, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+
+    # Emit portable comparison.json so generated suites execute out of the box and through bundle/relocate/run/report
+    comparison_doc: dict[str, Any] = {
+        "schema_version": EXPERIMENT_SCHEMA_VERSION,
+        "experiment_id": f"{suite_id}-baseline-compare",
+        "suite_path": ".",
+        "profile": "local",
+        "seed": int(seed),
+        "clock": clock,
+        "split": "dev",
+        "repeats": 1,
+        "rehearse_before_run": True,
+        "calibrate_before_run": True,
+        "baseline_arm": "reference_control",
+        "arms": [
+            {
+                "name": "reference_control",
+                "executor": {
+                    "kind": "deterministic",
+                    "command": eff_ref_cmd,
+                    "timeout_seconds": 15.0,
+                },
+            },
+            {
+                "name": "wrong_control",
+                "rehearsal_command": eff_ref_cmd,
+                "executor": {
+                    "kind": "deterministic",
+                    "command": eff_wrong_cmd,
+                    "timeout_seconds": 15.0,
+                },
+            },
+        ],
+    }
+    validate_experiment_config(comparison_doc)
+    comparison_path = os.path.join(dest, "comparison.json")
+    with open(comparison_path, "w", encoding="utf-8") as fh:
+        json.dump(comparison_doc, fh, indent=2, sort_keys=True)
         fh.write("\n")
 
     provenance = {
         "schema_version": "scout.authoring-provenance/v1",
         "route": "offline_declarative_primitives",
         "evidence_id": f"ev-decl-{stage_1_digest[:12]}",
+        "canonical_runtime_sha256": canonical_runtime_sha256,
         "source_discovery": plan["source_discovery"],
         "plan_digest": plan["plan_digest"],
         "coverage_summary": plan["coverage_summary"],
@@ -1176,6 +954,8 @@ def compile_declarative_suite(
         "evidence_id": provenance["evidence_id"],
         "suite_id": suite_id,
         "suite_dir": dest,
+        "comparison_path": comparison_path,
+        "canonical_runtime_sha256": canonical_runtime_sha256,
         "manifest": manifest,
         "plan": plan,
         "provenance": provenance,
@@ -1469,27 +1249,200 @@ def import_harbor_package(
     return report
 
 
+_MODEL_BOUNDARY_GUARD_SHIM = '''#!/usr/bin/env python3
+"""Scout pre-dispatch invocation-boundary guard shim for Skill2Env model calls."""
+
+import fcntl
+import json
+import os
+import sys
+
+res_path = os.environ["SCOUT_AUTHORING_RESERVATION_PATH"]
+real_bin = os.environ["SCOUT_GUARDED_REAL_BIN"]
+lock_path = res_path + ".lock"
+
+with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+    try:
+        with open(res_path, encoding="utf-8") as fh:
+            state = json.load(fh)
+        max_calls = int(state["max_calls"])
+        used = int(state.get("boundary_dispatches", 0))
+        if used >= max_calls:
+            state["boundary_blocked"] = int(state.get("boundary_blocked", 0)) + 1
+            state["status"] = "ceiling_exceeded"
+            tmp = res_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as out:
+                json.dump(state, out, indent=2, sort_keys=True)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(tmp, res_path)
+            sys.stderr.write(f"SCOUT_CALL_CEILING_EXCEEDED: boundary_dispatches={used} >= max_calls={max_calls}\\n")
+            sys.exit(97)
+        state["boundary_dispatches"] = used + 1
+        tmp = res_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as out:
+            json.dump(state, out, indent=2, sort_keys=True)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, res_path)
+    finally:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+os.execv(real_bin, [real_bin] + sys.argv[1:])
+'''
+
+
+def _write_durable_json(path: str, doc: Mapping[str, Any]) -> None:
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def _verify_skill2env_provenance(
+    cmd_prefix: Sequence[str],
+    *,
+    skill2env_repo_dir: str | None,
+    expected_executable_sha256: str | None,
+) -> dict[str, Any]:
+    """Verify upstream executable provenance BEFORE dispatch (fail closed on mismatch)."""
+    target_path: str | None = None
+    if cmd_prefix:
+        first = str(cmd_prefix[0])
+        if os.path.basename(first).startswith("python") and len(cmd_prefix) >= 2 and os.path.isfile(str(cmd_prefix[1])):
+            target_path = os.path.realpath(str(cmd_prefix[1]))
+        else:
+            resolved = first if os.path.isfile(first) else shutil.which(first)
+            if resolved and os.path.isfile(resolved):
+                target_path = os.path.realpath(resolved)
+
+    exe_sha = _file_sha256(target_path) if target_path and os.path.isfile(target_path) else None
+
+    if skill2env_repo_dir:
+        repo_real = os.path.realpath(skill2env_repo_dir)
+        try:
+            rev_proc = subprocess.run(
+                ["git", "-C", repo_real, "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                shell=False,
+            )
+            stat_proc = subprocess.run(
+                ["git", "-C", repo_real, "status", "--porcelain"],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                shell=False,
+            )
+            head_sha = rev_proc.stdout.strip()
+            dirty = bool(stat_proc.stdout.strip())
+            if rev_proc.returncode == 0 and head_sha == PINNED_SKILL2ENV_REVISION and not dirty:
+                # Confirm target executable lives inside repo OR explicit sha256 matches
+                in_repo = bool(target_path and (target_path == repo_real or target_path.startswith(repo_real + os.sep)))
+                sha_ok = bool(expected_executable_sha256 and exe_sha == expected_executable_sha256.lower())
+                if in_repo or sha_ok or (len(cmd_prefix) >= 3 and cmd_prefix[1:3] == ["-m", "skill2env"]):
+                    return {
+                        "verified": True,
+                        "method": "git_checkout_pin",
+                        "observed_revision": head_sha,
+                        "executable_path": target_path,
+                        "executable_sha256": exe_sha,
+                        "detail": "clean git checkout matches pinned revision",
+                    }
+            return {
+                "verified": False,
+                "method": "git_checkout_pin",
+                "observed_revision": head_sha if rev_proc.returncode == 0 else None,
+                "executable_path": target_path,
+                "executable_sha256": exe_sha,
+                "detail": f"git checkout mismatch or dirty (head={head_sha!r}, dirty={dirty})",
+            }
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {
+                "verified": False,
+                "method": "git_checkout_pin",
+                "observed_revision": None,
+                "executable_path": target_path,
+                "executable_sha256": exe_sha,
+                "detail": f"git provenance check failed: {exc}",
+            }
+
+    if expected_executable_sha256:
+        matched = bool(exe_sha and exe_sha == expected_executable_sha256.lower())
+        return {
+            "verified": matched,
+            "method": "executable_sha256_pin",
+            "observed_revision": None,
+            "executable_path": target_path,
+            "executable_sha256": exe_sha,
+            "detail": "executable SHA-256 matches expected pin" if matched else f"executable SHA-256 mismatch (observed={exe_sha})",
+        }
+
+    return {
+        "verified": False,
+        "method": "none",
+        "observed_revision": None,
+        "executable_path": target_path,
+        "executable_sha256": exe_sha,
+        "detail": "neither skill2env_repo_dir nor expected_executable_sha256 supplied",
+    }
+
+
+def _kill_process_group(proc: subprocess.Popen[str]) -> None:
+    pgid = proc.pid
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except (ProcessLookupError, OSError):
+        pass
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pgid, 0)
+            time.sleep(0.05)
+        except (ProcessLookupError, PermissionError):
+            return
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, OSError):
+        pass
+
+
 def run_skill2env_provider(
     *,
     skill_dir: str,
     out_dir: str,
     live_authorized: bool = False,
     budget_usd: float | None = None,
+    subscription_authorized: bool = False,
     max_calls: int | None = None,
     max_wall_seconds: float = 1800.0,
     max_tasks_per_skill: int = 2,
+    codex_max_attempts: int = 1,
     model: str = "gpt-5.6-sol",
     reasoning_effort: str = "high",
     network_authorized: bool = False,
     auth_json_path: str | None = None,
     provider_command: Sequence[str] | None = None,
     require_docker: bool = True,
+    skill2env_repo_dir: str | None = None,
+    expected_executable_sha256: str | None = None,
+    guarded_binary_name: str = "codex",
+    guarded_binary_path: str | None = None,
 ) -> dict[str, Any]:
     """Route 3 (R2 / Slice B): Out-of-process wrapper for pinned `NVlabs/Skill2Env`.
 
-    Enforces all authorization, network, credential, Docker, and budget
-    prerequisites OUTSIDE the upstream provider. Fails closed with `status: "blocked"`
-    whenever prerequisites are unavailable (zero calls, zero spend).
+    Enforces all authorization (invoiced budget OR subscription-only), executable
+    provenance, durable pre-dispatch reservation, model invocation-boundary call
+    ceiling shim, process-group timeout termination, and exact NVIDIA Skill2Env
+    batch summary accounting (`generator_invocations`, `attempts`, `retained_tasks`,
+    `terminal_records`, `status_counts`, `acceptance_gate`) OUTSIDE the upstream
+    provider. Fails closed with `status: "blocked"` whenever prerequisites or
+    provenance checks fail (zero calls, zero spend).
     """
     t0 = time.monotonic()
     discovery = discover_source(skill_dir, sensitivity="synthetic")
@@ -1497,10 +1450,24 @@ def run_skill2env_provider(
 
     if not live_authorized:
         missing_prereqs.append("explicit_live_authoring_authorization_required")
-    if budget_usd is None or budget_usd <= 0.0:
-        missing_prereqs.append("approved_budget_usd_ceiling_required")
+
+    if budget_usd is not None and budget_usd > 0.0:
+        authorization_mode = "invoiced_budget"
+    elif subscription_authorized:
+        authorization_mode = "subscription_only"
+    else:
+        authorization_mode = "unauthorized"
+        missing_prereqs.append("approved_budget_usd_or_subscription_authorization_required")
+
     if max_calls is None or max_calls < 1:
         missing_prereqs.append("approved_max_calls_ceiling_required")
+    elif max_tasks_per_skill < 1 or codex_max_attempts < 1:
+        missing_prereqs.append("invalid_task_or_attempt_bound")
+    elif int(max_tasks_per_skill) * int(codex_max_attempts) > int(max_calls):
+        missing_prereqs.append(
+            f"pre_dispatch_call_ceiling_insufficient:max_tasks_per_skill({max_tasks_per_skill})*codex_max_attempts({codex_max_attempts})>max_calls({max_calls})"
+        )
+
     if not network_authorized:
         missing_prereqs.append("explicit_network_authorization_required")
     if not auth_json_path or not os.path.isfile(auth_json_path) or os.path.getsize(auth_json_path) == 0:
@@ -1513,6 +1480,14 @@ def run_skill2env_provider(
             cmd_prefix = [s2e_bin]
         else:
             missing_prereqs.append(f"pinned_skill2env_binary_not_installed ({PINNED_SKILL2ENV_REPO}@{PINNED_SKILL2ENV_REVISION[:12]})")
+
+    provenance = _verify_skill2env_provenance(
+        cmd_prefix,
+        skill2env_repo_dir=skill2env_repo_dir,
+        expected_executable_sha256=expected_executable_sha256,
+    )
+    if cmd_prefix and not provenance["verified"]:
+        missing_prereqs.append(f"unverified_skill2env_executable_provenance ({provenance['detail']})")
 
     if require_docker:
         docker_bin = shutil.which("docker")
@@ -1536,11 +1511,33 @@ def run_skill2env_provider(
                 "repo": PINNED_SKILL2ENV_REPO,
                 "pinned_revision": PINNED_SKILL2ENV_REVISION,
                 "license": PINNED_SKILL2ENV_LICENSE,
+                "provenance_verified": bool(provenance["verified"]),
+                "provenance_method": provenance["method"],
+                "observed_revision": provenance["observed_revision"],
+                "executable_sha256": provenance["executable_sha256"],
             },
             "source_discovery": discovery,
             "missing_prerequisites": missing_prereqs,
-            "invocations": {"planner_calls": 0, "creator_calls": 0, "retries": 0, "total_calls": 0},
-            "spend": {"known_invoiced_usd": 0.0, "budget_ceiling_usd": budget_usd, "ceiling_enforced_externally": True},
+            "reservation": {"reserved": False, "reservation_path": None, "status": "not_reserved"},
+            "invocations": {
+                "planner_calls": 0,
+                "creator_calls": 0,
+                "retries": 0,
+                "generator_invocations": 0,
+                "attempts_count": 0,
+                "boundary_dispatches": 0,
+                "boundary_blocked": 0,
+                "total_calls": 0,
+                "max_calls_ceiling": max_calls,
+            },
+            "spend": {
+                "authorization_mode": authorization_mode,
+                "known_invoiced_usd": 0.0,
+                "budget_ceiling_usd": budget_usd,
+                "subscription_billed_externally": authorization_mode == "subscription_only",
+                "ceiling_enforced_externally": True,
+                "ceiling_violations": [],
+            },
             "generated_tasks": [],
             "quarantined_imports": [],
             "rejected_tasks": [],
@@ -1549,14 +1546,50 @@ def run_skill2env_provider(
             "grader_secrets_mounted": False,
         }
 
-    # Execute out-of-process with strict external wall-clock ceiling & isolated run dir
+    # Execute out-of-process with durable pre-dispatch reservation, boundary shim & process-group timeout
     out_abs = os.path.abspath(out_dir)
     os.makedirs(out_abs, mode=0o700, exist_ok=True)
     raw_out = os.path.join(out_abs, "raw_provider_output")
     run_state = os.path.join(out_abs, "provider_run_state")
     quarantine_root = os.path.join(out_abs, "quarantined_suites")
-    for d in (raw_out, run_state, quarantine_root):
+    shim_bin_dir = os.path.join(out_abs, "boundary_shims")
+    for d in (raw_out, run_state, quarantine_root, shim_bin_dir):
         os.makedirs(d, mode=0o700, exist_ok=True)
+
+    reservation_path = os.path.join(out_abs, "authoring-reservation.json")
+    reservation_doc: dict[str, Any] = {
+        "schema_version": "scout.authoring-reservation/v1",
+        "evidence_id": f"ev-s2e-{discovery['source_digest'][:12]}",
+        "created_at_utc": _utc_now(),
+        "status": "reserved_pre_dispatch",
+        "authorization_mode": authorization_mode,
+        "budget_ceiling_usd": budget_usd,
+        "max_calls": int(max_calls or 1),
+        "max_tasks_per_skill": int(max_tasks_per_skill),
+        "codex_max_attempts": int(codex_max_attempts),
+        "boundary_dispatches": 0,
+        "boundary_blocked": 0,
+        "observed_total_calls": 0,
+        "provenance_verified": True,
+        "executable_sha256": provenance["executable_sha256"],
+    }
+    _write_durable_json(reservation_path, reservation_doc)
+
+    # Install PATH invocation-boundary guard shim for the real model CLI (`codex` or test binary)
+    base_path = os.environ.get("PATH", "/usr/bin:/bin")
+    real_guarded_bin = guarded_binary_path or shutil.which(guarded_binary_name, path=base_path)
+    boundary_guard_active = False
+    eff_path = base_path
+    env_extra: dict[str, str] = {}
+    if real_guarded_bin and os.path.isfile(real_guarded_bin):
+        shim_path = os.path.join(shim_bin_dir, os.path.basename(guarded_binary_name))
+        with open(shim_path, "w", encoding="utf-8") as fh:
+            fh.write(_MODEL_BOUNDARY_GUARD_SHIM)
+        os.chmod(shim_path, 0o700)
+        eff_path = f"{shim_bin_dir}{os.pathsep}{base_path}"
+        env_extra["SCOUT_AUTHORING_RESERVATION_PATH"] = reservation_path
+        env_extra["SCOUT_GUARDED_REAL_BIN"] = os.path.realpath(real_guarded_bin)
+        boundary_guard_active = True
 
     full_cmd = cmd_prefix + [
         "generate",
@@ -1568,6 +1601,8 @@ def run_skill2env_provider(
         run_state,
         "--max-tasks-per-skill",
         str(int(max_tasks_per_skill)),
+        "--codex-max-attempts",
+        str(int(codex_max_attempts)),
         "--max-parallel-workers",
         "1",
         "--model",
@@ -1580,37 +1615,59 @@ def run_skill2env_provider(
 
     # Scrubbed env: never pass evaluator workspace secrets or grader keys
     env = {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "PATH": eff_path,
         "HOME": run_state,
         "TMPDIR": run_state,
         "SCOUT_MAX_CALLS": str(int(max_calls or 1)),
-        "SCOUT_BUDGET_USD": str(float(budget_usd or 0.0)),
+        "SCOUT_BUDGET_USD": "" if budget_usd is None else str(float(budget_usd)),
+        "SCOUT_AUTHORIZATION_MODE": authorization_mode,
+        "SCOUT_AUTHORING_RESERVATION_PATH": reservation_path,
+        **env_extra,
     }
+    if skill2env_repo_dir:
+        env["PYTHONPATH"] = os.path.realpath(skill2env_repo_dir)
 
     timed_out = False
     proc_rc = -1
     stdout_text = ""
     stderr_text = ""
+    proc: subprocess.Popen[str] | None = None
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             full_cmd,
             cwd=run_state,
             env=env,
             stdin=subprocess.DEVNULL,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=float(max_wall_seconds),
+            start_new_session=True,
             shell=False,
         )
-        proc_rc = proc.returncode
-        stdout_text = proc.stdout
-        stderr_text = proc.stderr
-    except subprocess.TimeoutExpired:
-        timed_out = True
+        try:
+            stdout_text, stderr_text = proc.communicate(timeout=float(max_wall_seconds))
+            proc_rc = proc.returncode
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _kill_process_group(proc)
+            try:
+                stdout_text, stderr_text = proc.communicate(timeout=2.0)
+            except subprocess.SubprocessError:
+                pass
     except OSError as exc:
         stderr_text = str(exc)
+    finally:
+        if proc is not None:
+            _kill_process_group(proc)
 
     elapsed = round(time.monotonic() - t0, 4)
+
+    # Read updated durable boundary reservation counts
+    with open(reservation_path, encoding="utf-8") as fh:
+        post_res = json.load(fh)
+    boundary_dispatches = int(post_res.get("boundary_dispatches", 0))
+    boundary_blocked = int(post_res.get("boundary_blocked", 0))
+
     summary_doc: dict[str, Any] = {}
     if stdout_text.strip():
         try:
@@ -1620,20 +1677,52 @@ def run_skill2env_provider(
         except json.JSONDecodeError:
             pass
 
-    planner_calls = int(summary_doc.get("planner_calls", 0))
-    creator_calls = int(summary_doc.get("creator_calls", 0))
-    retries = int(summary_doc.get("retries", 0))
-    total_calls = planner_calls + creator_calls + retries
+    # Support BOTH pinned NVIDIA Skill2Env batch.py v3.0 schema AND legacy fields
+    raw_gen_inv = summary_doc.get("generator_invocations")
+    nvidia_gen_invocations = (
+        int(raw_gen_inv) if isinstance(raw_gen_inv, int) and not isinstance(raw_gen_inv, bool) and raw_gen_inv >= 0 else 0
+    )
+    raw_attempts = summary_doc.get("attempts")
+    if isinstance(raw_attempts, list):
+        nvidia_attempts_count = len(raw_attempts)
+    elif isinstance(raw_attempts, int) and not isinstance(raw_attempts, bool) and raw_attempts >= 0:
+        nvidia_attempts_count = int(raw_attempts)
+    else:
+        nvidia_attempts_count = 0
+
+    planner_calls = int(summary_doc.get("planner_calls", 0)) if isinstance(summary_doc.get("planner_calls"), int) else 0
+    creator_calls = int(summary_doc.get("creator_calls", 0)) if isinstance(summary_doc.get("creator_calls"), int) else 0
+    retries = int(summary_doc.get("retries", 0)) if isinstance(summary_doc.get("retries"), int) else 0
+    legacy_calls = planner_calls + creator_calls + retries
+
+    has_summary_accounting = any(
+        k in summary_doc for k in ("generator_invocations", "attempts", "planner_calls", "creator_calls", "retries")
+    )
+    total_calls = max(boundary_dispatches, nvidia_gen_invocations, nvidia_attempts_count, legacy_calls)
+
+    raw_retained = summary_doc.get("retained_tasks")
+    retained_tasks_count = (
+        len(raw_retained) if isinstance(raw_retained, list) else (int(raw_retained) if isinstance(raw_retained, int) and not isinstance(raw_retained, bool) else 0)
+    )
     reported_cost = summary_doc.get("cost_usd")
     rejected_tasks = list(summary_doc.get("rejected_tasks") or ())
 
-    # External ceiling check AFTER execution (and timeout enforcement during execution)
     ceiling_violations: list[str] = []
     if timed_out:
         ceiling_violations.append(f"wall_timeout_exceeded:{max_wall_seconds}s")
+    if boundary_blocked > 0:
+        ceiling_violations.append(f"boundary_call_ceiling_enforced:blocked={boundary_blocked},max_calls={max_calls}")
     if max_calls is not None and total_calls > max_calls:
         ceiling_violations.append(f"call_ceiling_exceeded:{total_calls}>{max_calls}")
-    if budget_usd is not None and isinstance(reported_cost, (int, float)) and float(reported_cost) > float(budget_usd):
+    if proc_rc == 0 and not has_summary_accounting and boundary_dispatches == 0:
+        ceiling_violations.append("unaccounted_provider_invocations")
+    if (
+        authorization_mode == "invoiced_budget"
+        and budget_usd is not None
+        and isinstance(reported_cost, (int, float))
+        and not isinstance(reported_cost, bool)
+        and float(reported_cost) > float(budget_usd)
+    ):
         ceiling_violations.append(f"budget_ceiling_exceeded:{reported_cost}>{budget_usd}")
 
     # Quarantine every generated Harbor task directory (never execute generated tasks!)
@@ -1649,6 +1738,20 @@ def run_skill2env_provider(
     status = "completed" if (proc_rc == 0 and not ceiling_violations and quarantined_imports) else (
         "ceiling_exceeded" if ceiling_violations else "failed"
     )
+
+    # Reconcile durable reservation record post-exit
+    post_res.update({
+        "reconciled_at_utc": _utc_now(),
+        "status": status,
+        "provider_returncode": proc_rc,
+        "observed_total_calls": total_calls,
+        "generator_invocations": nvidia_gen_invocations,
+        "attempts_count": nvidia_attempts_count,
+        "retained_tasks": retained_tasks_count,
+        "ceiling_violations": ceiling_violations,
+    })
+    _write_durable_json(reservation_path, post_res)
+
     return {
         "schema_version": AUTHORING_RUN_SCHEMA_VERSION,
         "route": "live_skill2env_provider",
@@ -1658,12 +1761,23 @@ def run_skill2env_provider(
             "repo": PINNED_SKILL2ENV_REPO,
             "pinned_revision": PINNED_SKILL2ENV_REVISION,
             "license": PINNED_SKILL2ENV_LICENSE,
+            "provenance_verified": True,
+            "provenance_method": provenance["method"],
+            "observed_revision": provenance["observed_revision"],
+            "executable_sha256": provenance["executable_sha256"],
         },
         "source_discovery": discovery,
+        "reservation": {
+            "reserved": True,
+            "reservation_path": reservation_path,
+            "boundary_guard_active": boundary_guard_active,
+            "status": status,
+        },
         "selectors": {
             "model": model,
             "reasoning_effort": reasoning_effort,
             "max_tasks_per_skill": int(max_tasks_per_skill),
+            "codex_max_attempts": int(codex_max_attempts),
             "network_authorized": bool(network_authorized),
             "images_downloaded": list(summary_doc.get("images_downloaded") or ()),
         },
@@ -1671,12 +1785,29 @@ def run_skill2env_provider(
             "planner_calls": planner_calls,
             "creator_calls": creator_calls,
             "retries": retries,
+            "generator_invocations": nvidia_gen_invocations,
+            "attempts_count": nvidia_attempts_count,
+            "retained_tasks": retained_tasks_count,
+            "boundary_dispatches": boundary_dispatches,
+            "boundary_blocked": boundary_blocked,
             "total_calls": total_calls,
             "max_calls_ceiling": max_calls,
         },
+        "upstream_summary": {
+            "schema_version": summary_doc.get("schema_version"),
+            "status_counts": summary_doc.get("status_counts"),
+            "acceptance_gate": summary_doc.get("acceptance_gate"),
+            "terminal_records_count": len(summary_doc.get("terminal_records") or ()),
+        },
         "spend": {
-            "known_invoiced_usd": float(reported_cost) if isinstance(reported_cost, (int, float)) else None,
+            "authorization_mode": authorization_mode,
+            "known_invoiced_usd": (
+                float(reported_cost)
+                if isinstance(reported_cost, (int, float)) and not isinstance(reported_cost, bool)
+                else None
+            ),
             "budget_ceiling_usd": budget_usd,
+            "subscription_billed_externally": authorization_mode == "subscription_only",
             "ceiling_enforced_externally": True,
             "ceiling_violations": ceiling_violations,
         },

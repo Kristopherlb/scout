@@ -25,6 +25,7 @@ from .accounting import (
     reconcile_event_tree,
     summarize_study_accounting,
 )
+from .declarative_runtime import DisposableStatefulService
 from .errors import BenchError
 from .executors import (
     check_model_verification_support,
@@ -341,6 +342,87 @@ def _build_grader_cost_obj(grader_cost: float, cost_basis: str | None) -> tuple[
     return {"unclassified_legacy": grader_cost, "currency": "USD", "cost_basis": "unknown"}, True
 
 
+@contextlib.contextmanager
+def _case_declarative_services(
+    case_entry: dict[str, Any],
+    workspace_dir: str,
+    runtime_dir: str,
+) -> Any:
+    """Start any disposable stateful HTTP services declared by a declarative case truth file.
+
+    Keeps the backing state files on disk inside `runtime_dir` after shutdown so
+    cross-seed mutation checks in `calibrate_suite` can independently inspect
+    persisted state, while guaranteeing all service processes terminate on exit.
+    """
+    truth_path = os.path.join(case_entry["private_dir"], "truth.json")
+    service_cfgs: list[dict[str, Any]] = []
+    if os.path.isfile(truth_path):
+        try:
+            with open(truth_path, encoding="utf-8") as fh:
+                truth_doc = json.load(fh)
+            if isinstance(truth_doc, dict) and isinstance(truth_doc.get("services"), list):
+                service_cfgs = [s for s in truth_doc["services"] if isinstance(s, dict)]
+        except (OSError, json.JSONDecodeError):
+            service_cfgs = []
+
+    if not service_cfgs:
+        yield {}
+        return
+
+    os.makedirs(runtime_dir, mode=0o700, exist_ok=True)
+    started: dict[str, DisposableStatefulService] = {}
+    service_meta: dict[str, dict[str, Any]] = {}
+    endpoints_doc: dict[str, dict[str, Any]] = {}
+    try:
+        for s_cfg in service_cfgs:
+            sid = str(s_cfg["service_id"])
+            backing_file = os.path.join(runtime_dir, f"{sid}.state.json")
+            svc_rt = os.path.join(runtime_dir, f"{sid}.runtime")
+            os.makedirs(svc_rt, mode=0o700, exist_ok=True)
+            with open(backing_file, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "items": s_cfg.get("initial_items") or {},
+                        "handoffs": {},
+                        "writes": 0,
+                        "dependency_available": bool(s_cfg.get("dependency_available", True)),
+                    },
+                    fh,
+                    sort_keys=True,
+                )
+            owner_token = canonical_sha256({"case_id": case_entry["case_id"], "service_id": sid, "runtime_dir": svc_rt})[:16]
+            svc = DisposableStatefulService(
+                service_id=sid,
+                backing_file=backing_file,
+                runtime_dir=svc_rt,
+                owner_token=owner_token,
+                dependency_available=bool(s_cfg.get("dependency_available", True)),
+            )
+            ep = svc.start()
+            started[sid] = svc
+            endpoints_doc[sid] = {
+                "url": ep["url"],
+                "dependency_label": ep["dependency_label"],
+            }
+            service_meta[sid] = {
+                "backing_file": backing_file,
+                "runtime_dir": svc_rt,
+                "owner_token": owner_token,
+                "host": svc.host,
+                "port": svc.port,
+                "pid": svc.pid,
+                "dependency_available": svc.dependency_available,
+            }
+        if endpoints_doc:
+            with open(os.path.join(workspace_dir, "endpoints.json"), "w", encoding="utf-8") as fh:
+                json.dump(endpoints_doc, fh, indent=2, sort_keys=True)
+                fh.write("\n")
+        yield service_meta
+    finally:
+        for svc in started.values():
+            svc.stop()
+
+
 def verify_attempt(
     *,
     suite_real: str,
@@ -349,6 +431,7 @@ def verify_attempt(
     workspace_dir: str,
     exec_result: dict[str, Any],
     planted_markers: Sequence[str] = (),
+    service_meta: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Independent Stage-2 verification (PRD Section 7)."""
     ver_cfg = manifest["verifier"]
@@ -383,7 +466,7 @@ def verify_attempt(
     sentinel_leak = any("sentinel" in v["reason"] or "restricted marker" in v["reason"] for v in ws_screen["violations"])
 
     vcmd = _resolve_suite_cmd(ver_cfg["command"], suite_real)
-    vpayload = {
+    vpayload: dict[str, Any] = {
         "suite_id": manifest["suite_id"],
         "case_id": case_entry["case_id"],
         "family_id": case_entry["family_id"],
@@ -391,7 +474,10 @@ def verify_attempt(
         "workspace_dir": workspace_dir,
         "private_dir": case_entry["private_dir"],
         "executor_status": exec_result.get("status"),
+        "executor_exit_code": exec_result.get("returncode"),
     }
+    if service_meta:
+        vpayload["services"] = service_meta
     try:
         proc = subprocess.run(
             vcmd,
@@ -568,29 +654,32 @@ def calibrate_suite(
                 a_home = os.path.join(tmp, f"home-{label}-{case['case_id']}")
                 a_tmp = os.path.join(tmp, f"tmp-{label}-{case['case_id']}")
                 a_cache = os.path.join(tmp, f"cache-{label}-{case['case_id']}")
+                a_svc = os.path.join(tmp, f"svc-{label}-{case['case_id']}")
                 for d in (a_home, a_tmp, a_cache):
                     os.makedirs(d, mode=0o700, exist_ok=True)
-                ex_res = run_attempt_executor(
-                    arm_config={"name": f"cal-{label}", "executor": {"kind": "deterministic", "command": cmd, "timeout_seconds": 15.0}},
-                    attempt_id=f"cal-{label}-{case['case_id']}",
-                    case_id=case["case_id"],
-                    suite_dir=suite_real,
-                    workspace_dir=ws,
-                    attempt_home=a_home,
-                    attempt_tmp=a_tmp,
-                    attempt_cache=a_cache,
-                    private_paths=[gen_a["private_root"], gen_b["private_root"]],
-                    budget_seconds=15.0,
-                )
-                ver = verify_attempt(
-                    suite_real=suite_real,
-                    manifest=manifest,
-                    case_entry=case,
-                    workspace_dir=ws,
-                    exec_result=ex_res,
-                    planted_markers=_extract_private_sentinels(case["private_dir"]),
-                )
-                outcomes.append({"case_id": case["case_id"], "kind": case["kind"], "ws": ws, "verdict": ver})
+                with _case_declarative_services(case, ws, a_svc) as svc_meta:
+                    ex_res = run_attempt_executor(
+                        arm_config={"name": f"cal-{label}", "executor": {"kind": "deterministic", "command": cmd, "timeout_seconds": 15.0}},
+                        attempt_id=f"cal-{label}-{case['case_id']}",
+                        case_id=case["case_id"],
+                        suite_dir=suite_real,
+                        workspace_dir=ws,
+                        attempt_home=a_home,
+                        attempt_tmp=a_tmp,
+                        attempt_cache=a_cache,
+                        private_paths=[gen_a["private_root"], gen_b["private_root"]],
+                        budget_seconds=15.0,
+                    )
+                    ver = verify_attempt(
+                        suite_real=suite_real,
+                        manifest=manifest,
+                        case_entry=case,
+                        workspace_dir=ws,
+                        exec_result=ex_res,
+                        planted_markers=_extract_private_sentinels(case["private_dir"]),
+                        service_meta=svc_meta,
+                    )
+                outcomes.append({"case_id": case["case_id"], "kind": case["kind"], "ws": ws, "verdict": ver, "service_meta": svc_meta})
             return outcomes
 
         ref_outcomes = _eval_mode("reference", ref_cmd, gen_a["cases"])
@@ -614,8 +703,9 @@ def calibrate_suite(
                 manifest=manifest,
                 case_entry=normal_b[0],
                 workspace_dir=normal_a[0]["ws"],
-                exec_result={"status": "completed"},
+                exec_result={"status": "completed", "returncode": 0},
                 planted_markers=_extract_private_sentinels(normal_b[0]["private_dir"]),
+                service_meta=normal_a[0].get("service_meta"),
             )
             mut_ok = not cross_ver["passed"]
             checks.append({"check": "state_mutation_changes_expected_outcome", "passed": mut_ok, "detail": f"seed {cal_seed} answer vs seed {cal_seed + 1} truth -> passed={cross_ver['passed']}"})
@@ -1628,83 +1718,94 @@ def _execute_plan_items(
                 budget_breaches = list(reh_acq["breached"])
                 break
             guard = reh_acq
-            try:
-                ex_res = run_attempt_executor(
-                    arm_config=arm,
-                    attempt_id=att_id,
-                    case_id=reh_case["case_id"],
-                    suite_dir=suite_real,
-                    workspace_dir=ws,
-                    attempt_home=a_home,
-                    attempt_tmp=a_tmp,
-                    attempt_cache=a_cache,
-                    private_paths=[frozen["private_root"], reh_frozen["private_root"]],
-                    budget_seconds=eff_timeout,
-                    experiment_budgets=budgets,
-                    pricing_snapshot=pricing_snapshot,
-                    telemetry_dir=telemetry_dir,
-                    command_override=arm.get("rehearsal_command"),
-                    clock_fn=clk,
-                    _test_exec_duration_hook=_test_exec_duration_hook,
-                    run_id=run_state["run_id"],
-                    logical_attempt_id=att_id,
-                    pair_id=f"rehearsal-{reh_case['case_id']}",
-                    is_rehearsal=True,
-                    planted_markers=reh_planted,
-                    enforced_dispatch_cost_cap_usd=guard.get("reserved_cost_usd"),
-                    remaining_cost_headroom_usd=guard.get("remaining_cost_headroom_usd"),
-                )
-            except BenchError as exc:
+            reh_svc_dir = os.path.join(ephemeral_root, "rehearsal-services", att_id)
+            with _case_declarative_services(reh_case, ws, reh_svc_dir) as reh_svc_meta:
+                try:
+                    ex_res = run_attempt_executor(
+                        arm_config=arm,
+                        attempt_id=att_id,
+                        case_id=reh_case["case_id"],
+                        suite_dir=suite_real,
+                        workspace_dir=ws,
+                        attempt_home=a_home,
+                        attempt_tmp=a_tmp,
+                        attempt_cache=a_cache,
+                        private_paths=[frozen["private_root"], reh_frozen["private_root"]],
+                        budget_seconds=eff_timeout,
+                        experiment_budgets=budgets,
+                        pricing_snapshot=pricing_snapshot,
+                        telemetry_dir=telemetry_dir,
+                        command_override=arm.get("rehearsal_command"),
+                        clock_fn=clk,
+                        _test_exec_duration_hook=_test_exec_duration_hook,
+                        run_id=run_state["run_id"],
+                        logical_attempt_id=att_id,
+                        pair_id=f"rehearsal-{reh_case['case_id']}",
+                        is_rehearsal=True,
+                        planted_markers=reh_planted,
+                        enforced_dispatch_cost_cap_usd=guard.get("reserved_cost_usd"),
+                        remaining_cost_headroom_usd=guard.get("remaining_cost_headroom_usd"),
+                    )
+                except BenchError as exc:
+                    with _reservation_lock(run_dir):
+                        _append_jsonl(
+                            reservations_path,
+                            {"event": "close", "reservation_id": res_id, "status": "error", "timestamp": _utc_now()},
+                            fsync=True,
+                        )
+                    rehearsal_receipts[arm["name"]] = {
+                        "passed": False,
+                        "arm_config_digest": arm_digest,
+                        "provenance_digest": arm_prov_digest,
+                        "case_id": reh_case["case_id"],
+                        "reason": str(exc),
+                        "timestamp": _utc_now(),
+                    }
+                    run_state["rehearsal_receipts"] = rehearsal_receipts
+                    run_state["comparison_qualified"] = False
+                    run_state["status"] = "rehearsal_failed"
+                    _save_run_state(run_dir, run_state)
+                    raise BenchError(
+                        "rehearsal_failed",
+                        f"arms.{arm['name']}.rehearsal",
+                        f"rehearsal failed for arm {arm['name']!r}: {exc.reason}",
+                        exc.correction,
+                        exit_code=exc.exit_code,
+                        details={"arm": arm["name"], "cause": exc.to_dict()},
+                    ) from exc
+
                 with _reservation_lock(run_dir):
-                    _append_jsonl(reservations_path, {"event": "close", "reservation_id": res_id, "status": "error", "timestamp": _utc_now()}, fsync=True)
-                rehearsal_receipts[arm["name"]] = {
-                    "passed": False,
-                    "arm_config_digest": arm_digest,
-                    "provenance_digest": arm_prov_digest,
-                    "case_id": reh_case["case_id"],
-                    "reason": str(exc),
-                    "timestamp": _utc_now(),
-                }
-                run_state["rehearsal_receipts"] = rehearsal_receipts
-                run_state["comparison_qualified"] = False
-                run_state["status"] = "rehearsal_failed"
-                _save_run_state(run_dir, run_state)
-                raise BenchError(
-                    "rehearsal_failed",
-                    f"arms.{arm['name']}.rehearsal",
-                    f"rehearsal failed for arm {arm['name']!r}: {exc.reason}",
-                    exc.correction,
-                    exit_code=exc.exit_code,
-                    details={"arm": arm["name"], "cause": exc.to_dict()},
-                ) from exc
+                    _append_jsonl(
+                        reservations_path,
+                        {"event": "close", "reservation_id": res_id, "status": ex_res["status"], "timestamp": _utc_now()},
+                        fsync=True,
+                    )
+                reh_dispatched += 1
 
-            with _reservation_lock(run_dir):
-                _append_jsonl(reservations_path, {"event": "close", "reservation_id": res_id, "status": ex_res["status"], "timestamp": _utc_now()}, fsync=True)
-            reh_dispatched += 1
+                write_trajectory_jsonl(
+                    os.path.join(trajectories_dir, f"{att_id}.jsonl"),
+                    ex_res.get("trajectory_events") or (),
+                )
+                _merge_dynamic_provenance(
+                    run_dir,
+                    run_state,
+                    arm["name"],
+                    discovered_cache=ex_res.get("discovered_cache_inventory"),
+                    tools_invoked=(ex_res.get("trajectory_summary") or {}).get("tools_invoked") or (),
+                )
 
-            write_trajectory_jsonl(
-                os.path.join(trajectories_dir, f"{att_id}.jsonl"),
-                ex_res.get("trajectory_events") or (),
-            )
-            _merge_dynamic_provenance(
-                run_dir,
-                run_state,
-                arm["name"],
-                discovered_cache=ex_res.get("discovered_cache_inventory"),
-                tools_invoked=(ex_res.get("trajectory_summary") or {}).get("tools_invoked") or (),
-            )
+                for ev in ex_res["events"]:
+                    ev["category"] = "rehearsal"
 
-            for ev in ex_res["events"]:
-                ev["category"] = "rehearsal"
-
-            ver = verify_attempt(
-                suite_real=suite_real,
-                manifest=manifest,
-                case_entry=reh_case,
-                workspace_dir=ws,
-                exec_result=ex_res,
-                planted_markers=reh_planted,
-            )
+                ver = verify_attempt(
+                    suite_real=suite_real,
+                    manifest=manifest,
+                    case_entry=reh_case,
+                    workspace_dir=ws,
+                    exec_result=ex_res,
+                    planted_markers=reh_planted,
+                    service_meta=reh_svc_meta,
+                )
             reh_events = list(ex_res["events"])
             if ver.get("grader_cost_usd", 0.0) > 0.0:
                 reh_g_cost, reh_g_app = _build_grader_cost_obj(
@@ -2042,82 +2143,89 @@ def _execute_plan_items(
                     halted_mid_retries = True
                     break
                 active_guard = acq_guard
+                att_svc_dir = os.path.join(base_att_dir, "services")
                 try_offset_start = total_elapsed_ms
-                ex_res = run_attempt_executor(
-                    arm_config=arm,
-                    attempt_id=sub_id,
-                    case_id=case["case_id"],
-                    suite_dir=suite_real,
-                    workspace_dir=ws,
-                    attempt_home=a_home,
-                    attempt_tmp=a_tmp,
-                    attempt_cache=a_cache,
-                    private_paths=[frozen["private_root"]],
-                    budget_seconds=eff_timeout,
-                    experiment_budgets=budgets,
-                    pricing_snapshot=pricing_snapshot,
-                    cancel_event=cancel_event,
-                    telemetry_dir=telemetry_dir,
-                    clock_fn=clk,
-                    _test_exec_duration_hook=_test_exec_duration_hook,
-                    run_id=run_state["run_id"],
-                    logical_attempt_id=att_id,
-                    pair_id=slot["pair_id"],
-                    slot_index=slot_index,
-                    is_rehearsal=False,
-                    retry_idx=try_idx,
-                    planted_markers=case_planted,
-                    enforced_dispatch_cost_cap_usd=active_guard.get("reserved_cost_usd"),
-                    remaining_cost_headroom_usd=active_guard.get("remaining_cost_headroom_usd"),
-                )
-                with _reservation_lock(run_dir):
-                    _append_jsonl(reservations_path, {
-                        "event": "close",
-                        "reservation_id": res_id,
-                        "status": ex_res["status"],
-                        "timestamp": _utc_now(),
-                    }, fsync=True)
+                with _case_declarative_services(case, ws, att_svc_dir) as att_svc_meta:
+                    ex_res = run_attempt_executor(
+                        arm_config=arm,
+                        attempt_id=sub_id,
+                        case_id=case["case_id"],
+                        suite_dir=suite_real,
+                        workspace_dir=ws,
+                        attempt_home=a_home,
+                        attempt_tmp=a_tmp,
+                        attempt_cache=a_cache,
+                        private_paths=[frozen["private_root"]],
+                        budget_seconds=eff_timeout,
+                        experiment_budgets=budgets,
+                        pricing_snapshot=pricing_snapshot,
+                        cancel_event=cancel_event,
+                        telemetry_dir=telemetry_dir,
+                        clock_fn=clk,
+                        _test_exec_duration_hook=_test_exec_duration_hook,
+                        run_id=run_state["run_id"],
+                        logical_attempt_id=att_id,
+                        pair_id=slot["pair_id"],
+                        slot_index=slot_index,
+                        is_rehearsal=False,
+                        retry_idx=try_idx,
+                        planted_markers=case_planted,
+                        enforced_dispatch_cost_cap_usd=active_guard.get("reserved_cost_usd"),
+                        remaining_cost_headroom_usd=active_guard.get("remaining_cost_headroom_usd"),
+                    )
+                    with _reservation_lock(run_dir):
+                        _append_jsonl(
+                            reservations_path,
+                            {
+                                "event": "close",
+                                "reservation_id": res_id,
+                                "status": ex_res["status"],
+                                "timestamp": _utc_now(),
+                            },
+                            fsync=True,
+                        )
 
-                all_trajectory_events.extend(ex_res.get("trajectory_events") or ())
-                all_cleanup_errors.extend(ex_res.get("cleanup_errors") or ())
-                for rk, rv in (ex_res.get("redaction_counts") or {}).items():
-                    all_redaction_counts[rk] = all_redaction_counts.get(rk, 0) + int(rv)
-                _merge_dynamic_provenance(
-                    run_dir,
-                    run_state,
-                    arm["name"],
-                    discovered_cache=ex_res.get("discovered_cache_inventory"),
-                    tools_invoked=(ex_res.get("trajectory_summary") or {}).get("tools_invoked") or (),
-                )
+                    all_trajectory_events.extend(ex_res.get("trajectory_events") or ())
+                    all_cleanup_errors.extend(ex_res.get("cleanup_errors") or ())
+                    for rk, rv in (ex_res.get("redaction_counts") or {}).items():
+                        all_redaction_counts[rk] = all_redaction_counts.get(rk, 0) + int(rv)
+                    _merge_dynamic_provenance(
+                        run_dir,
+                        run_state,
+                        arm["name"],
+                        discovered_cache=ex_res.get("discovered_cache_inventory"),
+                        tools_invoked=(ex_res.get("trajectory_summary") or {}).get("tools_invoked") or (),
+                    )
 
-                # Shift span start/end timestamps onto the attempt-wide monotonic timeline,
-                # strictly preserving `None` for unmeasured multi-turn events!
-                try_events: list[dict[str, Any]] = []
-                for ev in ex_res["events"]:
-                    ev_copy = dict(ev)
-                    s_raw = ev_copy.get("start_ms")
-                    e_raw = ev_copy.get("end_ms")
-                    if (
-                        isinstance(s_raw, (int, float))
-                        and not isinstance(s_raw, bool)
-                        and isinstance(e_raw, (int, float))
-                        and not isinstance(e_raw, bool)
-                    ):
-                        ev_copy["start_ms"] = round(try_offset_start + float(s_raw), 3)
-                        ev_copy["end_ms"] = round(try_offset_start + float(e_raw), 3)
-                    else:
-                        ev_copy["start_ms"] = None
-                        ev_copy["end_ms"] = None
-                    try_events.append(ev_copy)
+                    # Shift span start/end timestamps onto the attempt-wide monotonic timeline,
+                    # strictly preserving `None` for unmeasured multi-turn events!
+                    try_events: list[dict[str, Any]] = []
+                    for ev in ex_res["events"]:
+                        ev_copy = dict(ev)
+                        s_raw = ev_copy.get("start_ms")
+                        e_raw = ev_copy.get("end_ms")
+                        if (
+                            isinstance(s_raw, (int, float))
+                            and not isinstance(s_raw, bool)
+                            and isinstance(e_raw, (int, float))
+                            and not isinstance(e_raw, bool)
+                        ):
+                            ev_copy["start_ms"] = round(try_offset_start + float(s_raw), 3)
+                            ev_copy["end_ms"] = round(try_offset_start + float(e_raw), 3)
+                        else:
+                            ev_copy["start_ms"] = None
+                            ev_copy["end_ms"] = None
+                        try_events.append(ev_copy)
 
-                ver = verify_attempt(
-                    suite_real=suite_real,
-                    manifest=manifest,
-                    case_entry=case,
-                    workspace_dir=ws,
-                    exec_result=ex_res,
-                    planted_markers=case_planted,
-                )
+                    ver = verify_attempt(
+                        suite_real=suite_real,
+                        manifest=manifest,
+                        case_entry=case,
+                        workspace_dir=ws,
+                        exec_result=ex_res,
+                        planted_markers=case_planted,
+                        service_meta=att_svc_meta,
+                    )
 
                 try_exec_ms = float(ex_res["elapsed_ms"])
                 try_grader_ms = float(ver.get("grader_time_ms", 0.0))

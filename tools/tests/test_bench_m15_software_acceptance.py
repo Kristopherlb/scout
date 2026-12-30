@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -294,6 +295,232 @@ class TestM15DirectSoftwareAcceptance(unittest.TestCase):
             )
             self.assertEqual(p_rel.returncode, 0, p_rel.stderr)
             self.assertEqual(json.loads(p_rel.stdout)["artifacts"][0]["verdict_status"], "pass")
+
+    def test_f03_generated_suites_pass_complete_10_step_relocated_lifecycle(self) -> None:
+        """F03 permanent gate: EVERY generated declarative suite must survive the full 10-step relocated lifecycle without manual edits."""
+        lfd_bin = os.path.join(HUB_ROOT, "bin", "lfd")
+        specs = [
+            os.path.join(HUB_ROOT, "examples", "m15", "ledger_reconcile_spec.yaml"),
+            os.path.join(HUB_ROOT, "examples", "m15", "service_handoff_spec.yaml"),
+            os.path.join(HUB_ROOT, "examples", "m15", "scout_self_acceptance_spec.yaml"),
+        ]
+        with tempfile.TemporaryDirectory(prefix="scout-f03-lifecycle-") as tmp:
+            for idx, spec_path in enumerate(specs):
+                base = os.path.join(tmp, f"spec_{idx}")
+                suite_dir = os.path.join(base, "generated_suite")
+                bundle_dir = os.path.join(base, "bundle")
+                reloc_dir = os.path.join(base, "disjoint_relocated_bundle")
+                state_dir = os.path.join(base, "state")
+
+                # 1. author-plan
+                p1 = subprocess.run([lfd_bin, "bench", "author-plan", spec_path, "--seed", "42", "--json"], capture_output=True, text=True)
+                self.assertEqual(p1.returncode, 0, f"author-plan failed on {spec_path}: {p1.stdout} {p1.stderr}")
+
+                # 2. author-generate
+                p2 = subprocess.run([lfd_bin, "bench", "author-generate", spec_path, "--out", suite_dir, "--seed", "42", "--json"], capture_output=True, text=True)
+                self.assertEqual(p2.returncode, 0, f"author-generate failed on {spec_path}: {p2.stdout} {p2.stderr}")
+
+                # 3. validate
+                p3 = subprocess.run([lfd_bin, "bench", "validate", suite_dir, "--json"], capture_output=True, text=True)
+                self.assertEqual(p3.returncode, 0, f"validate failed on {spec_path}: {p3.stdout} {p3.stderr}")
+
+                # 4. conform (pre-bundle)
+                p4 = subprocess.run([lfd_bin, "bench", "conform", suite_dir, "--json"], capture_output=True, text=True)
+                self.assertEqual(p4.returncode, 0, f"conform failed on {spec_path}: {p4.stdout} {p4.stderr}")
+                c4 = json.loads(p4.stdout)["artifacts"][0]
+                self.assertTrue(c4["conformant"], c4)
+                self.assertTrue(c4["calibration"]["passed"], c4)
+
+                # 5. bundle
+                exp_cfg = os.path.join(suite_dir, "comparison.json")
+                p5 = subprocess.run([lfd_bin, "bench", "bundle", suite_dir, "--experiment", exp_cfg, "--out", bundle_dir, "--json"], capture_output=True, text=True)
+                self.assertEqual(p5.returncode, 0, f"bundle failed on {spec_path}: {p5.stdout} {p5.stderr}")
+
+                # 6. verify-bundle
+                p6 = subprocess.run([lfd_bin, "bench", "verify-bundle", bundle_dir, "--json"], capture_output=True, text=True)
+                self.assertEqual(p6.returncode, 0, f"verify-bundle failed on {spec_path}: {p6.stdout} {p6.stderr}")
+
+                # 7. relocate (remove original generated suite + original bundle to prove zero path coupling!)
+                shutil.copytree(bundle_dir, reloc_dir)
+                shutil.rmtree(suite_dir)
+                shutil.rmtree(bundle_dir)
+
+                # 8. conform (relocated bundle/suite)
+                reloc_suite = os.path.join(reloc_dir, "suite")
+                p8 = subprocess.run([lfd_bin, "bench", "conform", reloc_suite, "--json"], capture_output=True, text=True)
+                self.assertEqual(p8.returncode, 0, f"relocated conform failed on {spec_path}: {p8.stdout} {p8.stderr}")
+                self.assertTrue(json.loads(p8.stdout)["artifacts"][0]["conformant"])
+
+                # 9. run (relocated experiment.json)
+                reloc_exp = os.path.join(reloc_dir, "experiment.json")
+                p9 = subprocess.run([lfd_bin, "bench", "run", "--experiment", reloc_exp, "--state-dir", state_dir, "--json"], capture_output=True, text=True)
+                self.assertEqual(p9.returncode, 0, f"relocated run failed on {spec_path}: {p9.stdout} {p9.stderr}")
+
+                # 10. report
+                p10 = subprocess.run([lfd_bin, "bench", "report", "--state-dir", state_dir, "--json"], capture_output=True, text=True)
+                self.assertEqual(p10.returncode, 0, f"relocated report failed on {spec_path}: {p10.stdout} {p10.stderr}")
+                rep = json.loads(p10.stdout)["artifacts"][0]
+                main_attempts = [a for a in rep["attempts"] if not a.get("is_rehearsal")]
+                ref_atts = [a for a in main_attempts if a["arm"] == "reference_control"]
+                wrong_atts = [a for a in main_attempts if a["arm"] == "wrong_control"]
+                self.assertGreaterEqual(len(ref_atts), 2)
+                self.assertTrue(all(a["passed"] for a in ref_atts), ref_atts)
+                self.assertGreaterEqual(len(wrong_atts), 2)
+                self.assertTrue(all(not a["passed"] for a in wrong_atts), wrong_atts)
+
+    def test_f05_nonzero_exit_timeout_declared_exit_code_and_descendant_termination(self) -> None:
+        """F05 regression: non-zero exit (code 17) and timeout MUST fail acceptance even if expected files exist."""
+        lfd_bin = os.path.join(HUB_ROOT, "bin", "lfd")
+        with tempfile.TemporaryDirectory(prefix="scout-f05-") as tmp:
+            # 1. Exact F05 probe: legitimate candidate produces expected files then exits 17
+            wrapper_17 = os.path.join(tmp, "exit17_wrapper.py")
+            with open(wrapper_17, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "import subprocess, sys\n"
+                    f"subprocess.run([sys.executable, {self.ledger_cand!r}, 'good'], check=True)\n"
+                    "sys.exit(17)\n"
+                )
+            p17 = subprocess.run(
+                [
+                    lfd_bin,
+                    "bench",
+                    "accept",
+                    "--spec",
+                    self.ledger_spec_path,
+                    "--candidate-id",
+                    "exit17-cand",
+                    "--seed",
+                    "42",
+                    "--candidate-cmd",
+                    sys.executable,
+                    wrapper_17,
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p17.returncode, 1)
+            acc17 = json.loads(p17.stdout)["artifacts"][0]
+            self.assertEqual(acc17["verdict_status"], "fail")
+            self.assertFalse(acc17["passed"])
+            self.assertEqual(acc17["cases_passed"], 0)
+            self.assertEqual(acc17["cases"][0]["candidate_exit_code"], 17)
+            self.assertFalse(acc17["cases"][0]["verdict"]["hard_gates"]["process_exit_contract"])
+
+            # 2. Timeout candidate writes valid outputs then hangs past timeout -> MUST fail
+            timeout_cand = os.path.join(tmp, "timeout_wrapper.py")
+            with open(timeout_cand, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "import subprocess, sys, time\n"
+                    f"subprocess.run([sys.executable, {self.ledger_cand!r}, 'good'], check=True)\n"
+                    "time.sleep(10.0)\n"
+                )
+            res_to = run_direct_software_acceptance(
+                declarative_spec=self.ledger_spec,
+                candidate_command=[sys.executable, timeout_cand],
+                candidate_id="timeout-cand",
+                seed=42,
+                timeout_seconds=0.4,
+            )
+            self.assertEqual(res_to["verdict_status"], "fail")
+            self.assertFalse(res_to["passed"])
+            self.assertEqual(res_to["cases"][0]["candidate_exec_status"], "timeout")
+
+            # 3. Declared allowed_exit_codes supports intentional refusal exit code (e.g. 3) while still rejecting 17
+            custom_spec = json.loads(json.dumps(self.ledger_spec))
+            custom_spec["cases"][1]["allowed_exit_codes"] = [0, 3]
+            refusal_exit3 = os.path.join(tmp, "refusal_exit3.py")
+            with open(refusal_exit3, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "import json, subprocess, sys\n"
+                    f"subprocess.run([sys.executable, {self.ledger_cand!r}, 'good'], check=True)\n"
+                    "t = json.load(open('task.json'))\n"
+                    "sys.exit(3 if t.get('kind') == 'refusal' else 0)\n"
+                )
+            res_ok3 = run_direct_software_acceptance(
+                declarative_spec=custom_spec,
+                candidate_command=[sys.executable, refusal_exit3],
+                candidate_id="refusal-exit3",
+                seed=42,
+            )
+            self.assertEqual(res_ok3["verdict_status"], "pass")
+            self.assertEqual(res_ok3["cases"][1]["candidate_exit_code"], 3)
+
+            # 4. Descendant sleeper process is terminated before verifier inspects state
+            spawn_child = os.path.join(tmp, "spawn_child.py")
+            pid_file = os.path.join(tmp, "child.pid")
+            with open(spawn_child, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "import subprocess, sys\n"
+                    f"subprocess.run([sys.executable, {self.ledger_cand!r}, 'good'], check=True)\n"
+                    "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+                    f"open({pid_file!r}, 'w').write(str(child.pid))\n"
+                )
+            res_child = run_direct_software_acceptance(
+                declarative_spec=self.ledger_spec,
+                candidate_command=[sys.executable, spawn_child],
+                candidate_id="spawn-child",
+                seed=42,
+            )
+            self.assertEqual(res_child["verdict_status"], "pass")
+            with open(pid_file, encoding="utf-8") as fh:
+                child_pid = int(fh.read().strip())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child_pid, 0)
+
+    def test_scout_self_acceptance_target_end_to_end(self) -> None:
+        """Scout as its own first real-world software acceptance target via `bin/lfd bench accept`."""
+        lfd_bin = os.path.join(HUB_ROOT, "bin", "lfd")
+        self_spec = os.path.join(HUB_ROOT, "examples", "m15", "scout_self_acceptance_spec.yaml")
+        self_cand = os.path.join(HUB_ROOT, "examples", "m15", "candidates", "scout_cli_self_candidate.py")
+
+        p_good = subprocess.run(
+            [
+                lfd_bin,
+                "bench",
+                "accept",
+                "--spec",
+                self_spec,
+                "--candidate-id",
+                "scout-cli-self-good",
+                "--seed",
+                "42",
+                "--timeout",
+                "30",
+                "--candidate-cmd",
+                sys.executable,
+                self_cand,
+                "good",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(p_good.returncode, 0, f"self-accept good failed: {p_good.stdout} {p_good.stderr}")
+        self.assertEqual(json.loads(p_good.stdout)["artifacts"][0]["verdict_status"], "pass")
+
+        p_fake = subprocess.run(
+            [
+                lfd_bin,
+                "bench",
+                "accept",
+                "--spec",
+                self_spec,
+                "--candidate-id",
+                "scout-cli-self-fake",
+                "--seed",
+                "42",
+                "--candidate-cmd",
+                sys.executable,
+                self_cand,
+                "fake",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(p_fake.returncode, 1)
+        self.assertEqual(json.loads(p_fake.stdout)["artifacts"][0]["verdict_status"], "fail")
 
 
 if __name__ == "__main__":

@@ -22,7 +22,10 @@ from scout_bench.custodian import (  # noqa: E402
     partition_source_families,
 )
 from scout_bench.errors import BenchError  # noqa: E402
-from scout_bench.protected_runner import qualify_and_run_protected_surrogate  # noqa: E402
+from scout_bench.protected_runner import (  # noqa: E402
+    evaluate_protected_qualification_decision,
+    qualify_and_run_protected_surrogate,
+)
 
 
 def _make_req_payload(
@@ -324,6 +327,56 @@ class TestM15ProtectedIsolationContract(unittest.TestCase):
         self.assertEqual(res["exposures_spent"], 0)
         self.assertEqual(res["candidate_invocations"], 0)
         self.assertTrue(res["cleanup_verified"])
+
+    def test_f06_protected_qualification_decision_enforces_exec_obs_and_cleanup(self) -> None:
+        """F06 regression: qualification requires agreement across exec_obs UID/GID/egress/jail-visibility AND cleanup_verified."""
+        base_obs = {
+            "euid": 1050,
+            "egid": 1050,
+            "egress_denied": True,
+            "private_hub_visible_in_jail": False,
+        }
+        good = evaluate_protected_qualification_decision(
+            evaluator_uid=1000,
+            expected_candidate_uid=1050,
+            expected_candidate_gid=1050,
+            denial_before_exposure_verified=True,
+            positive_output_passed=True,
+            exec_returncode=0,
+            exec_obs=base_obs,
+            receipt_clean=True,
+            cleanup_verified=True,
+        )
+        self.assertTrue(good["qualified"])
+        self.assertEqual(good["status"], "qualified_pass")
+        self.assertEqual(good["execution_failures"], [])
+
+        # Contradictory execution observations or failed cleanup MUST disqualify!
+        cases = [
+            ("same_uid", {"exec_obs": dict(base_obs, euid=1000)}, "execution_uid_mismatch"),
+            ("wrong_gid", {"exec_obs": dict(base_obs, egid=1000)}, "execution_gid_mismatch"),
+            ("egress_not_denied", {"exec_obs": dict(base_obs, egress_denied=False)}, "execution_egress_denial_not_observed"),
+            ("private_hub_visible", {"exec_obs": dict(base_obs, private_hub_visible_in_jail=True)}, "execution_private_hub_exposed_in_jail"),
+            ("cleanup_failed", {"cleanup_verified": False}, "owned_workspace_cleanup_failed"),
+            ("missing_exec_obs", {"exec_obs": {}}, "execution_uid_mismatch"),
+        ]
+        for label, overrides, expected_failure in cases:
+            kwargs = {
+                "evaluator_uid": 1000,
+                "expected_candidate_uid": 1050,
+                "expected_candidate_gid": 1050,
+                "denial_before_exposure_verified": True,
+                "positive_output_passed": True,
+                "exec_returncode": 0,
+                "exec_obs": base_obs,
+                "receipt_clean": True,
+                "cleanup_verified": True,
+            }
+            kwargs.update(overrides)
+            dec = evaluate_protected_qualification_decision(**kwargs)
+            self.assertFalse(dec["qualified"], label)
+            self.assertEqual(dec["status"], "failed", label)
+            self.assertTrue(any(expected_failure in b for b in dec["execution_failures"]), (label, dec["execution_failures"]))
 
 
 if __name__ == "__main__":

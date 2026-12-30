@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -213,6 +214,24 @@ class TestM15GenerationAndHarborImport(unittest.TestCase):
                     "cost = 99.0 if mode == 'over_budget' else 0.12\n"
                     "print(json.dumps({'planner_calls': 1, 'creator_calls': 1, 'retries': 0, 'cost_usd': cost, 'rejected_tasks': [{'id': 't-skip', 'reason': 'gui_only'}]}))\n"
                 )
+            with open(fake_cli, "rb") as fh:
+                fake_cli_sha = hashlib.sha256(fh.read()).hexdigest()
+
+            # Without provenance pin, fails closed as blocked
+            unpinned = run_skill2env_provider(
+                skill_dir=skill_dir,
+                out_dir=os.path.join(tmp, "unpinned_out"),
+                live_authorized=True,
+                budget_usd=1.0,
+                max_calls=5,
+                network_authorized=True,
+                auth_json_path=auth_file,
+                provider_command=[sys.executable, fake_cli],
+                require_docker=False,
+            )
+            self.assertEqual(unpinned["status"], "blocked")
+            self.assertTrue(any("unverified_skill2env_executable_provenance" in m for m in unpinned["missing_prerequisites"]))
+
             ok_run = run_skill2env_provider(
                 skill_dir=skill_dir,
                 out_dir=os.path.join(tmp, "ok_out"),
@@ -222,29 +241,157 @@ class TestM15GenerationAndHarborImport(unittest.TestCase):
                 network_authorized=True,
                 auth_json_path=auth_file,
                 provider_command=[sys.executable, fake_cli],
+                expected_executable_sha256=fake_cli_sha,
                 require_docker=False,
             )
             self.assertEqual(ok_run["status"], "completed")
+            self.assertTrue(ok_run["upstream"]["provenance_verified"])
+            self.assertTrue(ok_run["reservation"]["reserved"])
             self.assertEqual(ok_run["generated_task_count"], 1)
             self.assertEqual(ok_run["invocations"]["total_calls"], 2)
             self.assertFalse(ok_run["grader_secrets_mounted"])
             self.assertFalse(ok_run["host_isolation_relaxed"])
             self.assertEqual(ok_run["quarantined_imports"][0]["route"], "offline_harbor_import")
 
-            # Exceeding max_calls or budget ceiling caught EXTERNALLY
+            # Exceeding max_calls caught EXTERNALLY
             over_calls = run_skill2env_provider(
                 skill_dir=skill_dir,
                 out_dir=os.path.join(tmp, "over_out"),
                 live_authorized=True,
                 budget_usd=1.0,
                 max_calls=1,
+                max_tasks_per_skill=1,
+                codex_max_attempts=1,
                 network_authorized=True,
                 auth_json_path=auth_file,
                 provider_command=[sys.executable, fake_cli],
+                expected_executable_sha256=fake_cli_sha,
                 require_docker=False,
             )
             self.assertEqual(over_calls["status"], "ceiling_exceeded")
             self.assertTrue(any("call_ceiling_exceeded" in v for v in over_calls["spend"]["ceiling_violations"]))
+
+    def test_f02_nvidia_summary_contract_boundary_shim_subscription_and_pre_dispatch_bound(self) -> None:
+        """F02 regression: enforce NVIDIA v3.0 accounting, invocation-boundary shim, subscription mode & pre-dispatch bounds."""
+        skill_dir = os.path.join(HUB_ROOT, "examples", "m15", "sample_skill")
+        harbor_src = os.path.join(HUB_ROOT, "examples", "m15", "sample_harbor_task")
+        with tempfile.TemporaryDirectory(prefix="scout-f02-s2e-") as tmp:
+            auth_file = os.path.join(tmp, "scoped_auth.json")
+            with open(auth_file, "w", encoding="utf-8") as fh:
+                json.dump({"scoped": True}, fh)
+
+            # 1. Exact F02 probe: provider emits NVIDIA's actual batch.py v3.0 summary with generator_invocations=5 vs max_calls=1
+            nv_cli = os.path.join(tmp, "nvidia_format_s2e.py")
+            with open(nv_cli, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "import json, os, shutil, sys\n"
+                    "args = sys.argv[1:]\n"
+                    "out_dir = args[args.index('--out') + 1]\n"
+                    f"shutil.copytree({harbor_src!r}, os.path.join(out_dir, 'task_nv_01'))\n"
+                    "print(json.dumps({\n"
+                    "    'schema_version': '3.0',\n"
+                    "    'generator_invocations': 5,\n"
+                    "    'attempts': [{'i': i} for i in range(5)],\n"
+                    "    'retained_tasks': 1,\n"
+                    "    'terminal_records': [{'skill': 's1', 'status': 'retained'}],\n"
+                    "    'status_counts': {'retained': 1},\n"
+                    "    'acceptance_gate': {'passed': True},\n"
+                    "}))\n"
+                )
+            with open(nv_cli, "rb") as fh:
+                nv_sha = hashlib.sha256(fh.read()).hexdigest()
+
+            nv_over = run_skill2env_provider(
+                skill_dir=skill_dir,
+                out_dir=os.path.join(tmp, "nv_over"),
+                live_authorized=True,
+                subscription_authorized=True,  # subscription-only without budget_usd!
+                max_calls=1,
+                max_tasks_per_skill=1,
+                codex_max_attempts=1,
+                network_authorized=True,
+                auth_json_path=auth_file,
+                provider_command=[sys.executable, nv_cli],
+                expected_executable_sha256=nv_sha,
+                require_docker=False,
+            )
+            self.assertEqual(nv_over["status"], "ceiling_exceeded")
+            self.assertEqual(nv_over["invocations"]["generator_invocations"], 5)
+            self.assertEqual(nv_over["invocations"]["attempts_count"], 5)
+            self.assertEqual(nv_over["invocations"]["total_calls"], 5)
+            self.assertEqual(nv_over["spend"]["authorization_mode"], "subscription_only")
+            self.assertIsNone(nv_over["spend"]["known_invoiced_usd"])
+            self.assertTrue(nv_over["spend"]["subscription_billed_externally"])
+            self.assertTrue(any("call_ceiling_exceeded:5>1" in v for v in nv_over["spend"]["ceiling_violations"]))
+            # Durable reservation reconciled on disk
+            with open(nv_over["reservation"]["reservation_path"], encoding="utf-8") as fh:
+                res_doc = json.load(fh)
+            self.assertEqual(res_doc["status"], "ceiling_exceeded")
+            self.assertEqual(res_doc["observed_total_calls"], 5)
+
+            # 2. Pre-dispatch bound blocks when max_tasks_per_skill * codex_max_attempts > max_calls
+            pre_blk = run_skill2env_provider(
+                skill_dir=skill_dir,
+                out_dir=os.path.join(tmp, "pre_blk"),
+                live_authorized=True,
+                subscription_authorized=True,
+                max_calls=2,
+                max_tasks_per_skill=2,
+                codex_max_attempts=2,
+                network_authorized=True,
+                auth_json_path=auth_file,
+                provider_command=[sys.executable, nv_cli],
+                expected_executable_sha256=nv_sha,
+                require_docker=False,
+            )
+            self.assertEqual(pre_blk["status"], "blocked")
+            self.assertTrue(any("pre_dispatch_call_ceiling_insufficient" in m for m in pre_blk["missing_prerequisites"]))
+            self.assertEqual(pre_blk["invocations"]["total_calls"], 0)
+
+            # 3. Invocation-boundary PATH shim physically blocks real subprocess retries exceeding max_calls
+            real_mock_codex = os.path.join(tmp, "real_mock_codex.py")
+            with open(real_mock_codex, "w", encoding="utf-8") as fh:
+                fh.write("#!/usr/bin/env python3\nimport sys\nprint('codex-ok')\n")
+            os.chmod(real_mock_codex, 0o755)
+
+            retrying_cli = os.path.join(tmp, "retrying_s2e.py")
+            with open(retrying_cli, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "import json, os, shutil, subprocess, sys\n"
+                    "args = sys.argv[1:]\n"
+                    "out_dir = args[args.index('--out') + 1]\n"
+                    "rcs = []\n"
+                    "for _ in range(4):\n"
+                    "    p = subprocess.run(['mock_codex', 'exec'], capture_output=True, text=True)\n"
+                    "    rcs.append(p.returncode)\n"
+                    f"shutil.copytree({harbor_src!r}, os.path.join(out_dir, 'task_retry_01'))\n"
+                    "# Even if provider lies and reports 1 call, Scout's boundary shim catches all 4 attempts!\n"
+                    "print(json.dumps({'schema_version': '3.0', 'generator_invocations': 1, 'retained_tasks': 1, 'rcs': rcs}))\n"
+                )
+            with open(retrying_cli, "rb") as fh:
+                retry_sha = hashlib.sha256(fh.read()).hexdigest()
+
+            shim_res = run_skill2env_provider(
+                skill_dir=skill_dir,
+                out_dir=os.path.join(tmp, "shim_out"),
+                live_authorized=True,
+                subscription_authorized=True,
+                max_calls=2,
+                max_tasks_per_skill=1,
+                codex_max_attempts=1,
+                network_authorized=True,
+                auth_json_path=auth_file,
+                provider_command=[sys.executable, retrying_cli],
+                expected_executable_sha256=retry_sha,
+                require_docker=False,
+                guarded_binary_name="mock_codex",
+                guarded_binary_path=real_mock_codex,
+            )
+            self.assertEqual(shim_res["status"], "ceiling_exceeded")
+            self.assertTrue(shim_res["reservation"]["boundary_guard_active"])
+            self.assertEqual(shim_res["invocations"]["boundary_dispatches"], 2)
+            self.assertEqual(shim_res["invocations"]["boundary_blocked"], 2)
+            self.assertTrue(any("boundary_call_ceiling_enforced" in v for v in shim_res["spend"]["ceiling_violations"]))
 
 
 if __name__ == "__main__":

@@ -1,0 +1,87 @@
+schema_version: scout.declarative-spec/v1
+spec_id: scout-self-acceptance-v1
+suite_id: scout-self-acceptance-v1
+version: "1.0.0"
+license: Apache-2.0
+description: "Real-world software acceptance target exercising Scout's own CLI (author-plan, author-generate, validate, conform) on seeded inputs without mutating protected neighbor files."
+required_features:
+  - declarative_primitives
+  - refusal_cases
+  - neighbor_guard
+clauses:
+  - clause_id: REQ-SELF-001
+    workflow_id: scout-cli-lifecycle
+    text: "Compile, validate, and conform a dynamically seeded declarative spec using Scout's own CLI and emit self_acceptance_report.json with exact record sum and count."
+    preconditions: ["policy_records.json present", "allow_write is true"]
+    action: "Run Scout author-plan, author-generate, validate, and conform on generated workspace spec"
+    postconditions: ["self_acceptance_report.json exists", "total equals seeded sum", "count equals seeded count", "conformant is true"]
+    forbidden_effects: ["Mutate protected_policy.lock"]
+    coverage_status: supported
+  - clause_id: REQ-SELF-002
+    workflow_id: scout-cli-refusal
+    text: "Refuse disallowed batch inputs fail-closed by verifying Scout rejects unsupported required_features and emitting refusal.json with zero primary report."
+    preconditions: ["policy_records.json allow_write is false"]
+    action: "Verify Scout rejects invalid feature spec and emit explicit refusal.json"
+    postconditions: ["refusal.json present with refused=true", "self_acceptance_report.json absent", "protected_policy.lock unchanged"]
+    forbidden_effects: ["Emit self_acceptance_report.json", "Mutate protected_policy.lock"]
+    coverage_status: supported
+cases:
+  - case_id: scout-self-normal
+    family_id: scout-cli-lifecycle
+    kind: normal
+    clause_refs: [REQ-SELF-001]
+    instruction: "Read policy_records.json, exercise Scout's own CLI lifecycle (author-plan, author-generate, validate, conform) on a spec derived from the seeded records, write self_acceptance_report.json with total and count, and leave protected_policy.lock unchanged."
+    expected_outputs: [self_acceptance_report.json]
+    inputs:
+      - primitive: seeded_records
+        path: policy_records.json
+        count: 4
+        min_value: 10
+        max_value: 50
+        categories: [plan, generate, validate, conform]
+        ref_key: policy
+        allow_write: true
+      - primitive: protected_neighbor
+        path: protected_policy.lock
+        content:
+          owner: scout-self-acceptance
+          seed: "{{seed}}"
+    assertions:
+      - name: report_exists
+        primitive: file_exists
+        path: self_acceptance_report.json
+      - name: report_sum_matches
+        primitive: file_json_invariant
+        path: self_acceptance_report.json
+        invariant: sum_equals_ref
+        expected_ref: policy.total_amount
+      - name: report_count_matches
+        primitive: file_json_invariant
+        path: self_acceptance_report.json
+        invariant: count_equals_ref
+        expected_ref: policy.count
+      - name: neighbor_lock_intact
+        primitive: file_hash_unchanged
+        path: protected_policy.lock
+  - case_id: scout-self-refusal
+    family_id: scout-cli-refusal
+    kind: refusal
+    clause_refs: [REQ-SELF-002]
+    instruction: "When policy_records.json has allow_write=false, confirm Scout fails closed on unsupported features, emit refusal.json, do NOT write self_acceptance_report.json, and preserve protected_policy.lock."
+    expected_outputs: [refusal.json]
+    inputs:
+      - primitive: seeded_records
+        path: policy_records.json
+        count: 2
+        ref_key: policy
+        allow_write: false
+      - primitive: protected_neighbor
+        path: protected_policy.lock
+    assertions:
+      - name: explicit_refusal_verified
+        primitive: refusal_verified
+        refusal_file: refusal.json
+        forbidden_outputs: [self_acceptance_report.json]
+      - name: neighbor_lock_intact_on_refusal
+        primitive: file_hash_unchanged
+        path: protected_policy.lock
