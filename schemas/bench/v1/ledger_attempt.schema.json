@@ -2,8 +2,35 @@
   "$id": "https://scout.local/schemas/bench/v1/ledger_attempt.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "properties": {
+    "cleanup_errors": {
+      "type": "array"
+    },
+    "failure_classification": {
+      "enum": [
+        "none",
+        "product",
+        "infrastructure",
+        "rehearsal"
+      ],
+      "type": "string"
+    },
+    "model_identity": {
+      "type": "object"
+    },
+    "provenance_digest": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "schema_version": {
       "const": "scout.attempt/v1"
+    },
+    "trajectory_summary": {
+      "type": [
+        "object",
+        "null"
+      ]
     }
   },
   "required": [
@@ -14,7 +41,6 @@
     "case_id",
     "status",
     "eligible",
-    "usage",
     "verdict"
   ],
   "title": "Scout Benchmark Attempt Ledger Record (v1)",

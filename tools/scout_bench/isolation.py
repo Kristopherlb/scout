@@ -31,6 +31,17 @@ from .errors import BenchError
 
 NO_INDEX_MARKERS = (".scout-no-index", ".harmony-no-index")
 SENTINEL_RE = re.compile(r"(?:SCOUT-SENTINEL-[A-Za-z0-9._-]+|LFD-CANARY-[0-9a-fA-F]{16})")
+PERSISTENCE_REDACT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("jwt_token", re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")),
+    ("api_key", re.compile(r"\bsk-(?:proj-|svcacct-|live-|test-)?[A-Za-z0-9_-]{16,}\b")),
+    ("github_token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b")),
+    ("aws_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("private_key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----")),
+    ("bearer_header", re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)\S+")),
+    ("cookie_header", re.compile(r"(?i)((?:set-)?cookie\s*[:=]\s*)[^\r\n]+")),
+    ("oauth_json_secret", re.compile(r'(?i)("(?:access_token|refresh_token|id_token|client_secret|api_key|password)"\s*:\s*")([^"]+)(")')),
+    ("sentinel", SENTINEL_RE),
+)
 SECRET_ENV_PATTERNS = (
     re.compile(r"(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY|AUTH|COOKIE|CREDENTIAL)", re.IGNORECASE),
     re.compile(r"^(?:AWS_|GITHUB_|GH_|OPENAI_|ANTHROPIC_|GEMINI_|GOOGLE_API|AZURE_|GCP_)", re.IGNORECASE),
@@ -646,3 +657,53 @@ def export_telemetry(
         },
         "training_export_allowed": False,
     }
+
+
+def sanitize_text_for_persistence(
+    text: str,
+    *,
+    planted_markers: Sequence[str] = (),
+    strip_jsonl_reasoning: bool = False,
+) -> tuple[str, dict[str, int]]:
+    """Redact credentials, auth headers, private keys, sentinels, and hidden reasoning before writing."""
+    import json as _json
+
+    redactions: dict[str, int] = {}
+    out_lines: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line
+        if strip_jsonl_reasoning and line.lstrip().startswith("{"):
+            try:
+                obj = _json.loads(line)
+                if isinstance(obj, dict):
+                    item = obj.get("item")
+                    if (
+                        obj.get("type") in ("item.started", "item.completed", "reasoning")
+                        and (obj.get("type") == "reasoning" or (isinstance(item, dict) and item.get("type") == "reasoning"))
+                    ):
+                        redactions["reasoning_items_stripped"] = redactions.get("reasoning_items_stripped", 0) + 1
+                        continue
+            except ValueError:
+                pass
+
+        for rule_name, pat in PERSISTENCE_REDACT_PATTERNS:
+            if rule_name in ("bearer_header", "cookie_header"):
+                new_line, count = pat.subn(r"\1[REDACTED]", line)
+            elif rule_name == "oauth_json_secret":
+                new_line, count = pat.subn(r"\1[REDACTED]\3", line)
+            else:
+                new_line, count = pat.subn(f"[REDACTED:{rule_name}]", line)
+            if count:
+                redactions[rule_name] = redactions.get(rule_name, 0) + count
+                line = new_line
+
+        for marker in planted_markers:
+            if marker and marker in line:
+                count = line.count(marker)
+                line = line.replace(marker, "[REDACTED:planted_marker]")
+                redactions["planted_marker"] = redactions.get("planted_marker", 0) + count
+
+        out_lines.append(line)
+
+    result = "\n".join(out_lines) + ("\n" if text.endswith("\n") and out_lines else "")
+    return result, redactions

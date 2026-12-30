@@ -24,18 +24,34 @@ from .accounting import (
     summarize_study_accounting,
 )
 from .errors import BenchError
-from .executors import resolve_command_tokens, run_attempt_executor
+from .executors import (
+    check_model_verification_support,
+    get_adapter_capabilities,
+    reconcile_abrupt_termination,
+    resolve_command_tokens,
+    run_attempt_executor,
+)
 from .isolation import (
     export_telemetry,
     mark_private_directory,
     preflight_trust_check,
     screen_sources,
 )
+from .provenance import (
+    build_arm_provenance,
+    detect_uncontrolled_differences,
+    extract_model_declaration,
+)
 from .providers import LocalProvider, canonical_sha256, get_provider
 from .schemas import (
     validate_env_request,
     validate_experiment_config,
     validate_suite_manifest,
+)
+from .trajectory import (
+    compute_workspace_input_bytes,
+    derive_offline_replay,
+    write_trajectory_jsonl,
 )
 from .yaml_loader import load_data_file
 
@@ -295,8 +311,8 @@ def _resolve_frozen_case_paths(frozen: dict[str, Any], gen_dir: str) -> dict[str
     cases_out: list[dict[str, Any]] = []
     for c in frozen.get("cases") or ():
         c2 = dict(c)
-        part_sub = c2.get("participant_subdir") or os.path.basename(c2.get("participant_dir", c2["case_id"]))
-        priv_sub = c2.get("private_subdir") or os.path.basename(c2.get("private_dir", c2["case_id"]))
+        part_sub = c2.get("participant_subdir") or os.path.basename(str(c2.get("participant_dir") or c2["case_id"]))
+        priv_sub = c2.get("private_subdir") or os.path.basename(str(c2.get("private_dir") or c2["case_id"]))
         c2["participant_subdir"] = part_sub
         c2["private_subdir"] = priv_sub
         c2["participant_dir"] = os.path.join(part_root, part_sub)
@@ -727,6 +743,69 @@ def _collect_executor_script_hashes(exp: dict[str, Any], suite_real: str) -> dic
     return script_hashes
 
 
+def _build_all_arm_provenances(
+    *,
+    exp: dict[str, Any],
+    suite_real: str,
+    manifest: dict[str, Any],
+    suite_digest: str,
+    experiment_digest: str,
+) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    for arm in exp.get("arms") or ():
+        out[arm["name"]] = build_arm_provenance(
+            arm_config=arm,
+            exp=exp,
+            suite_real=suite_real,
+            suite_manifest=manifest,
+            suite_digest=suite_digest,
+            experiment_digest=experiment_digest,
+            adapter_capabilities=get_adapter_capabilities(arm),
+        )
+    return out
+
+
+def _save_arm_provenance(run_dir: str, arm_name: str, prov: dict[str, Any]) -> str:
+    pdir = os.path.join(run_dir, "provenance", "arms")
+    os.makedirs(pdir, mode=0o700, exist_ok=True)
+    path = os.path.join(pdir, f"{arm_name}.json")
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as stream:
+        json.dump(prov, stream, indent=2, sort_keys=True)
+        stream.write("\n")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+    return path
+
+
+def _merge_dynamic_provenance(
+    run_dir: str,
+    run_state: dict[str, Any],
+    arm_name: str,
+    *,
+    discovered_cache: dict[str, Any] | None,
+    tools_invoked: Sequence[str],
+) -> None:
+    """Record dynamic runtime observations cleanly without altering canonical `semantic_digest`."""
+    prov_root = run_state.setdefault("provenance", {"arms": {}})
+    arms_map = prov_root.setdefault("arms", {})
+    prov = arms_map.get(arm_name)
+    if not isinstance(prov, dict):
+        return
+    inv = prov.setdefault("capabilities_inventory", {})
+    if isinstance(discovered_cache, dict) and discovered_cache.get("status") != "not_applicable":
+        inv["discovered_or_cached"] = dict(discovered_cache)
+    existing_tools = set(inv.get("actually_invoked") or ())
+    for t in tools_invoked:
+        if isinstance(t, str) and t:
+            existing_tools.add(t)
+    inv["actually_invoked"] = sorted(existing_tools)
+    _save_arm_provenance(run_dir, arm_name, prov)
+
+
 def build_immutable_pins(
     *,
     suite_real: str,
@@ -734,8 +813,9 @@ def build_immutable_pins(
     planned_schedule: Sequence[dict[str, Any]],
     frozen: dict[str, Any],
     gen_dir: str,
+    arm_provenance_digests: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Pin all suite, executor, schedule, participant, and private digests (hashes only)."""
+    """Pin all suite, executor, schedule, provenance, participant, and private digests (hashes only)."""
     resolved_frozen = _resolve_frozen_case_paths(frozen, gen_dir)
     part_hashes: dict[str, str] = {}
     priv_hashes: dict[str, str] = {}
@@ -752,6 +832,8 @@ def build_immutable_pins(
         "frozen_participant_digests": part_hashes,
         "frozen_private_digests": priv_hashes,
     }
+    if arm_provenance_digests is not None:
+        pins_body["arm_provenance_digests"] = dict(arm_provenance_digests)
     pins_body["pins_digest"] = canonical_sha256(pins_body)
     return pins_body
 
@@ -835,6 +917,28 @@ def verify_immutable_pins(
             raise BenchError("resume_input_drift", f"private.{cid}", f"frozen private reference missing for {cid}", "Start a new run.")
         if _tree_digest(c["private_dir"]) != expected_sha:
             raise BenchError("resume_input_drift", f"private.{cid}", f"frozen private expected answer modified for {cid}", "Start a new linked run instead of resuming mutated grading references.")
+
+
+    # 5. Verify canonical per-arm provenance semantic digests (catches wrapper/binary/config drift)
+    pinned_prov_digests = pins.get("arm_provenance_digests")
+    if isinstance(pinned_prov_digests, dict) and pinned_prov_digests:
+        _, manifest = load_suite(suite_real)
+        current_provs = _build_all_arm_provenances(
+            exp=run_state["experiment"],
+            suite_real=suite_real,
+            manifest=manifest,
+            suite_digest=str(run_state.get("suite_digest") or _tree_digest(suite_real)),
+            experiment_digest=str(pins["experiment_digest"]),
+        )
+        for aname, expected_sem in sorted(pinned_prov_digests.items()):
+            cur = current_provs.get(aname)
+            if not cur or cur.get("semantic_digest") != expected_sem:
+                raise BenchError(
+                    "resume_input_drift",
+                    f"provenance.{aname}",
+                    f"arm provenance semantic digest drifted for {aname!r} since run start",
+                    "Create a new linked run rather than resuming across modified harness, wrapper, or model settings.",
+                )
 
 
 # ---------------------------------------------------------------------------
@@ -941,11 +1045,19 @@ def _execute_plan_items(
     reservations_path = os.path.join(run_dir, "reservations.jsonl")
     ephemeral_root = os.path.join(run_dir, "ephemeral")
     telemetry_dir = os.path.join(run_dir, "telemetry")
+    trajectories_dir = os.path.join(run_dir, "trajectories")
     os.makedirs(ephemeral_root, mode=0o700, exist_ok=True)
     os.makedirs(telemetry_dir, mode=0o700, exist_ok=True)
+    os.makedirs(trajectories_dir, mode=0o700, exist_ok=True)
 
     clk = clock_fn or time.monotonic
     sleeper = sleep_fn or time.sleep
+
+    crash_recovery = reconcile_abrupt_termination(run_dir)
+    if crash_recovery.get("removed_credentials") or crash_recovery.get("cleanup_failures"):
+        receipts = list(run_state.get("crash_recovery_receipts") or ())
+        receipts.append(crash_recovery)
+        run_state["crash_recovery_receipts"] = receipts
 
     existing_rows = _read_jsonl(ledger_path)
     completed_slots: set[int] = set()
@@ -984,6 +1096,14 @@ def _execute_plan_items(
 
     unresolved_res = _reconcile_unfinished_reservations(reservations_path, budget_state)
     budget_warnings: list[str] = list(run_state.get("budget_warnings") or ())
+    if crash_recovery.get("removed_credentials"):
+        budget_warnings.append(
+            f"Recovered and removed {len(crash_recovery['removed_credentials'])} orphaned ephemeral credential file(s) from prior abrupt termination."
+        )
+    if crash_recovery.get("cleanup_failures"):
+        budget_warnings.append(
+            f"Failed to clean {len(crash_recovery['cleanup_failures'])} orphaned ephemeral credential file(s) from prior abrupt termination."
+        )
     if unresolved_res:
         budget_warnings.append(
             f"Reconciled {len(unresolved_res)} unfinished pre-dispatch reservation(s) from prior interruption."
@@ -1063,13 +1183,16 @@ def _execute_plan_items(
         reh_frozen: dict[str, Any] | None = None
         reh_dispatched = 0
 
+        arm_provs = (run_state.get("provenance") or {}).get("arms") or {}
         for arm in arms:
             arm_digest = _arm_config_digest(arm, run_state["suite_digest"], manifest["verifier"]["version"])
+            arm_prov_digest = (arm_provs.get(arm["name"]) or {}).get("semantic_digest")
             existing_rcpt = rehearsal_receipts.get(arm["name"])
             if (
                 isinstance(existing_rcpt, dict)
                 and existing_rcpt.get("passed") is True
                 and existing_rcpt.get("arm_config_digest") == arm_digest
+                and (arm_prov_digest is None or existing_rcpt.get("provenance_digest") == arm_prov_digest)
             ):
                 continue
 
@@ -1118,6 +1241,8 @@ def _execute_plan_items(
             if guard["remaining_wall_seconds"] is not None:
                 eff_timeout = min(eff_timeout, float(guard["remaining_wall_seconds"]))
 
+            reh_planted = _extract_private_sentinels(reh_case["private_dir"])
+            reh_payload_bytes = compute_workspace_input_bytes(ws)
             res_id = f"res-{att_id}"
             _append_jsonl(reservations_path, {
                 "event": "open",
@@ -1145,12 +1270,18 @@ def _execute_plan_items(
                     command_override=arm.get("rehearsal_command"),
                     clock_fn=clk,
                     _test_exec_duration_hook=_test_exec_duration_hook,
+                    run_id=run_state["run_id"],
+                    logical_attempt_id=att_id,
+                    pair_id=f"rehearsal-{reh_case['case_id']}",
+                    is_rehearsal=True,
+                    planted_markers=reh_planted,
                 )
             except BenchError as exc:
                 _append_jsonl(reservations_path, {"event": "close", "reservation_id": res_id, "status": "error", "timestamp": _utc_now()})
                 rehearsal_receipts[arm["name"]] = {
                     "passed": False,
                     "arm_config_digest": arm_digest,
+                    "provenance_digest": arm_prov_digest,
                     "case_id": reh_case["case_id"],
                     "reason": str(exc),
                     "timestamp": _utc_now(),
@@ -1171,6 +1302,18 @@ def _execute_plan_items(
             _append_jsonl(reservations_path, {"event": "close", "reservation_id": res_id, "status": ex_res["status"], "timestamp": _utc_now()})
             reh_dispatched += 1
 
+            write_trajectory_jsonl(
+                os.path.join(trajectories_dir, f"{att_id}.jsonl"),
+                ex_res.get("trajectory_events") or (),
+            )
+            _merge_dynamic_provenance(
+                run_dir,
+                run_state,
+                arm["name"],
+                discovered_cache=ex_res.get("discovered_cache_inventory"),
+                tools_invoked=(ex_res.get("trajectory_summary") or {}).get("tools_invoked") or (),
+            )
+
             for ev in ex_res["events"]:
                 ev["category"] = "rehearsal"
 
@@ -1180,14 +1323,14 @@ def _execute_plan_items(
                 case_entry=reh_case,
                 workspace_dir=ws,
                 exec_result=ex_res,
-                planted_markers=_extract_private_sentinels(reh_case["private_dir"]),
+                planted_markers=reh_planted,
             )
             reh_events = list(ex_res["events"])
             if ver.get("grader_cost_usd", 0.0) > 0.0:
                 reh_events.append({
-                    "event_id": f"{att_id}-grader",
-                    "request_id": att_id,
-                    "span_id": f"{att_id}-grader-span",
+                    "event_id": f"{run_state['run_id']}:{att_id}:grader",
+                    "request_id": f"{run_state['run_id']}:{att_id}",
+                    "span_id": f"{run_state['run_id']}:{att_id}:grader-span",
                     "category": "rehearsal",
                     "phase": "grader",
                     "start_ms": ex_res["elapsed_ms"],
@@ -1203,13 +1346,25 @@ def _execute_plan_items(
             metering_ok = (ex_res["telemetry_fault"] is None) and (
                 not metering_required or rec["tokens"]["status"] != "unavailable"
             )
-            exec_ok = ex_res["status"] == "completed" and ex_res["returncode"] == 0
+            exec_ok = (
+                ex_res["status"] == "completed"
+                and ex_res["returncode"] == 0
+                and not ex_res.get("cleanup_errors")
+                and not ex_res.get("infra_failure_reason")
+            )
             verifier_ok = bool(ver["passed"])
+            mi = ex_res.get("model_identity") or {}
+            model_id_ok = (
+                bool(mi.get("verified_match"))
+                if mi.get("policy") == "verified_model"
+                else True
+            )
             reh_checks = {
                 "executor_completed_zero": exec_ok,
                 "telemetry_healthy": ex_res["telemetry_fault"] is None,
                 "mandatory_metering_present": metering_ok,
                 "verifier_passed": verifier_ok,
+                "model_identity_verified": model_id_ok,
             }
             reh_passed = all(reh_checks.values())
 
@@ -1226,6 +1381,15 @@ def _execute_plan_items(
                 "is_rehearsal": True,
                 "eligible": False,
                 "invalidation_reason": "rehearsal" if reh_passed else "rehearsal_failed",
+                "failure_classification": "rehearsal",
+                "infra_failure_reason": ex_res.get("infra_failure_reason"),
+                "cleanup_errors": ex_res.get("cleanup_errors") or [],
+                "provenance_digest": arm_prov_digest,
+                "model_identity": mi,
+                "trajectory_summary": ex_res.get("trajectory_summary"),
+                "task_payload_bytes": reh_payload_bytes,
+                "redaction_counts": ex_res.get("redaction_counts") or {},
+                "discovered_cache_inventory": ex_res.get("discovered_cache_inventory"),
                 "status": ex_res["status"],
                 "elapsed_ms": round(ex_res["elapsed_ms"] + ver.get("grader_time_ms", 0.0), 3),
                 "retry_count": 0,
@@ -1242,8 +1406,10 @@ def _execute_plan_items(
             rehearsal_receipts[arm["name"]] = {
                 "passed": reh_passed,
                 "arm_config_digest": arm_digest,
+                "provenance_digest": arm_prov_digest,
                 "case_id": reh_case["case_id"],
                 "checks": reh_checks,
+                "model_identity": mi,
                 "telemetry_fault": ex_res["telemetry_fault"],
                 "executor_status": ex_res["status"],
                 "returncode": ex_res["returncode"],
@@ -1373,12 +1539,17 @@ def _execute_plan_items(
             max_retries = int(arm.get("max_retries", 0))
             backoff_s = float(arm.get("retry_backoff_seconds", 0.0))
             all_attempt_events: list[dict[str, Any]] = []
+            all_trajectory_events: list[dict[str, Any]] = []
             tries_records: list[dict[str, Any]] = []
             final_exec: dict[str, Any] | None = None
             final_ver: dict[str, Any] | None = None
             retries_used = 0
             att_id = f"att-{arm['name']}-{case['case_id']}-r{rep}"
             cache_profile = str(arm.get("cache_profile") or "fresh")
+            case_planted = _extract_private_sentinels(case["private_dir"])
+            task_payload_bytes: int | None = None
+            all_cleanup_errors: list[dict[str, Any]] = []
+            all_redaction_counts: dict[str, int] = {}
 
             total_elapsed_ms = 0.0
             total_active_ms = 0.0
@@ -1453,6 +1624,9 @@ def _execute_plan_items(
                 else:
                     eff_timeout = configured_timeout
 
+                if task_payload_bytes is None:
+                    task_payload_bytes = compute_workspace_input_bytes(ws)
+
                 res_id = f"res-{sub_id}"
                 _append_jsonl(reservations_path, {
                     "event": "open",
@@ -1482,6 +1656,13 @@ def _execute_plan_items(
                     telemetry_dir=telemetry_dir,
                     clock_fn=clk,
                     _test_exec_duration_hook=_test_exec_duration_hook,
+                    run_id=run_state["run_id"],
+                    logical_attempt_id=att_id,
+                    pair_id=slot["pair_id"],
+                    slot_index=slot_index,
+                    is_rehearsal=False,
+                    retry_idx=try_idx,
+                    planted_markers=case_planted,
                 )
                 _append_jsonl(reservations_path, {
                     "event": "close",
@@ -1490,14 +1671,36 @@ def _execute_plan_items(
                     "timestamp": _utc_now(),
                 })
 
-                # Shift span start/end timestamps onto the attempt-wide monotonic timeline
+                all_trajectory_events.extend(ex_res.get("trajectory_events") or ())
+                all_cleanup_errors.extend(ex_res.get("cleanup_errors") or ())
+                for rk, rv in (ex_res.get("redaction_counts") or {}).items():
+                    all_redaction_counts[rk] = all_redaction_counts.get(rk, 0) + int(rv)
+                _merge_dynamic_provenance(
+                    run_dir,
+                    run_state,
+                    arm["name"],
+                    discovered_cache=ex_res.get("discovered_cache_inventory"),
+                    tools_invoked=(ex_res.get("trajectory_summary") or {}).get("tools_invoked") or (),
+                )
+
+                # Shift span start/end timestamps onto the attempt-wide monotonic timeline,
+                # strictly preserving `None` for unmeasured multi-turn events!
                 try_events: list[dict[str, Any]] = []
                 for ev in ex_res["events"]:
                     ev_copy = dict(ev)
-                    s_ms = float(ev_copy.get("start_ms", 0.0))
-                    e_ms = float(ev_copy.get("end_ms", ex_res["elapsed_ms"]))
-                    ev_copy["start_ms"] = round(try_offset_start + s_ms, 3)
-                    ev_copy["end_ms"] = round(try_offset_start + e_ms, 3)
+                    s_raw = ev_copy.get("start_ms")
+                    e_raw = ev_copy.get("end_ms")
+                    if (
+                        isinstance(s_raw, (int, float))
+                        and not isinstance(s_raw, bool)
+                        and isinstance(e_raw, (int, float))
+                        and not isinstance(e_raw, bool)
+                    ):
+                        ev_copy["start_ms"] = round(try_offset_start + float(s_raw), 3)
+                        ev_copy["end_ms"] = round(try_offset_start + float(e_raw), 3)
+                    else:
+                        ev_copy["start_ms"] = None
+                        ev_copy["end_ms"] = None
                     try_events.append(ev_copy)
 
                 ver = verify_attempt(
@@ -1506,7 +1709,7 @@ def _execute_plan_items(
                     case_entry=case,
                     workspace_dir=ws,
                     exec_result=ex_res,
-                    planted_markers=_extract_private_sentinels(case["private_dir"]),
+                    planted_markers=case_planted,
                 )
 
                 try_exec_ms = float(ex_res["elapsed_ms"])
@@ -1516,9 +1719,9 @@ def _execute_plan_items(
                 # F03: Record grader charge for EVERY graded retry (not just the last one!)
                 if try_grader_cost > 0.0 or try_grader_ms > 0.0:
                     try_events.append({
-                        "event_id": f"{sub_id}-grader",
-                        "request_id": att_id,
-                        "span_id": f"{sub_id}-grader-span",
+                        "event_id": f"{run_state['run_id']}:{sub_id}:grader",
+                        "request_id": f"{run_state['run_id']}:{att_id}",
+                        "span_id": f"{run_state['run_id']}:{sub_id}:grader-span",
                         "category": "grading",
                         "phase": "grader",
                         "start_ms": round(try_offset_start + try_exec_ms, 3),
@@ -1564,8 +1767,40 @@ def _execute_plan_items(
             if final_exec is None or final_ver is None:
                 break
 
+            write_trajectory_jsonl(
+                os.path.join(trajectories_dir, f"{att_id}.jsonl"),
+                all_trajectory_events,
+            )
+
             rec = reconcile_event_tree(all_attempt_events, pricing_snapshot=pricing_snapshot)
-            infra_invalid = final_ver["outcome_status"] == "infra_invalid" or final_exec["status"] == "infra_error"
+            final_mi = final_exec.get("model_identity") or {}
+            infra_reasons: list[str] = []
+            if final_ver["outcome_status"] == "infra_invalid":
+                infra_reasons.append(str(final_ver.get("reason") or "verifier_infra_invalid"))
+            if final_exec["status"] == "infra_error":
+                infra_reasons.append(str(final_exec.get("infra_failure_reason") or "executor_infra_error"))
+            elif final_exec.get("infra_failure_reason"):
+                infra_reasons.append(str(final_exec["infra_failure_reason"]))
+            if all_cleanup_errors and "credential_cleanup_failed" not in infra_reasons:
+                infra_reasons.append("credential_cleanup_failed")
+            if final_mi.get("policy") == "verified_model" and not final_mi.get("verified_match"):
+                mm_detail = "; ".join(final_mi.get("mismatches") or ()) or "observed model identity unconfirmed"
+                infra_reasons.append(f"model_identity_mismatch: {mm_detail}")
+
+            infra_invalid = bool(infra_reasons)
+            invalidation_reason = "; ".join(infra_reasons) if infra_invalid else None
+            if infra_invalid:
+                if final_ver.get("outcome_status") != "infra_invalid":
+                    final_ver = dict(final_ver)
+                    final_ver["original_outcome_status"] = final_ver.get("outcome_status")
+                    final_ver["outcome_status"] = "infra_invalid"
+                    final_ver["passed"] = False
+                    final_ver["reason"] = invalidation_reason
+                failure_classification = "infrastructure"
+            else:
+                failure_classification = "none" if bool(final_ver.get("passed")) else "product"
+
+            arm_prov_digest = ((run_state.get("provenance") or {}).get("arms") or {}).get(arm["name"], {}).get("semantic_digest")
             row = {
                 "schema_version": ATTEMPT_SCHEMA_VERSION,
                 "run_id": run_state["run_id"],
@@ -1582,7 +1817,16 @@ def _execute_plan_items(
                 "repeat_idx": rep,
                 "is_rehearsal": False,
                 "eligible": not infra_invalid,
-                "invalidation_reason": final_ver.get("reason") if infra_invalid else None,
+                "invalidation_reason": invalidation_reason,
+                "failure_classification": failure_classification,
+                "infra_failure_reason": final_exec.get("infra_failure_reason"),
+                "cleanup_errors": all_cleanup_errors,
+                "provenance_digest": arm_prov_digest,
+                "model_identity": final_mi,
+                "trajectory_summary": final_exec.get("trajectory_summary"),
+                "task_payload_bytes": task_payload_bytes,
+                "redaction_counts": all_redaction_counts,
+                "discovered_cache_inventory": final_exec.get("discovered_cache_inventory"),
                 "status": final_exec["status"],
                 "elapsed_ms": total_elapsed_ms,
                 "summed_effort_ms": rec["latency"]["accumulated_ms"],
@@ -1672,6 +1916,10 @@ def run_experiment(
     suite_real = val_info["suite_dir"]
     manifest = val_info["manifest"]
 
+    # Refuse unsupported `verified_model` policy BEFORE generating cases or dispatching anything
+    for arm in exp["arms"]:
+        check_model_verification_support(arm)
+
     if exp["profile"] == "protected":
         with tempfile.TemporaryDirectory(prefix="scout-preflight-") as tmp_pf:
             p_ws = os.path.join(tmp_pf, "ws")
@@ -1748,13 +1996,25 @@ def run_experiment(
         directed_cases=exp.get("directed_cases") or (),
     )
 
-    # F05: Freeze and persist immutable input pins BEFORE any dispatch
+    # Build canonical per-arm provenance manifests & freeze immutable input pins BEFORE any dispatch
+    experiment_digest = canonical_sha256(exp)
+    arm_provenances = _build_all_arm_provenances(
+        exp=exp,
+        suite_real=suite_real,
+        manifest=manifest,
+        suite_digest=val_info["suite_digest"],
+        experiment_digest=experiment_digest,
+    )
+    for aname, aprov in arm_provenances.items():
+        _save_arm_provenance(run_dir, aname, aprov)
+
     pins = build_immutable_pins(
         suite_real=suite_real,
         exp=exp,
         planned_schedule=planned_schedule,
         frozen=frozen,
         gen_dir=gen_dir,
+        arm_provenance_digests={k: v["semantic_digest"] for k, v in arm_provenances.items()},
     )
     with open(os.path.join(run_dir, "immutable-pins.json"), "w", encoding="utf-8") as stream:
         json.dump(pins, stream, indent=2, sort_keys=True)
@@ -1791,6 +2051,7 @@ def run_experiment(
         "schedule_balance": schedule_balance,
         "dispatched_order": [],
         "rehearsal_receipts": {},
+        "provenance": {"arms": arm_provenances},
         "immutable_pins_digest": pins["pins_digest"],
         "frozen_manifest_relpath": os.path.join("ephemeral", "generated", "frozen-manifest.json"),
         "frozen_manifest_path": os.path.join(gen_dir, "frozen-manifest.json"),
@@ -1888,7 +2149,7 @@ def report_run(state_dir: str, *, run_id: str | None = None) -> dict[str, Any]:
     with open(os.path.join(run_dir, "run-state.json"), encoding="utf-8") as stream:
         run_state = json.load(stream)
     rows = _read_jsonl(os.path.join(run_dir, "ledger.jsonl"))
-    exp = run_state["experiment"]
+    exp = run_state.get("experiment") or {}
     accounting = summarize_study_accounting(
         rows,
         baseline_arm=exp.get("baseline_arm"),
@@ -1896,6 +2157,119 @@ def report_run(state_dir: str, *, run_id: str | None = None) -> dict[str, Any]:
         setup_effort_seconds=exp.get("setup_effort_seconds"),
         setup_cost_usd=exp.get("setup_cost_usd"),
     )
+
+    # Compute 5-way eligibility separation per arm without inventing missing model observations
+    arms_cfg_by_name = {
+        a["name"]: a for a in (exp.get("arms") or ()) if isinstance(a, dict) and "name" in a
+    }
+    prov_arms = (run_state.get("provenance") or {}).get("arms") or {}
+    reh_receipts = run_state.get("rehearsal_receipts") or {}
+    baseline_name = exp.get("baseline_arm")
+    base_prov = prov_arms.get(baseline_name) if baseline_name else None
+
+    rows_by_arm: dict[str, list[dict[str, Any]]] = {}
+    for r in rows:
+        if not r.get("is_rehearsal", False):
+            rows_by_arm.setdefault(str(r.get("arm") or "unknown"), []).append(r)
+
+    for arm_name, summary in accounting["arms"].items():
+        arm_cfg = arms_cfg_by_name.get(arm_name) or {}
+        decl = extract_model_declaration(arm_cfg) if arm_cfg else {"policy": "harness_default"}
+        policy = decl["policy"]
+        arm_rows = rows_by_arm.get(arm_name, [])
+        rcpt = reh_receipts.get(arm_name) if isinstance(reh_receipts, dict) else None
+        reh_qualified = bool(isinstance(rcpt, dict) and rcpt.get("passed") is True)
+        reh_reasons: list[str] = []
+        if not reh_qualified:
+            if not bool(exp.get("rehearse_before_run", True)):
+                reh_reasons.append("rehearsal_disabled")
+            else:
+                reh_reasons.append("rehearsal_not_passed")
+
+        infra_inv = int(summary.get("infra_invalid_attempts", 0))
+        cleanup_err_atts = sum(1 for r in arm_rows if r.get("cleanup_errors"))
+        infra_reasons: list[str] = []
+        if infra_inv > 0:
+            infra_reasons.append("infrastructure_failure_present")
+        if cleanup_err_atts > 0:
+            infra_reasons.append("credential_cleanup_failed")
+
+        conf_levels = sorted({
+            str((r.get("model_identity") or {}).get("confirmation_level") or "unconfirmed")
+            for r in arm_rows
+        })
+        any_obs_model = any((r.get("model_identity") or {}).get("observed", {}).get("model") is not None for r in arm_rows)
+        all_verified = bool(arm_rows) and all(bool((r.get("model_identity") or {}).get("verified_match")) for r in arm_rows)
+        any_mismatch = any(bool((r.get("model_identity") or {}).get("mismatches")) for r in arm_rows)
+        any_midturn = any(bool((r.get("model_identity") or {}).get("mid_turn_changes")) for r in arm_rows)
+
+        mc_reasons: list[str] = []
+        if policy == "not_applicable":
+            mc_eligible = False
+            mc_scope = "not_applicable"
+            mc_reasons.append("deterministic_arm")
+        elif policy == "verified_model":
+            if not reh_qualified:
+                mc_reasons.append("rehearsal_not_qualified")
+            if infra_inv > 0:
+                mc_reasons.append("infrastructure_failure_present")
+            if any_mismatch or any_midturn:
+                mc_reasons.append("model_identity_mismatch")
+            elif not all_verified:
+                mc_reasons.append("model_identity_unconfirmed")
+            mc_eligible = len(mc_reasons) == 0 and all_verified
+            mc_scope = "model_comparison" if mc_eligible else "harness_observation_only"
+        else:
+            if policy == "harness_default":
+                mc_reasons.append("harness_default_policy")
+            if not any_obs_model:
+                mc_reasons.append("model_identity_unconfirmed")
+            if any_mismatch or any_midturn:
+                mc_reasons.append("model_identity_mismatch")
+            if not reh_qualified:
+                mc_reasons.append("rehearsal_not_qualified")
+            if infra_inv > 0:
+                mc_reasons.append("infrastructure_failure_present")
+            mc_eligible = False
+            mc_scope = "harness_observation_only"
+
+        uncontrolled_diffs: list[dict[str, Any]] = []
+        if base_prov and arm_name != baseline_name and isinstance(prov_arms.get(arm_name), dict):
+            uncontrolled_diffs = detect_uncontrolled_differences(base_prov, prov_arms[arm_name])
+            if uncontrolled_diffs and "uncontrolled_arm_differences" not in mc_reasons:
+                mc_reasons.append("uncontrolled_arm_differences")
+
+        cost_ok = bool(summary["cost"]["bargain_ranking_eligible"])
+        summary["eligibility"] = {
+            "task_verdict": {
+                "eligible_attempts": summary["eligible_attempts"],
+                "verified_successes": summary["verified_successes"],
+                "product_failures": summary.get("product_failures", 0),
+                "verified_success_rate": summary["verified_success_rate"],
+            },
+            "infrastructure_validity": {
+                "valid": len(infra_reasons) == 0,
+                "infra_invalid_attempts": infra_inv,
+                "cleanup_error_attempts": cleanup_err_atts,
+                "reason_codes": infra_reasons,
+            },
+            "rehearsal_qualification": {
+                "qualified": reh_qualified,
+                "reason_codes": reh_reasons,
+            },
+            "model_comparison": {
+                "eligible": mc_eligible,
+                "scope": mc_scope,
+                "policy": policy,
+                "confirmation_levels": conf_levels,
+                "reason_codes": mc_reasons,
+                "uncontrolled_differences": uncontrolled_diffs,
+            },
+            "cost_ranking": {
+                "eligible": cost_ok,
+                "reason_codes": [] if cost_ok else ["cost_incomplete_or_unavailable"],
+            },
+        }
 
     planted: list[str] = []
     rel_fm = run_state.get("frozen_manifest_relpath") or os.path.join("ephemeral", "generated", "frozen-manifest.json")
@@ -1929,6 +2303,7 @@ def report_run(state_dir: str, *, run_id: str | None = None) -> dict[str, Any]:
         "comparison_qualified": bool(run_state.get("comparison_qualified", False)),
         "qualification_blockers": list(run_state.get("qualification_blockers") or ()),
         "rehearsal_receipts": run_state.get("rehearsal_receipts") or {},
+        "provenance": run_state.get("provenance") or {"arms": {}},
         "schedule_strategy": run_state.get("schedule_strategy", "fixed"),
         "schedule_balance": run_state.get("schedule_balance") or {},
         "planned_schedule": run_state.get("planned_schedule") or [],
@@ -1954,6 +2329,33 @@ def report_run(state_dir: str, *, run_id: str | None = None) -> dict[str, Any]:
                 "is_rehearsal": r.get("is_rehearsal", False),
                 "eligible": r.get("eligible", True),
                 "invalidation_reason": r.get("invalidation_reason"),
+                "failure_classification": (
+                    r.get("failure_classification")
+                    or (
+                        "rehearsal"
+                        if r.get("is_rehearsal", False)
+                        else (
+                            "infrastructure"
+                            if not r.get("eligible", True)
+                            else ("none" if (r.get("verdict") or {}).get("passed") else "product")
+                        )
+                    )
+                ),
+                "infra_failure_reason": r.get("infra_failure_reason"),
+                "cleanup_errors": r.get("cleanup_errors") or [],
+                "provenance_digest": r.get("provenance_digest"),
+                "model_identity": r.get("model_identity") or {
+                    "policy": "harness_default",
+                    "requested": {"provider": None, "model": None, "revision": None, "require_exact_revision": False, "effort": None},
+                    "applied": {"model": None, "effort": None, "source": "none"},
+                    "observed": {"provider": None, "model": None, "revision": None, "effort": None, "source": "none", "granularity": "none", "alias_vs_immutable": "unknown"},
+                    "confirmation_level": "unconfirmed",
+                    "verified_match": False,
+                    "mismatches": [],
+                    "mid_turn_changes": [],
+                },
+                "trajectory_summary": r.get("trajectory_summary"),
+                "task_payload_bytes": r.get("task_payload_bytes"),
                 "status": r["status"],
                 "outcome_status": (r.get("verdict") or {}).get("outcome_status"),
                 "passed": bool((r.get("verdict") or {}).get("passed")),
@@ -1962,6 +2364,13 @@ def report_run(state_dir: str, *, run_id: str | None = None) -> dict[str, Any]:
                 "elapsed_ms": r.get("elapsed_ms"),
                 "summed_effort_ms": r.get("summed_effort_ms", (r.get("reconciled_usage") or {}).get("latency", {}).get("accumulated_ms")),
                 "accumulated_ms": (r.get("reconciled_usage") or {}).get("latency", {}).get("accumulated_ms"),
+                "timing": {
+                    "elapsed_ms": r.get("elapsed_ms"),
+                    "accumulated_ms": (r.get("reconciled_usage") or {}).get("latency", {}).get("accumulated_ms"),
+                    "per_turn_timing_status": (r.get("reconciled_usage") or {}).get("latency", {}).get("per_turn_timing_status", "unavailable"),
+                    "first_useful_action_ms": (r.get("trajectory_summary") or {}).get("first_useful_action_ms"),
+                },
+                "counts": (r.get("trajectory_summary") or {}).get("counts"),
                 "phases_ms": r.get("phases_ms"),
                 "milestones_ms": r.get("milestones_ms"),
                 "tries": r.get("tries") or [],
@@ -1983,7 +2392,7 @@ def report_run(state_dir: str, *, run_id: str | None = None) -> dict[str, Any]:
     csv_buf = io.StringIO()
     fieldnames = [
         "slot_index", "phase", "attempt_id", "pair_id", "arm", "cache_profile", "case_id", "family_id",
-        "is_rehearsal", "eligible", "status", "outcome_status", "passed",
+        "is_rehearsal", "eligible", "failure_classification", "status", "outcome_status", "passed",
         "weighted_score", "elapsed_ms", "summed_effort_ms", "accumulated_ms", "tokens_total",
         "tokens_status", "cost_usd", "cost_status", "retry_count",
     ]
@@ -2086,6 +2495,8 @@ def clean_run(
             os.path.join(run_dir, "report.json"),
             os.path.join(run_dir, "attempts.csv"),
             os.path.join(run_dir, "telemetry-export.json"),
+            os.path.join(run_dir, "provenance"),
+            os.path.join(run_dir, "trajectories"),
         )
         if os.path.exists(p)
     ]
@@ -2102,8 +2513,12 @@ def clean_run(
         }
 
     lease_receipt = LocalProvider().destroy(lease, dry_run=False) if lease else None
+    crash_recovery = reconcile_abrupt_termination(run_dir)
     removed: list[str] = []
-    residuals: list[dict[str, str]] = []
+    residuals: list[dict[str, str]] = [
+        {"path": item["path"], "reason": item["error"]}
+        for item in (crash_recovery.get("cleanup_failures") or ())
+    ]
     for path in owned_paths:
         if not os.path.exists(path):
             continue
@@ -2167,3 +2582,167 @@ def conform_suite(suite_dir: str) -> dict[str, Any]:
         "checks": checks,
         "calibration": cal,
     }
+
+
+def inspect_run(
+    state_dir: str,
+    *,
+    run_id: str | None = None,
+    attempt_id: str | None = None,
+) -> dict[str, Any]:
+    """Strictly read-only drill-down inspection of a run's provenance, trajectories, and attribution."""
+    run_dir = _resolve_run_dir(state_dir, run_id)
+    with open(os.path.join(run_dir, "run-state.json"), encoding="utf-8") as stream:
+        run_state = json.load(stream)
+    rows = _read_jsonl(os.path.join(run_dir, "ledger.jsonl"))
+    exp = run_state.get("experiment") or {}
+    accounting = summarize_study_accounting(
+        rows,
+        baseline_arm=exp.get("baseline_arm"),
+        pricing_snapshot=exp.get("pricing_snapshot"),
+        setup_effort_seconds=exp.get("setup_effort_seconds"),
+        setup_cost_usd=exp.get("setup_cost_usd"),
+    )
+
+    traj_dir = os.path.join(run_dir, "trajectories")
+    inspected_attempts: list[dict[str, Any]] = []
+    for r in rows:
+        att_id = str(r.get("attempt_id") or "")
+        if attempt_id and att_id != attempt_id:
+            continue
+        rec = r.get("reconciled_usage") or {}
+        rec_lat = rec.get("latency") or {}
+        rec_tok = rec.get("tokens") or {}
+        rec_cost = rec.get("cost") or {}
+        traj_path = os.path.join(traj_dir, f"{att_id}.jsonl")
+        traj_events = _read_jsonl(traj_path) if os.path.isfile(traj_path) else []
+        tsum = r.get("trajectory_summary") or {}
+        inspected_attempts.append({
+            "attempt_key": f"{run_state['run_id']}:{att_id}",
+            "attempt_id": att_id,
+            "slot_index": r.get("slot_index"),
+            "arm": r.get("arm"),
+            "case_id": r.get("case_id"),
+            "pair_id": r.get("pair_id"),
+            "is_rehearsal": bool(r.get("is_rehearsal", False)),
+            "eligible": bool(r.get("eligible", True)),
+            "invalidation_reason": r.get("invalidation_reason"),
+            "failure_classification": r.get("failure_classification"),
+            "infra_failure_reason": r.get("infra_failure_reason"),
+            "cleanup_errors": r.get("cleanup_errors") or [],
+            "status": r.get("status"),
+            "verdict": r.get("verdict") or {},
+            "provenance_digest": r.get("provenance_digest"),
+            "model_identity": r.get("model_identity") or {
+                "policy": "harness_default",
+                "observed": {"model": None, "revision": None, "source": "none"},
+                "confirmation_level": "unconfirmed",
+                "verified_match": False,
+                "mismatches": [],
+                "mid_turn_changes": [],
+            },
+            "elapsed_ms": r.get("elapsed_ms"),
+            "accumulated_ms": rec_lat.get("accumulated_ms"),
+            "timing": {
+                "elapsed_ms": r.get("elapsed_ms"),
+                "accumulated_ms": rec_lat.get("accumulated_ms"),
+                "per_turn_timing_status": rec_lat.get("per_turn_timing_status", "unavailable"),
+                "first_useful_action_ms": tsum.get("first_useful_action_ms"),
+                "measured_tool_duration_ms": tsum.get("measured_tool_duration_ms"),
+            },
+            "tokens": rec_tok,
+            "cost": rec_cost,
+            "task_payload_bytes": r.get("task_payload_bytes"),
+            "counts": tsum.get("counts"),
+            "trajectory_summary": tsum,
+            "trajectory_events_count": len(traj_events),
+            "trajectory_events": traj_events if attempt_id else traj_events[:50],
+        })
+
+    if attempt_id and not inspected_attempts:
+        raise BenchError(
+            "attempt_not_found",
+            "attempt_id",
+            f"attempt {attempt_id!r} not found in run {run_state['run_id']!r}",
+            "Pass an attempt_id present in `bin/lfd bench report`.",
+        )
+
+    return {
+        "run_id": run_state["run_id"],
+        "experiment_id": run_state.get("experiment_id"),
+        "suite_id": run_state.get("suite_id"),
+        "suite_version": run_state.get("suite_version"),
+        "status": run_state.get("status"),
+        "trust_profile": run_state.get("trust_profile"),
+        "comparison_qualified": bool(run_state.get("comparison_qualified", False)),
+        "provenance": run_state.get("provenance") or {"arms": {}},
+        "rehearsal_receipts": run_state.get("rehearsal_receipts") or {},
+        "study_accounting": accounting["study_totals"],
+        "attempts": inspected_attempts,
+    }
+
+
+def format_inspect_text(doc: dict[str, Any]) -> str:
+    lines = [
+        f"scout bench inspect [{doc['status']}]",
+        f"  run_id:      {doc['run_id']}",
+        f"  experiment:  {doc['experiment_id']} (suite={doc['suite_id']}@{doc['suite_version']})",
+        f"  attempts:    {len(doc['attempts'])}",
+    ]
+    for att in doc["attempts"]:
+        tok = att.get("tokens") or {}
+        mi = att.get("model_identity") or {}
+        obs = mi.get("observed") or {}
+        cnt = att.get("counts") or {}
+        tools_c = (cnt.get("tool_calls") or {}).get("value")
+        lines.append(
+            f"  - {att['attempt_id']} [{att['arm']}/{att['case_id']}] "
+            f"status={att['status']} class={att.get('failure_classification')} "
+            f"model={obs.get('model') or 'unconfirmed'}({mi.get('confirmation_level')}) "
+            f"tokens={tok.get('total_tokens')} (in={tok.get('input_tokens')}, cached={tok.get('cache_read')}, out={tok.get('output_tokens')}) "
+            f"tools={tools_c} elapsed_ms={att.get('elapsed_ms')} per_turn={att['timing'].get('per_turn_timing_status')}"
+        )
+    return "\n".join(lines)
+
+
+def replay_runs(
+    source_run_dirs: Sequence[str],
+    *,
+    out_dir: str,
+    transcript_mode: str = "metadata_only",
+) -> dict[str, Any]:
+    """Strictly read-only offline derivation of normalized trajectories & reconciliation from existing runs."""
+    if not source_run_dirs:
+        raise BenchError(
+            "missing_source_runs",
+            "source_run_dirs",
+            "at least one --source-run-dir is required for offline replay",
+            "Pass one or more existing run directories to `--source-run-dir`.",
+        )
+    if transcript_mode not in ("metadata_only", "sanitized_local"):
+        raise BenchError(
+            "invalid_transcript_mode",
+            "transcript_mode",
+            f"unsupported transcript_mode {transcript_mode!r}",
+            "Use 'metadata_only' (default) or 'sanitized_local'.",
+        )
+    try:
+        return derive_offline_replay(
+            source_run_dirs,
+            out_dir=out_dir,
+            transcript_mode=transcript_mode,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        msg = str(exc)
+        if msg.startswith("run_id_conflict:"):
+            code = "replay_run_id_conflict"
+        elif msg.startswith("duplicate_source:"):
+            code = "replay_duplicate_source"
+        else:
+            code = "replay_invalid_source"
+        raise BenchError(
+            code,
+            "source_run_dirs",
+            msg,
+            "Provide distinct existing Scout run directories with unique run_ids and a disjoint --out directory.",
+        ) from exc

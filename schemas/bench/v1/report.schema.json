@@ -2,8 +2,17 @@
   "$id": "https://scout.local/schemas/bench/v1/report.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "properties": {
+    "arms": {
+      "type": "object"
+    },
+    "attempts": {
+      "type": "array"
+    },
     "promotion_eligible": {
       "type": "boolean"
+    },
+    "provenance": {
+      "type": "object"
     },
     "schema_version": {
       "const": "scout.report/v1"

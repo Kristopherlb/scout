@@ -1,0 +1,33 @@
+{
+  "$id": "https://scout.local/schemas/bench/v1/trajectory.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "evidence_quality": {
+      "enum": [
+        "measured",
+        "derived",
+        "estimated",
+        "unavailable"
+      ],
+      "type": "string"
+    },
+    "schema_version": {
+      "const": "scout.trajectory/v1"
+    }
+  },
+  "required": [
+    "schema_version",
+    "event_id",
+    "seq",
+    "run_id",
+    "attempt_id",
+    "arm",
+    "case_id",
+    "event_type",
+    "source",
+    "evidence_quality",
+    "payload"
+  ],
+  "title": "Scout Portable Attempt Trajectory Event (v1)",
+  "type": "object"
+}

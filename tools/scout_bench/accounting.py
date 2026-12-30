@@ -121,7 +121,8 @@ def normalize_token_usage(raw: dict[str, Any] | None) -> dict[str, Any]:
     raw_visible = _opt_int("visible_output")
     raw_reasoning = _opt_int("reasoning_output")
 
-    # Normalize input tokens
+    # Normalize input tokens (reject inconsistent negative residuals!)
+    integrity_error: str | None = None
     if in_mode == "inclusive":
         # `input_tokens` already includes cache_read / cache_write subsets.
         input_total = raw_in
@@ -129,16 +130,24 @@ def normalize_token_usage(raw: dict[str, Any] | None) -> dict[str, Any]:
             input_total = raw_uncached + (raw_cache_read or 0) + (raw_cache_write or 0)
         uncached_in = raw_uncached
         if uncached_in is None and input_total is not None:
-            uncached_in = max(0, input_total - (raw_cache_read or 0) - (raw_cache_write or 0))
+            residual_in = input_total - (raw_cache_read or 0) - (raw_cache_write or 0)
+            if residual_in < 0:
+                integrity_error = f"inclusive input residual is negative ({input_total} - {(raw_cache_read or 0) + (raw_cache_write or 0)} = {residual_in})"
+            else:
+                uncached_in = residual_in
+        elif uncached_in is not None and uncached_in < 0:
+            integrity_error = f"negative uncached_input ({uncached_in})"
     else:
         # `additive`: uncached_input, cache_read, and cache_write are disjoint.
         if raw_uncached is None and raw_in is not None:
             raw_uncached = raw_in
         parts = [p for p in (raw_uncached, raw_cache_read, raw_cache_write) if p is not None]
+        if any(p < 0 for p in parts):
+            integrity_error = "negative additive input token component"
         input_total = sum(parts) if parts else None
         uncached_in = raw_uncached
 
-    # Normalize output tokens
+    # Normalize output tokens (reject inconsistent negative residuals!)
     if out_mode == "inclusive":
         # `output_tokens` already includes reasoning_output subset.
         output_total = raw_out
@@ -146,29 +155,38 @@ def normalize_token_usage(raw: dict[str, Any] | None) -> dict[str, Any]:
             output_total = raw_visible + (raw_reasoning or 0)
         visible_out = raw_visible
         if visible_out is None and output_total is not None:
-            visible_out = max(0, output_total - (raw_reasoning or 0))
+            residual_out = output_total - (raw_reasoning or 0)
+            if residual_out < 0:
+                integrity_error = integrity_error or f"inclusive output residual is negative ({output_total} - {raw_reasoning or 0} = {residual_out})"
+            else:
+                visible_out = residual_out
+        elif visible_out is not None and visible_out < 0:
+            integrity_error = integrity_error or f"negative visible_output ({visible_out})"
     else:
         # `additive`: visible_output and reasoning_output are disjoint.
         if raw_visible is None and raw_out is not None:
             raw_visible = raw_out
         parts = [p for p in (raw_visible, raw_reasoning) if p is not None]
+        if any(p < 0 for p in parts):
+            integrity_error = integrity_error or "negative additive output token component"
         output_total = sum(parts) if parts else None
         visible_out = raw_visible
 
-    if input_total is None and output_total is None:
+    if integrity_error or (input_total is None and output_total is None):
         return {
             "status": "unavailable",
             "source": source,
             "input_accounting_mode": in_mode,
             "output_accounting_mode": out_mode,
             "uncached_input": None,
-            "cache_write": raw_cache_write,
-            "cache_read": raw_cache_read,
+            "cache_write": raw_cache_write if not integrity_error else None,
+            "cache_read": raw_cache_read if not integrity_error else None,
             "input_tokens": None,
             "visible_output": None,
-            "reasoning_output": raw_reasoning,
+            "reasoning_output": raw_reasoning if not integrity_error else None,
             "output_tokens": None,
             "total_tokens": None,
+            "integrity_error": integrity_error,
             "raw_counts": dict(raw),
         }
 
@@ -314,12 +332,14 @@ def reconcile_event_tree(
     }
 
     leaf_events: list[dict[str, Any]] = []
+    aggregate_spans: list[dict[str, Any]] = []
     skipped_aggregates = 0
     for ev in unique_events:
         sid = ev.get("span_id")
         is_agg = bool(ev.get("is_aggregate", False))
         if is_agg or (isinstance(sid, str) and sid in parent_ids_with_children):
             skipped_aggregates += 1
+            aggregate_spans.append(ev)
             continue
         leaf_events.append(ev)
 
@@ -329,9 +349,12 @@ def reconcile_event_tree(
     total_sum = 0
     uncached_sum = 0
     cache_read_sum = 0
+    cache_read_any = False
     cache_write_sum = 0
+    cache_write_any = False
     visible_out_sum = 0
     reasoning_out_sum = 0
+    reasoning_out_any = False
     token_known_calls = 0
     token_unknown_calls = 0
     missing_subagent_usage = 0
@@ -343,6 +366,10 @@ def reconcile_event_tree(
 
     intervals: list[tuple[float, float]] = []
     accumulated_ms = 0.0
+    timing_known_calls = 0
+    timing_unknown_calls = 0
+    turn_timing_known_calls = 0
+    turn_timing_unknown_calls = 0
     phase_ms: dict[str, float] = {}
 
     peak_context = None
@@ -376,12 +403,25 @@ def reconcile_event_tree(
         # Timing
         start_ms = ev.get("start_ms")
         end_ms = ev.get("end_ms")
-        if isinstance(start_ms, (int, float)) and isinstance(end_ms, (int, float)) and end_ms >= start_ms:
+        if (
+            isinstance(start_ms, (int, float))
+            and not isinstance(start_ms, bool)
+            and isinstance(end_ms, (int, float))
+            and not isinstance(end_ms, bool)
+            and end_ms >= start_ms
+        ):
+            timing_known_calls += 1
+            if cat != "grading":
+                turn_timing_known_calls += 1
             intervals.append((float(start_ms), float(end_ms)))
             dur = float(end_ms) - float(start_ms)
             accumulated_ms += dur
             phase = str(ev.get("phase") or "inference")
             phase_ms[phase] = round(phase_ms.get(phase, 0.0) + dur, 6)
+        else:
+            timing_unknown_calls += 1
+            if cat != "grading":
+                turn_timing_unknown_calls += 1
 
         # Tokens
         norm_tok = normalize_token_usage(ev.get("usage"))
@@ -396,10 +436,16 @@ def reconcile_event_tree(
             output_sum += norm_tok["output_tokens"] or 0
             total_sum += norm_tok["total_tokens"] or 0
             uncached_sum += norm_tok["uncached_input"] or 0
-            cache_read_sum += norm_tok["cache_read"] or 0
-            cache_write_sum += norm_tok["cache_write"] or 0
+            if norm_tok["cache_read"] is not None:
+                cache_read_sum += norm_tok["cache_read"]
+                cache_read_any = True
+            if norm_tok["cache_write"] is not None:
+                cache_write_sum += norm_tok["cache_write"]
+                cache_write_any = True
             visible_out_sum += norm_tok["visible_output"] or 0
-            reasoning_out_sum += norm_tok["reasoning_output"] or 0
+            if norm_tok["reasoning_output"] is not None:
+                reasoning_out_sum += norm_tok["reasoning_output"]
+                reasoning_out_any = True
             prev_t = by_category_tokens.get(cat) or 0
             by_category_tokens[cat] = prev_t + (norm_tok["total_tokens"] or 0)
 
@@ -462,6 +508,28 @@ def reconcile_event_tree(
                 amortization_usd_sum += float(lr["hardware_amortization_usd"])
                 amortization_known = True
 
+    # If leaf events lack per-turn timing (e.g. multi-turn adapter aggregates),
+    # retain process-level wall clock and local resources from parent aggregate spans
+    # WITHOUT fabricating per-turn accumulated_ms or double-counting tokens/costs.
+    agg_intervals: list[tuple[float, float]] = []
+    if timing_unknown_calls > 0:
+        for agg in aggregate_spans:
+            s_ms = agg.get("start_ms")
+            e_ms = agg.get("end_ms")
+            if (
+                isinstance(s_ms, (int, float))
+                and not isinstance(s_ms, bool)
+                and isinstance(e_ms, (int, float))
+                and not isinstance(e_ms, bool)
+                and e_ms >= s_ms
+            ):
+                agg_intervals.append((float(s_ms), float(e_ms)))
+            if not cpu_known:
+                lr = agg.get("local_resources")
+                if isinstance(lr, dict) and isinstance(lr.get("cpu_seconds"), (int, float)) and not isinstance(lr.get("cpu_seconds"), bool):
+                    cpu_seconds_sum += float(lr["cpu_seconds"])
+                    cpu_known = True
+
     total_leaf_calls = len(leaf_events)
     if total_leaf_calls == 0 or token_known_calls == 0:
         tok_status = "unavailable"
@@ -477,7 +545,19 @@ def reconcile_event_tree(
     else:
         cost_status = "measured" if "invoice_actual" in cost_channels_sum else "derived"
 
-    elapsed_ms = merge_intervals(intervals)
+    elapsed_ms = merge_intervals(intervals + agg_intervals)
+    if turn_timing_unknown_calls > 0:
+        accumulated_ms_out: float | None = None
+        overlapping_out: bool | None = None
+        per_turn_timing_status = "unavailable" if turn_timing_known_calls == 0 else "partial"
+    elif timing_unknown_calls > 0:
+        accumulated_ms_out = None
+        overlapping_out = None
+        per_turn_timing_status = "unavailable" if timing_known_calls == 0 else "partial"
+    else:
+        accumulated_ms_out = round(accumulated_ms, 6)
+        overlapping_out = accumulated_ms > elapsed_ms + 1e-6
+        per_turn_timing_status = "measured" if timing_known_calls > 0 else "unavailable"
 
     return {
         "leaf_calls": total_leaf_calls,
@@ -489,10 +569,10 @@ def reconcile_event_tree(
             "output_tokens": output_sum if token_known_calls > 0 else None,
             "total_tokens": total_sum if token_known_calls > 0 else None,
             "uncached_input": uncached_sum if token_known_calls > 0 else None,
-            "cache_read": cache_read_sum if token_known_calls > 0 else None,
-            "cache_write": cache_write_sum if token_known_calls > 0 else None,
+            "cache_read": cache_read_sum if cache_read_any else None,
+            "cache_write": cache_write_sum if cache_write_any else None,
             "visible_output": visible_out_sum if token_known_calls > 0 else None,
-            "reasoning_output": reasoning_out_sum if token_known_calls > 0 else None,
+            "reasoning_output": reasoning_out_sum if reasoning_out_any else None,
             "known_calls": token_known_calls,
             "unknown_calls": token_unknown_calls,
             "missing_subagent_usage": missing_subagent_usage,
@@ -507,8 +587,11 @@ def reconcile_event_tree(
         },
         "latency": {
             "elapsed_ms": elapsed_ms,
-            "accumulated_ms": round(accumulated_ms, 6),
-            "overlapping_detected": accumulated_ms > elapsed_ms + 1e-6,
+            "accumulated_ms": accumulated_ms_out,
+            "overlapping_detected": overlapping_out,
+            "per_turn_timing_status": per_turn_timing_status,
+            "timing_known_calls": timing_known_calls,
+            "timing_unknown_calls": timing_unknown_calls,
             "phases_ms": phase_ms,
         },
         "context_footprint": {
@@ -751,14 +834,20 @@ def summarize_study_accounting(
             study_training_any = True
 
     arm_summaries: dict[str, dict[str, Any]] = {}
+    study_infra_invalid_attempts = 0
+    study_all_wall_seconds = 0.0
     for arm_name, items in sorted(arms_map.items()):
         eligible = [a for a in items if a.get("eligible", True) and not a.get("is_rehearsal", False)]
+        rehearsals = [a for a in items if a.get("is_rehearsal", False)]
+        infra_invalid_items = [a for a in items if not a.get("eligible", True) and not a.get("is_rehearsal", False)]
         invalid = [a for a in items if not a.get("eligible", True) or a.get("is_rehearsal", False)]
         successes = [a for a in eligible if bool((a.get("verdict") or {}).get("passed"))]
+        product_failures = [a for a in eligible if not bool((a.get("verdict") or {}).get("passed"))]
         first_pass = [a for a in successes if int(a.get("retry_count", 0)) == 0]
         timeouts = [a for a in eligible if a.get("status") == "timeout"]
         cancelled = [a for a in items if a.get("status") == "cancelled"]
         false_successes = [a for a in eligible if a.get("participant_claimed_success") and not bool((a.get("verdict") or {}).get("passed"))]
+        study_infra_invalid_attempts += len(infra_invalid_items)
 
         # Eligible participant tokens & spend
         elig_tok_sum = 0
@@ -774,11 +863,17 @@ def summarize_study_accounting(
         all_cost_known = 0
 
         elig_wall_sec_sum = 0.0
+        all_non_rehearsal_wall_sec_sum = 0.0
         elig_accum_sec_sum = 0.0
+        elig_accum_missing = 0
         success_latencies_ms: list[float] = []
         failure_latencies_ms: list[float] = []
         interventions_total = 0
         avoidable_rescues = 0
+        known_invoiced_usd = 0.0
+        known_invoiced_any = False
+        est_api_equiv_usd = 0.0
+        est_api_equiv_any = False
 
         for a in items:
             rec = a["reconciled_usage"]
@@ -786,6 +881,18 @@ def summarize_study_accounting(
             p_unk_t = rec["by_category"]["unknown_tokens_calls"].get("participant", 0)
             p_cost = rec["by_category"]["cost_usd"].get("participant")
             p_unk_c = rec["by_category"]["unknown_cost_calls"].get("participant", 0)
+            wall_ms_any = float(a.get("elapsed_ms", rec["latency"]["elapsed_ms"]) or 0.0)
+            study_all_wall_seconds += wall_ms_any / 1000.0
+            if not a.get("is_rehearsal", False):
+                all_non_rehearsal_wall_sec_sum += wall_ms_any / 1000.0
+
+            ch_map = rec["cost"].get("channels") or {}
+            if "invoice_actual" in ch_map and p_cost is not None:
+                known_invoiced_usd = round(known_invoiced_usd + float(p_cost), 8)
+                known_invoiced_any = True
+            if "published_rate_equivalent" in ch_map and p_cost is not None:
+                est_api_equiv_usd = round(est_api_equiv_usd + float(p_cost), 8)
+                est_api_equiv_any = True
 
             if p_tok is not None:
                 all_tok_sum += int(p_tok)
@@ -812,9 +919,12 @@ def summarize_study_accounting(
                     elig_cost_missing += 1
 
                 wall_ms = float(a.get("elapsed_ms", rec["latency"]["elapsed_ms"]))
-                accum_ms = float(rec["latency"]["accumulated_ms"])
+                raw_accum = rec["latency"]["accumulated_ms"]
                 elig_wall_sec_sum += wall_ms / 1000.0
-                elig_accum_sec_sum += accum_ms / 1000.0
+                if raw_accum is None:
+                    elig_accum_missing += 1
+                else:
+                    elig_accum_sec_sum += float(raw_accum) / 1000.0
                 if bool((a.get("verdict") or {}).get("passed")):
                     success_latencies_ms.append(wall_ms)
                 else:
@@ -838,9 +948,16 @@ def summarize_study_accounting(
         cost_per_success = round(elig_cost_sum / n_succ, 6) if (n_succ > 0 and cost_complete) else None
         attempt_sec_per_success = round(elig_wall_sec_sum / n_succ, 6) if n_succ > 0 else None
 
+        cost_reason_codes: list[str] = []
+        if not cost_complete:
+            cost_reason_codes.append("participant_cost_unavailable")
+
         arm_summaries[arm_name] = {
             "total_attempts": len(items),
             "eligible_attempts": n_elig,
+            "rehearsal_attempts": len(rehearsals),
+            "infra_invalid_attempts": len(infra_invalid_items),
+            "product_failures": len(product_failures),
             "invalid_attempts": len(invalid),
             "invalidation_reasons": sorted({str(a.get("invalidation_reason")) for a in invalid if a.get("invalidation_reason")}),
             "verified_successes": n_succ,
@@ -874,10 +991,17 @@ def summarize_study_accounting(
                     "complete": cost_complete,
                 },
                 "bargain_ranking_eligible": cost_complete,
+                "reason_codes": cost_reason_codes,
+                "channels_summary": {
+                    "subscription_invoiced_usd": metric(None, units="USD", source="subscription_unpriced", status="unavailable"),
+                    "known_invoiced_usd": metric(round(known_invoiced_usd, 6) if known_invoiced_any else None, units="USD", source="invoice_actual", status="measured" if known_invoiced_any else "unavailable"),
+                    "estimated_api_equivalent_usd": metric(round(est_api_equiv_usd, 6) if est_api_equiv_any else None, units="USD", source="published_rate_equivalent", status="derived" if est_api_equiv_any else "unavailable"),
+                },
             },
             "latency": {
                 "total_attempt_seconds": round(elig_wall_sec_sum, 6),
-                "total_accumulated_span_seconds": round(elig_accum_sec_sum, 6),
+                "all_run_attempt_seconds": round(all_non_rehearsal_wall_sec_sum, 6),
+                "total_accumulated_span_seconds": round(elig_accum_sec_sum, 6) if elig_accum_missing == 0 else None,
                 "attempt_seconds_per_verified_success": attempt_sec_per_success,
                 "success": summarize_latency_samples(success_latencies_ms),
                 "failure": summarize_latency_samples(failure_latencies_ms),
@@ -903,6 +1027,17 @@ def summarize_study_accounting(
                 if a.get("eligible", True) and not a.get("is_rehearsal", False)
             }
             shared_keys = sorted(set(base_by_pair.keys()) & set(other_by_pair.keys()))
+            all_base_keys = {
+                str(a.get("pair_id") or a.get("case_id") or "")
+                for a in arms_map[base_name]
+                if not a.get("is_rehearsal", False)
+            }
+            all_other_keys = {
+                str(a.get("pair_id") or a.get("case_id") or "")
+                for a in arms_map[other_name]
+                if not a.get("is_rehearsal", False)
+            }
+            infra_excluded_pairs = len((all_base_keys & all_other_keys) - set(shared_keys))
             both_pass_time_diffs_s: list[float] = []
             unmatched_count = 0
             quality_diffs: list[float] = []
@@ -950,6 +1085,7 @@ def summarize_study_accounting(
                 "baseline_arm": base_name,
                 "treatment_arm": other_name,
                 "paired_samples": len(shared_keys),
+                "infra_excluded_pairs": infra_excluded_pairs,
                 "both_pass_samples": len(both_pass_time_diffs_s),
                 "unmatched_samples": unmatched_count,
                 "success_delta_pp": mean_q_pp,
@@ -1008,6 +1144,8 @@ def summarize_study_accounting(
             "training_cost_usd": round(study_training_cost, 6) if study_training_any else None,
             "eligible_study_cost_usd": eligible_study_usd,
             "actual_study_cost_usd": actual_study_usd,
+            "infra_invalid_attempts": study_infra_invalid_attempts,
+            "actual_wall_seconds_all_runs": round(study_all_wall_seconds, 6),
         },
     }
 
