@@ -4,6 +4,56 @@
   "additionalProperties": false,
   "properties": {
     "arms": {
+      "items": {
+        "properties": {
+          "effort": {
+            "type": "string"
+          },
+          "executor": {
+            "required": [
+              "kind",
+              "command"
+            ],
+            "type": "object"
+          },
+          "model_id": {
+            "type": "string"
+          },
+          "model_policy": {
+            "enum": [
+              "harness_default",
+              "requested_model",
+              "verified_model"
+            ],
+            "type": "string"
+          },
+          "model_revision": {
+            "type": "string"
+          },
+          "name": {
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "require_exact_revision": {
+            "type": "boolean"
+          },
+          "transcript_mode": {
+            "enum": [
+              "metadata_only",
+              "sanitized_local"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "executor"
+        ],
+        "type": "object"
+      },
       "minItems": 1,
       "type": "array"
     },
@@ -13,6 +63,9 @@
     "experiment_id": {
       "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
       "type": "string"
+    },
+    "pricing_snapshot": {
+      "type": "object"
     },
     "profile": {
       "enum": [

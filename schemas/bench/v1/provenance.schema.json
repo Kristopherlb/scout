@@ -1,0 +1,25 @@
+{
+  "$id": "https://scout.local/schemas/bench/v1/provenance.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "schema_version": {
+      "const": "scout.provenance/v1"
+    },
+    "semantic_digest": {
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema_version",
+    "arm",
+    "semantic_digest",
+    "scout_revision",
+    "experiment_pin",
+    "material_settings",
+    "capabilities_inventory",
+    "host_runtime"
+  ],
+  "title": "Scout Arm Configuration Provenance Manifest (v1)",
+  "type": "object"
+}

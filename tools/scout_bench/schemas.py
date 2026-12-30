@@ -15,15 +15,19 @@ from collections.abc import Sequence
 from typing import Any
 
 from . import (
+    ALLOWED_MODEL_POLICIES,
+    ALLOWED_TRANSCRIPT_MODES,
     ATTEMPT_SCHEMA_VERSION,
     BUNDLE_SCHEMA_VERSION,
     ENV_PLAN_SCHEMA_VERSION,
     ENV_REQUEST_SCHEMA_VERSION,
     EXPERIMENT_SCHEMA_VERSION,
+    PROVENANCE_SCHEMA_VERSION,
     REPORT_SCHEMA_VERSION,
     SUITE_SCHEMA_VERSION,
     SUPPORTED_FEATURES,
     TELEMETRY_EXPORT_SCHEMA_VERSION,
+    TRAJECTORY_SCHEMA_VERSION,
 )
 from .errors import BenchError
 
@@ -42,7 +46,8 @@ ALLOWED_CACHE_PROFILES = frozenset({"fresh", "warmed"})
 ALLOWED_GRADER_TYPES = frozenset({"builtin_assertions", "external_command"})
 ALLOWED_PROVIDER_IDS = frozenset({"local", "plan-only-graph"})
 ALLOWED_SCHEDULE_STRATEGIES = frozenset({"fixed", "randomized", "counterbalanced"})
-ALLOWED_OUTPUT_PARSERS = frozenset({"none", "codex_jsonl"})
+ALLOWED_OUTPUT_PARSERS = frozenset({"none", "codex_jsonl", "generic_jsonl"})
+ALLOWED_ADAPTERS = frozenset({"deterministic", "codex", "generic_cli"})
 
 
 def _req_dict(obj: Any, field: str) -> dict[str, Any]:
@@ -452,8 +457,16 @@ def validate_experiment_config(doc: Any) -> dict[str, Any]:
                 "tool_grants",
                 "required_tools",
                 "rehearsal_command",
+                "model_policy",
+                "provider",
                 "model_id",
+                "model_revision",
+                "require_exact_revision",
+                "model_spec",
                 "effort",
+                "sampling",
+                "limits",
+                "context_settings",
                 "parameters",
                 "budget_seconds",
                 "max_retries",
@@ -463,6 +476,10 @@ def validate_experiment_config(doc: Any) -> dict[str, Any]:
                 "usage_mode",
                 "require_metering",
                 "allow_retrospective_cost_estimate",
+                "transcript_mode",
+                "session_persistence",
+                "enabled_config_sources",
+                "delegation_enabled",
             ),
         )
         aname = _req_str(aobj["name"], f"$.arms[{i}].name")
@@ -484,6 +501,8 @@ def validate_experiment_config(doc: Any) -> dict[str, Any]:
                 "output_parser",
                 "allow_retrospective_cost_estimate",
                 "codex_home_mode",
+                "adapter",
+                "arg_templates",
             ),
         )
         ekind = _req_str(ex["kind"], f"$.arms[{i}].executor.kind")
@@ -498,6 +517,113 @@ def validate_experiment_config(doc: Any) -> dict[str, Any]:
             op = _req_str(ex["output_parser"], f"$.arms[{i}].executor.output_parser")
             if op not in ALLOWED_OUTPUT_PARSERS:
                 raise BenchError("invalid_value", f"$.arms[{i}].executor.output_parser", f"unsupported output_parser {op!r}", f"Use one of: {', '.join(sorted(ALLOWED_OUTPUT_PARSERS))}.")
+        if "adapter" in ex and ex["adapter"] is not None:
+            adp = _req_str(ex["adapter"], f"$.arms[{i}].executor.adapter")
+            if adp not in ALLOWED_ADAPTERS:
+                raise BenchError("invalid_value", f"$.arms[{i}].executor.adapter", f"unsupported adapter {adp!r}", f"Use one of: {', '.join(sorted(ALLOWED_ADAPTERS))}.")
+        if "arg_templates" in ex and ex["arg_templates"] is not None:
+            atpl = _req_dict(ex["arg_templates"], f"$.arms[{i}].executor.arg_templates")
+            _check_keys(atpl, f"$.arms[{i}].executor.arg_templates", required=(), optional=("model_flag", "effort_flag", "revision_flag"))
+            for tk, tv in atpl.items():
+                if tv is not None:
+                    _req_str(tv, f"$.arms[{i}].executor.arg_templates.{tk}")
+
+        if "transcript_mode" in aobj and aobj["transcript_mode"] is not None:
+            tmode = _req_str(aobj["transcript_mode"], f"$.arms[{i}].transcript_mode")
+            if tmode not in ALLOWED_TRANSCRIPT_MODES:
+                raise BenchError("invalid_value", f"$.arms[{i}].transcript_mode", f"unsupported transcript_mode {tmode!r}", f"Use one of: {', '.join(sorted(ALLOWED_TRANSCRIPT_MODES))}.")
+            if tmode == "sanitized_local" and profile == "protected":
+                raise BenchError(
+                    "transcript_forbidden_in_protected_profile",
+                    f"$.arms[{i}].transcript_mode",
+                    "sanitized_local transcript opt-in is forbidden under profile='protected'",
+                    "Use transcript_mode: 'metadata_only' for protected evaluations.",
+                )
+
+        # Model pinning policy & selector conflict validation
+        mspec = _req_dict(aobj["model_spec"], f"$.arms[{i}].model_spec") if aobj.get("model_spec") is not None else {}
+        if mspec:
+            _check_keys(mspec, f"$.arms[{i}].model_spec", required=(), optional=("provider", "model", "revision", "effort", "require_exact_revision"))
+        eff_provider = aobj.get("provider") or mspec.get("provider")
+        eff_model = aobj.get("model_id") or mspec.get("model")
+        eff_revision = aobj.get("model_revision") or mspec.get("revision")
+        eff_effort = aobj.get("effort") or mspec.get("effort")
+        req_exact_rev = bool(aobj.get("require_exact_revision", mspec.get("require_exact_revision", False)))
+
+        if "model_policy" in aobj and aobj["model_policy"] is not None:
+            mpol = _req_str(aobj["model_policy"], f"$.arms[{i}].model_policy")
+            if mpol not in ALLOWED_MODEL_POLICIES:
+                raise BenchError(
+                    "invalid_value",
+                    f"$.arms[{i}].model_policy",
+                    f"unsupported model_policy {mpol!r}",
+                    f"Use one of: {', '.join(sorted(ALLOWED_MODEL_POLICIES))}.",
+                )
+        else:
+            mpol = None
+
+        if mpol in ("requested_model", "verified_model"):
+            if not eff_provider or not eff_model:
+                raise BenchError(
+                    "missing_model_selector",
+                    f"$.arms[{i}].model_id",
+                    f"model_policy={mpol!r} requires both provider and model_id (or model_spec.provider and model_spec.model)",
+                    "Specify provider and model_id explicitly, or use model_policy: 'harness_default'.",
+                )
+        if req_exact_rev and not eff_revision:
+            raise BenchError(
+                "missing_model_revision",
+                f"$.arms[{i}].model_revision",
+                "require_exact_revision=true requires an explicit model_revision",
+                "Set model_revision (or model_spec.revision) to an immutable revision identifier.",
+            )
+
+        # Detect conflicting CLI flags & `-c`/`--config` overrides vs declared model_policy / model_id / effort
+        cli_models: list[str] = []
+        cli_efforts: list[str] = []
+        for idx_tok, tok in enumerate(cmd):
+            if tok in ("--model", "-m") and idx_tok + 1 < len(cmd):
+                cli_models.append(str(cmd[idx_tok + 1]))
+            elif tok.startswith("--model="):
+                cli_models.append(tok.split("=", 1)[1])
+            elif tok == "--effort" and idx_tok + 1 < len(cmd):
+                cli_efforts.append(str(cmd[idx_tok + 1]))
+            elif tok.startswith("--effort="):
+                cli_efforts.append(tok.split("=", 1)[1])
+            elif tok in ("-c", "--config") and idx_tok + 1 < len(cmd):
+                kv = str(cmd[idx_tok + 1])
+                if kv.startswith("model="):
+                    cli_models.append(kv.split("=", 1)[1].strip("\"'"))
+                elif kv.startswith("model_reasoning_effort=") or kv.startswith("effort="):
+                    cli_efforts.append(kv.split("=", 1)[1].strip("\"'"))
+            elif tok.startswith("--config="):
+                kv = tok.split("=", 1)[1]
+                if kv.startswith("model="):
+                    cli_models.append(kv.split("=", 1)[1].strip("\"'"))
+                elif kv.startswith("model_reasoning_effort=") or kv.startswith("effort="):
+                    cli_efforts.append(kv.split("=", 1)[1].strip("\"'"))
+
+        if mpol == "harness_default" and (cli_models or eff_model):
+            raise BenchError(
+                "conflicting_model_override",
+                f"$.arms[{i}].executor.command",
+                "model_policy='harness_default' conflicts with an explicit model selector or --model/-m CLI flag",
+                "Remove --model/-m (and model_id) for harness_default, or switch to model_policy: 'requested_model' or 'verified_model'.",
+            )
+        if eff_model and cli_models and any(cm != str(eff_model) for cm in cli_models):
+            raise BenchError(
+                "conflicting_model_override",
+                f"$.arms[{i}].executor.command",
+                f"CLI model override {cli_models!r} conflicts with declared model_id {eff_model!r}",
+                "Align or remove the hardcoded --model/-m flag so the arm selector is authoritative.",
+            )
+        if eff_effort and cli_efforts and any(ce != str(eff_effort) for ce in cli_efforts):
+            raise BenchError(
+                "conflicting_effort_override",
+                f"$.arms[{i}].executor.command",
+                f"CLI effort override {cli_efforts!r} conflicts with declared effort {eff_effort!r}",
+                "Align or remove the hardcoded --effort flag so the arm effort declaration is authoritative.",
+            )
         if "cache_profile" in aobj:
             cp = _req_str(aobj["cache_profile"], f"$.arms[{i}].cache_profile")
             if cp not in ALLOWED_CACHE_PROFILES:
@@ -722,8 +848,27 @@ def get_schemas() -> dict[str, dict[str, Any]]:
                 "suite_path": {"type": "string"},
                 "profile": {"type": "string", "enum": sorted(ALLOWED_ISOLATION_PROFILES)},
                 "seed": {"type": "integer", "minimum": 0},
-                "arms": {"type": "array", "minItems": 1},
+                "arms": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "required": ["name", "executor"],
+                        "properties": {
+                            "name": {"type": "string", "pattern": NAME_RE.pattern},
+                            "model_policy": {"type": "string", "enum": sorted(ALLOWED_MODEL_POLICIES)},
+                            "provider": {"type": "string"},
+                            "model_id": {"type": "string"},
+                            "model_revision": {"type": "string"},
+                            "require_exact_revision": {"type": "boolean"},
+                            "effort": {"type": "string"},
+                            "transcript_mode": {"type": "string", "enum": sorted(ALLOWED_TRANSCRIPT_MODES)},
+                            "executor": {"type": "object", "required": ["kind", "command"]},
+                        },
+                    },
+                },
                 "budgets": {"type": "object"},
+                "pricing_snapshot": {"type": "object"},
             },
         },
         "env_request.schema.json": {
@@ -784,8 +929,15 @@ def get_schemas() -> dict[str, dict[str, Any]]:
             "$id": "https://scout.local/schemas/bench/v1/ledger_attempt.schema.json",
             "title": "Scout Benchmark Attempt Ledger Record (v1)",
             "type": "object",
-            "required": ["schema_version", "run_id", "attempt_id", "arm", "case_id", "status", "eligible", "usage", "verdict"],
-            "properties": {"schema_version": {"const": ATTEMPT_SCHEMA_VERSION}},
+            "required": ["schema_version", "run_id", "attempt_id", "arm", "case_id", "status", "eligible", "verdict"],
+            "properties": {
+                "schema_version": {"const": ATTEMPT_SCHEMA_VERSION},
+                "failure_classification": {"type": "string", "enum": ["none", "product", "infrastructure", "rehearsal"]},
+                "provenance_digest": {"type": ["string", "null"]},
+                "model_identity": {"type": "object"},
+                "trajectory_summary": {"type": ["object", "null"]},
+                "cleanup_errors": {"type": "array"},
+            },
         },
         "report.schema.json": {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -796,6 +948,9 @@ def get_schemas() -> dict[str, dict[str, Any]]:
             "properties": {
                 "schema_version": {"const": REPORT_SCHEMA_VERSION},
                 "promotion_eligible": {"type": "boolean"},
+                "provenance": {"type": "object"},
+                "arms": {"type": "object"},
+                "attempts": {"type": "array"},
             },
         },
         "telemetry_export.schema.json": {
@@ -805,6 +960,49 @@ def get_schemas() -> dict[str, dict[str, Any]]:
             "type": "object",
             "required": ["schema_version", "run_id", "trust_profile", "allowlisted_metrics", "blocked_fields"],
             "properties": {"schema_version": {"const": TELEMETRY_EXPORT_SCHEMA_VERSION}},
+        },
+        "provenance.schema.json": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://scout.local/schemas/bench/v1/provenance.schema.json",
+            "title": "Scout Arm Configuration Provenance Manifest (v1)",
+            "type": "object",
+            "required": [
+                "schema_version",
+                "arm",
+                "semantic_digest",
+                "scout_revision",
+                "experiment_pin",
+                "material_settings",
+                "capabilities_inventory",
+                "host_runtime",
+            ],
+            "properties": {
+                "schema_version": {"const": PROVENANCE_SCHEMA_VERSION},
+                "semantic_digest": {"type": "string", "pattern": SHA256_RE.pattern},
+            },
+        },
+        "trajectory.schema.json": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://scout.local/schemas/bench/v1/trajectory.schema.json",
+            "title": "Scout Portable Attempt Trajectory Event (v1)",
+            "type": "object",
+            "required": [
+                "schema_version",
+                "event_id",
+                "seq",
+                "run_id",
+                "attempt_id",
+                "arm",
+                "case_id",
+                "event_type",
+                "source",
+                "evidence_quality",
+                "payload",
+            ],
+            "properties": {
+                "schema_version": {"const": TRAJECTORY_SCHEMA_VERSION},
+                "evidence_quality": {"type": "string", "enum": ["measured", "derived", "estimated", "unavailable"]},
+            },
         },
     }
 

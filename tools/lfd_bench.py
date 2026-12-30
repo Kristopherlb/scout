@@ -32,8 +32,11 @@ from scout_bench.engine import (  # noqa: E402
     calibrate_suite,
     clean_run,
     conform_suite,
+    format_inspect_text,
     format_report_text,
     generate_cases,
+    inspect_run,
+    replay_runs,
     report_run,
     resume_run,
     run_experiment,
@@ -171,6 +174,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--state-dir", default=None)
     p_rep.add_argument("--format", default="text", choices=["text", "json", "csv"])
     p_rep.add_argument("--json", action="store_true", dest="as_json")
+
+    p_ins = sub.add_parser("inspect", help="Read-only inspection of provenance, trajectories, and token attribution")
+    p_ins.add_argument("--last", action="store_true")
+    p_ins.add_argument("--run-id", default=None)
+    p_ins.add_argument("--attempt", default=None, dest="attempt_id", help="Optional single attempt_id to inspect")
+    p_ins.add_argument("--state-dir", default=None)
+    p_ins.add_argument("--json", action="store_true", dest="as_json")
+
+    p_rpl = sub.add_parser("replay", help="Strictly read-only offline replay of existing Scout run directories")
+    p_rpl.add_argument("--source-run-dir", action="append", required=True, dest="source_run_dirs", help="Existing run directory to replay (repeatable)")
+    p_rpl.add_argument("--out", required=True, help="New disjoint output directory for derived trajectories and summary")
+    p_rpl.add_argument("--transcript-mode", default="metadata_only", choices=["metadata_only", "sanitized_local"])
+    p_rpl.add_argument("--json", action="store_true", dest="as_json")
 
     p_res = sub.add_parser("resume", help="Resume an interrupted run (missing slots only)")
     p_res.add_argument("--last", action="store_true")
@@ -386,6 +402,46 @@ def main(argv: Sequence[str] | None = None) -> int:
                 _emit(as_json=True, command=verb, target=rep["run_id"], status="ok", stage="reported", artifacts=rep)
                 return EXIT_SUCCESS
             _emit(as_json=False, command=verb, target=rep["run_id"], status="ok", stage="reported", artifacts=rep, human_text=format_report_text(rep))
+            return EXIT_SUCCESS
+
+        if args.verb == "inspect":
+            state_dir = args.state_dir or _default_state_dir(hub_root)
+            doc = inspect_run(state_dir, run_id=args.run_id, attempt_id=args.attempt_id)
+            _emit(
+                as_json=as_json,
+                command=verb,
+                target=doc["run_id"],
+                status="ok",
+                stage="inspected",
+                artifacts=doc,
+                human_text=format_inspect_text(doc),
+            )
+            return EXIT_SUCCESS
+
+        if args.verb == "replay":
+            res = replay_runs(
+                args.source_run_dirs,
+                out_dir=args.out,
+                transcript_mode=args.transcript_mode,
+            )
+            tots = res["totals"]
+            text = (
+                f"scout bench replay [{res['capture_mode']}]\n"
+                f"  runs:         {res['source_runs_count']}\n"
+                f"  invocations:  cli={tots['cli_invocations']} metered={tots['metered_invocations']} unmetered={tots['unmetered_invocations']}\n"
+                f"  tokens:       in={tots['input_tokens']} cached={tots['cached_input']} uncached={tots['uncached_input']} out={tots['output_tokens']} known_total={tots['known_total_tokens']}\n"
+                f"  tools:        exec_calls={tots['observable_exec_calls']} tool_calls={tots['observable_tool_calls']}\n"
+                f"  output:       {res['replay_report_path']}"
+            )
+            _emit(
+                as_json=as_json,
+                command=verb,
+                target=res["out_dir"],
+                status="ok",
+                stage="replayed",
+                artifacts=res,
+                human_text=text,
+            )
             return EXIT_SUCCESS
 
         if args.verb == "resume":
