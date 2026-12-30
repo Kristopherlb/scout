@@ -37,6 +37,62 @@ from .isolation import SENTINEL_RE, mark_private_directory
 PROTECTED_QUALIFICATION_SCHEMA_VERSION = "scout.protected-qualification/v1"
 
 
+def evaluate_protected_qualification_decision(
+    *,
+    evaluator_uid: int,
+    expected_candidate_uid: int | None,
+    expected_candidate_gid: int | None,
+    denial_before_exposure_verified: bool,
+    positive_output_passed: bool,
+    exec_returncode: int,
+    exec_obs: dict[str, Any],
+    receipt_clean: bool,
+    cleanup_verified: bool,
+) -> dict[str, Any]:
+    """F06: Pure decision gate requiring execution observations, receipt, denial, and cleanup to agree."""
+    failures: list[str] = []
+    if not denial_before_exposure_verified:
+        failures.append("denial_before_exposure_not_verified")
+    if exec_returncode != 0 or not positive_output_passed:
+        failures.append("positive_surrogate_output_failed")
+    obs_uid = exec_obs.get("euid")
+    obs_gid = exec_obs.get("egid")
+    uid_ok = (
+        isinstance(obs_uid, int)
+        and expected_candidate_uid is not None
+        and obs_uid == expected_candidate_uid
+        and obs_uid != evaluator_uid
+    )
+    gid_ok = (
+        isinstance(obs_gid, int)
+        and expected_candidate_gid is not None
+        and obs_gid == expected_candidate_gid
+    )
+    egress_ok = exec_obs.get("egress_denied") is True
+    fs_hidden_ok = exec_obs.get("private_hub_visible_in_jail") is False
+    if not uid_ok:
+        failures.append(f"execution_uid_mismatch:expected={expected_candidate_uid},observed={obs_uid}")
+    if not gid_ok:
+        failures.append(f"execution_gid_mismatch:expected={expected_candidate_gid},observed={obs_gid}")
+    if not egress_ok:
+        failures.append("execution_egress_denial_not_observed")
+    if not fs_hidden_ok:
+        failures.append("execution_private_hub_exposed_in_jail")
+    if not receipt_clean:
+        failures.append("receipt_sentinel_leak_detected")
+    if not cleanup_verified:
+        failures.append("owned_workspace_cleanup_failed")
+
+    exec_isolation_verified = uid_ok and gid_ok and egress_ok and fs_hidden_ok
+    qualified = len(failures) == 0
+    return {
+        "qualified": qualified,
+        "status": "qualified_pass" if qualified else "failed",
+        "execution_isolation_verified": exec_isolation_verified,
+        "execution_failures": failures,
+    }
+
+
 def _utc_now() -> str:
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -158,10 +214,12 @@ def qualify_and_run_protected_surrogate(
 
     # 1. Check candidate distinct OS user prerequisite
     target_uid: int | None = None
+    target_gid: int | None = None
     if candidate_user:
         try:
             pw = pwd.getpwnam(candidate_user)
             target_uid = int(pw.pw_uid)
+            target_gid = int(pw.pw_gid)
             if target_uid == evaluator_uid:
                 blockers.append(f"candidate_user {candidate_user!r} has same UID ({target_uid}) as evaluator ({evaluator_uid})")
         except KeyError:
@@ -401,19 +459,36 @@ def qualify_and_run_protected_surrogate(
                 exec_proc = subprocess.run(exec_argv, capture_output=True, text=True, timeout=15.0, shell=False)
                 exec_obs = json.loads(exec_proc.stdout.strip()) if exec_proc.returncode == 0 else {}
 
-                # Step D: Candidate exited -> Independent Evaluator verifies output against private truth!
+                # Step D: Candidate exited -> Independent Evaluator verifies output AND actual execution isolation observations!
                 out_path = os.path.join(cand_ws, "output.json")
-                actual = json.load(open(out_path, encoding="utf-8")) if os.path.isfile(out_path) else {}
-                truth = json.load(open(sentinel_file, encoding="utf-8"))
+                actual: dict[str, Any] = {}
+                if os.path.isfile(out_path):
+                    with open(out_path, encoding="utf-8") as fh:
+                        actual = json.load(fh)
+                with open(sentinel_file, encoding="utf-8") as fh:
+                    truth = json.load(fh)
                 passed = actual.get("total") == truth["expected_total"] and exec_proc.returncode == 0
+
+                pre_cleanup_dec = evaluate_protected_qualification_decision(
+                    evaluator_uid=evaluator_uid,
+                    expected_candidate_uid=target_uid,
+                    expected_candidate_gid=target_gid,
+                    denial_before_exposure_verified=denial_before_exposure_verified,
+                    positive_output_passed=passed,
+                    exec_returncode=exec_proc.returncode,
+                    exec_obs=exec_obs,
+                    receipt_clean=True,
+                    cleanup_verified=True,
+                )
+                exec_isolation_verified = pre_cleanup_dec["execution_isolation_verified"]
 
                 # Emit strictly bounded receipt (proving zero sentinel leak!)
                 receipt = emit_bounded_feedback(
                     request_id="req-g6-positive-1",
                     dataset_class=dataset_class,
-                    verdict="PASS" if passed else "FAIL",
-                    aggregate_score=1.0 if passed else 0.0,
-                    raw_failure_categories={} if passed else {"semantic_violation": 1},
+                    verdict="PASS" if (passed and exec_isolation_verified) else "FAIL",
+                    aggregate_score=1.0 if (passed and exec_isolation_verified) else 0.0,
+                    raw_failure_categories={} if (passed and exec_isolation_verified) else {"semantic_violation": 1},
                     known_canaries=[synthetic_sentinel],
                     promotion_eligible=False,  # synthetic surrogate never promotes!
                     exposures_used=commit["exposures_used"],
@@ -427,8 +502,8 @@ def qualify_and_run_protected_surrogate(
                     "qualified_at_utc": _utc_now(),
                     "host_os": sys_name,
                     "isolation_backend": chosen_backend,
-                    "status": "qualified_pass" if (passed and receipt_clean and denial_before_exposure_verified) else "failed",
-                    "qualified": True,
+                    "status": "pending_cleanup",
+                    "qualified": False,
                     "fallback_to_local": False,
                     "evaluator_uid": evaluator_uid,
                     "evaluator_gid": evaluator_gid,
@@ -436,6 +511,14 @@ def qualify_and_run_protected_surrogate(
                     "candidate_gid_observed": exec_obs.get("egid"),
                     "candidate_pid_observed": exec_obs.get("pid"),
                     "denial_before_exposure_verified": denial_before_exposure_verified,
+                    "execution_isolation_verified": exec_isolation_verified,
+                    "execution_failures": [],
+                    "_decision_inputs": {
+                        "passed": passed,
+                        "exec_returncode": exec_proc.returncode,
+                        "exec_obs": exec_obs,
+                        "receipt_clean": receipt_clean,
+                    },
                     "exposures_spent": custodian.get_dataset_status("synthetic-g6-surrogate", "rev-1")["exposures_used"],
                     "candidate_invocations": 1,
                     "probes": {
@@ -460,4 +543,22 @@ def qualify_and_run_protected_surrogate(
         cleanup_verified = not os.path.exists(owned_root)
 
     result["cleanup_verified"] = cleanup_verified
+    # F06: Final qualification requires ALL execution observations + receipt + denial + cleanup to agree!
+    if result.get("status") == "pending_cleanup":
+        di = result.pop("_decision_inputs", {})
+        final_dec = evaluate_protected_qualification_decision(
+            evaluator_uid=evaluator_uid,
+            expected_candidate_uid=target_uid,
+            expected_candidate_gid=target_gid,
+            denial_before_exposure_verified=bool(result.get("denial_before_exposure_verified")),
+            positive_output_passed=bool(di.get("passed")),
+            exec_returncode=int(di.get("exec_returncode", 1)),
+            exec_obs=dict(di.get("exec_obs") or {}),
+            receipt_clean=bool(di.get("receipt_clean")),
+            cleanup_verified=cleanup_verified,
+        )
+        result["qualified"] = final_dec["qualified"]
+        result["status"] = final_dec["status"]
+        result["execution_isolation_verified"] = final_dec["execution_isolation_verified"]
+        result["execution_failures"] = final_dec["execution_failures"]
     return result

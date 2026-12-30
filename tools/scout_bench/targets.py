@@ -6,20 +6,20 @@ Domain-neutral, stdlib-only (Python 3.9+) implementation:
   `model_specialization`, `rl_policy_contract`).
 - `evaluate_specialization_observations`: evaluates matched base-only vs
   specialized observations using consumer-supplied independent serving
-  attestations. Strictly separates:
-  * confirmed served specialization (`served_confirmed`)
-  * configured-only unattested serving (`configured_only`)
-  * wrong adapter loaded (`wrong_adapter`)
-  * deterministic bypass (`deterministic_bypass`)
-  Reports both complete assigned population and confirmed-execution subset,
-  family-clustered paired deltas with uncertainty, and prevents aggregate lift
-  from hiding a mandatory regression (e.g. general-purpose regression).
+  attestations. Strictly enforces:
+  * unique `case_id` membership (duplicate case IDs rejected as `invalid_evidence`)
+  * explicit boolean `base_passed` AND `specialized_passed` (missing outcomes -> `invalid_evidence`)
+  * independent serving attestation for BOTH `observed_served_base_digest` AND
+    `observed_served_adapter_digest` on every `model_invoked` row
+  * mandatory confirmed general-purpose regression coverage (missing -> `invalid_evidence`)
+  * monotonic `calibration_only_non_promotable` enforcement (never overridden)
+  * fail-closed artifact verification when `spec.verified_on_disk` reports missing/unverified files
+  * family-clustered paired deltas with uncertainty and mandatory regression gate.
 - `summarize_m15_economics`: accounts for authoring (planner/creator/rejected),
   environment creation, calibration, participant, and verification spend,
   preserving unknown costs (`None`) and separating cost channels.
-- `build_evidence_reference` / `build_traceability_register`: emits stable,
-  scoped `scout.evidence-ref/v1` references keeping protected case details
-  strictly opaque inside the custodian.
+- `build_evidence_reference`: emits stable, scoped `scout.evidence-ref/v1`
+  references keeping protected case details strictly opaque inside the custodian.
 """
 
 from __future__ import annotations
@@ -140,39 +140,93 @@ def evaluate_specialization_observations(
     max_general_regression: float = -0.05,
     dataset_class: str = "development",
     consumer_promotion_policy_allows: bool = False,
+    expected_case_ids: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """R7 / G7: Evaluate matched base-only vs specialized observations with strict serving attribution.
+    """R7 / G7 / F01: Evaluate matched base-only vs specialized observations fail-closed.
 
-    Each observation row binds:
-      - `case_id`, `source_family_id`, `case_kind` (`ordinary | mutation | refusal | general`)
-      - `base_passed` (bool)
-      - `specialized_passed` (bool)
-      - `execution_path`: `model_invoked | deterministic_bypass | routing_failure`
-      - `configured_adapter_digest`: str | None
-      - `observed_served_adapter_digest`: str | None (from independent serving attestation!)
-      - `observed_served_base_digest`: str | None
+    Enforces:
+    - Non-empty observations with unique `case_id`s and explicit `source_family_id`s.
+    - Explicit boolean `base_passed` AND `specialized_passed` on every row (missing -> `invalid_evidence`).
+    - Independent serving attestation for BOTH `observed_served_base_digest` AND
+      `observed_served_adapter_digest` on every `model_invoked` row.
+    - Mandatory general-purpose regression coverage (`len(general_confirmed) >= 1`).
+    - Monotonic non-promotability when `calibration_only_non_promotable` is True.
+    - Fail-closed rejection when `spec.verified_on_disk` reports missing/unverified artifacts.
+    - Optional immutable dataset membership verification via `expected_case_ids`.
     """
     validated = validate_target_binding(target_binding)
     if validated["target_kind"] != "model_specialization":
         raise BenchError("wrong_target_kind", "target_kind", "requires target_kind='model_specialization'", "Pass a model_specialization binding.")
 
-    expected_base = str(validated["spec"]["base_model_digest"])
-    expected_adapter = str(validated["spec"]["adapter_digest"])
+    spec = validated["spec"]
+    expected_base = str(spec["base_model_digest"])
+    expected_adapter = str(spec["adapter_digest"])
+
+    # Monotonic non-promotability flag (cannot be overridden by dataset_class or caller policy!)
+    calibration_only = bool(
+        spec.get("calibration_only_non_promotable", False)
+        or target_binding.get("calibration_only_non_promotable", False)
+    )
+
+    invalid_reasons: list[str] = []
+
+    # Check disk artifact verification block if present on the binding
+    vod = spec.get("verified_on_disk")
+    if isinstance(vod, Mapping):
+        failed_vod = [k for k, v in sorted(vod.items()) if v is not True]
+        if failed_vod:
+            invalid_reasons.append(f"unverified_target_artifacts:{','.join(failed_vod)}")
+    if bool(spec.get("metadata_only_unverified", False)):
+        invalid_reasons.append("metadata_only_unverified_binding")
+
+    if not observations:
+        invalid_reasons.append("empty_observations")
 
     total_assigned = len(observations)
     confirmed_rows: list[Mapping[str, Any]] = []
     unconfirmed_rows: list[Mapping[str, Any]] = []
     wrong_adapter_cases: list[str] = []
     wrong_base_cases: list[str] = []
+    unconfirmed_base_cases: list[str] = []
     bypass_cases: list[str] = []
     routing_failures: list[str] = []
     configured_only_cases: list[str] = []
+    duplicate_case_ids: list[str] = []
+    missing_outcome_cases: list[str] = []
+    missing_family_cases: list[str] = []
+    seen_case_ids: set[str] = set()
 
-    for row in observations:
-        cid = str(row["case_id"])
+    for idx, row in enumerate(observations):
+        if not isinstance(row, Mapping):
+            invalid_reasons.append(f"malformed_observation_row:{idx}")
+            continue
+        raw_cid = row.get("case_id")
+        cid = str(raw_cid).strip() if isinstance(raw_cid, str) else ""
+        if not cid:
+            invalid_reasons.append(f"missing_case_id:{idx}")
+            continue
+        if cid in seen_case_ids:
+            duplicate_case_ids.append(cid)
+            continue
+        seen_case_ids.add(cid)
+
+        raw_fam = row.get("source_family_id")
+        fam = str(raw_fam).strip() if isinstance(raw_fam, str) else ""
+        if not fam or fam.lower() == "unknown":
+            missing_family_cases.append(cid)
+
+        # Require explicit boolean paired outcomes (never default missing to False!)
+        bp = row.get("base_passed")
+        sp = row.get("specialized_passed")
+        if not isinstance(bp, bool) or not isinstance(sp, bool):
+            missing_outcome_cases.append(cid)
+            unconfirmed_rows.append(row)
+            continue
+
         path = str(row.get("execution_path") or "model_invoked")
         obs_adapter = row.get("observed_served_adapter_digest")
         obs_base = row.get("observed_served_base_digest")
+
         if path == "deterministic_bypass":
             bypass_cases.append(cid)
             continue
@@ -180,37 +234,79 @@ def evaluate_specialization_observations(
             routing_failures.append(cid)
             unconfirmed_rows.append(row)
             continue
-        # Model invoked: verify independent serving attestation!
-        if obs_base is not None and str(obs_base) != expected_base:
+        if path != "model_invoked":
+            invalid_reasons.append(f"unknown_execution_path:{cid}:{path}")
+            unconfirmed_rows.append(row)
+            continue
+
+        # Model invoked: BOTH base and adapter serving attestations are MANDATORY!
+        if not isinstance(obs_base, str) or not obs_base.strip():
+            unconfirmed_base_cases.append(cid)
+            unconfirmed_rows.append(row)
+            continue
+        if obs_base.strip() != expected_base:
             wrong_base_cases.append(cid)
             unconfirmed_rows.append(row)
             continue
-        if obs_adapter is None or str(obs_adapter).strip() == "":
+        if not isinstance(obs_adapter, str) or not obs_adapter.strip():
             configured_only_cases.append(cid)
             unconfirmed_rows.append(row)
             continue
-        if str(obs_adapter) != expected_adapter:
+        if obs_adapter.strip() != expected_adapter:
             wrong_adapter_cases.append(cid)
             unconfirmed_rows.append(row)
             continue
         confirmed_rows.append(row)
 
+    # Immutable dataset membership check when caller/custodian supplies expected_case_ids
+    if expected_case_ids is not None:
+        exp_set = {str(c).strip() for c in expected_case_ids if str(c).strip()}
+        missing_expected = sorted(exp_set - seen_case_ids)
+        extra_unexpected = sorted(seen_case_ids - exp_set)
+        if missing_expected:
+            invalid_reasons.append(f"dataset_membership_missing_cases:{len(missing_expected)}")
+        if extra_unexpected:
+            invalid_reasons.append(f"dataset_membership_unexpected_cases:{len(extra_unexpected)}")
+
+    if duplicate_case_ids:
+        invalid_reasons.append(f"duplicate_case_ids:{len(duplicate_case_ids)}")
+    if missing_outcome_cases:
+        invalid_reasons.append(f"missing_paired_outcomes:{len(missing_outcome_cases)}")
+    if missing_family_cases:
+        invalid_reasons.append(f"missing_source_family_id:{len(missing_family_cases)}")
+    if wrong_adapter_cases:
+        invalid_reasons.append(f"wrong_adapter_detected:{len(wrong_adapter_cases)}")
+    if wrong_base_cases:
+        invalid_reasons.append(f"wrong_base_model_detected:{len(wrong_base_cases)}")
+    if unconfirmed_base_cases:
+        invalid_reasons.append(f"unconfirmed_base_model_serving:{len(unconfirmed_base_cases)}")
+    if configured_only_cases:
+        invalid_reasons.append(f"unconfirmed_adapter_serving_configured_only:{len(configured_only_cases)}")
+
     def _rate(rows: Sequence[Mapping[str, Any]], key: str) -> float | None:
-        if not rows:
+        valid_rows = [r for r in rows if isinstance(r.get(key), bool)]
+        if not valid_rows:
             return None
-        return round(sum(1 for r in rows if bool(r.get(key))) / len(rows), 6)
+        return round(sum(1 for r in valid_rows if r[key] is True) / len(valid_rows), 6)
 
     # Split target cases vs unrelated general-purpose regression cases
-    target_all = [r for r in observations if r.get("case_kind") != "general"]
-    general_all = [r for r in observations if r.get("case_kind") == "general"]
+    target_all = [r for r in observations if isinstance(r, Mapping) and r.get("case_kind") != "general"]
+    general_all = [r for r in observations if isinstance(r, Mapping) and r.get("case_kind") == "general"]
     target_confirmed = [r for r in confirmed_rows if r.get("case_kind") != "general"]
     general_confirmed = [r for r in confirmed_rows if r.get("case_kind") == "general"]
 
-    # Family-clustered paired deltas on confirmed target rows
+    if not general_confirmed:
+        invalid_reasons.append("missing_general_regression_coverage")
+    if not target_confirmed:
+        invalid_reasons.append("no_confirmed_specialized_target_executions")
+
+    # Family-clustered paired deltas on confirmed target rows (unique case_ids already enforced!)
     by_family: dict[str, list[float]] = {}
     for r in target_confirmed:
-        fid = str(r.get("source_family_id") or "unknown")
-        delta = (1.0 if r.get("specialized_passed") else 0.0) - (1.0 if r.get("base_passed") else 0.0)
+        fid = str(r.get("source_family_id") or "").strip()
+        if not fid or fid.lower() == "unknown":
+            continue
+        delta = (1.0 if r["specialized_passed"] else 0.0) - (1.0 if r["base_passed"] else 0.0)
         by_family.setdefault(fid, []).append(delta)
 
     family_deltas = {fid: round(sum(vals) / len(vals), 6) for fid, vals in sorted(by_family.items())}
@@ -223,7 +319,7 @@ def evaluate_specialization_observations(
     else:
         uncertainty_half_width = None
 
-    # General-purpose regression delta (specialized - base on general cases)
+    # General-purpose regression delta (specialized - base on confirmed general cases)
     gen_base = _rate(general_confirmed, "base_passed")
     gen_spec = _rate(general_confirmed, "specialized_passed")
     general_delta = round(gen_spec - gen_base, 6) if (gen_base is not None and gen_spec is not None) else None
@@ -238,39 +334,38 @@ def evaluate_specialization_observations(
         else None
     )
 
-    blockers: list[str] = []
-    if wrong_adapter_cases:
-        blockers.append(f"wrong_adapter_detected:{len(wrong_adapter_cases)}")
-    if wrong_base_cases:
-        blockers.append(f"wrong_base_model_detected:{len(wrong_base_cases)}")
-    if configured_only_cases:
-        blockers.append(f"unconfirmed_adapter_serving_configured_only:{len(configured_only_cases)}")
+    product_blockers: list[str] = []
     if routing_failures:
-        blockers.append(f"routing_failures:{len(routing_failures)}")
+        product_blockers.append(f"routing_failures:{len(routing_failures)}")
     if general_delta is not None and general_delta < max_general_regression:
-        blockers.append(f"mandatory_general_regression:{general_delta:.4f}<{max_general_regression:.4f}")
-    if confirmed_lift is None:
-        blockers.append("no_confirmed_specialized_target_executions")
-    elif confirmed_lift < min_lift_over_base:
-        blockers.append(f"insufficient_confirmed_lift:{confirmed_lift:.4f}<{min_lift_over_base:.4f}")
+        product_blockers.append(f"mandatory_general_regression:{general_delta:.4f}<{max_general_regression:.4f}")
+    if confirmed_lift is not None and confirmed_lift < min_lift_over_base:
+        product_blockers.append(f"insufficient_confirmed_lift:{confirmed_lift:.4f}<{min_lift_over_base:.4f}")
 
-    # Mandatory regression NEVER hidden by aggregate improvement!
-    if wrong_adapter_cases or wrong_base_cases or configured_only_cases:
+    all_blockers = list(invalid_reasons) + list(product_blockers)
+
+    if invalid_reasons:
         verdict_status = "invalid_evidence"
         passed = False
-    elif blockers:
+        eval_valid = False
+    elif product_blockers:
         verdict_status = "fail"
         passed = False
+        eval_valid = True
     else:
         verdict_status = "pass"
         passed = True
+        eval_valid = True
 
-    # Calibration / development datasets can NEVER promote regardless of pass!
+    # Monotonic promotion gate: calibration-only bindings, non-sealed datasets, or invalid evidence NEVER promote!
     promotion_eligible = bool(
-        passed
+        eval_valid
+        and passed
+        and not calibration_only
         and dataset_class == "sealed_confirmation"
         and consumer_promotion_policy_allows
         and len(fam_vals) >= 2
+        and len(general_confirmed) >= 1
     )
 
     return {
@@ -279,14 +374,21 @@ def evaluate_specialization_observations(
         "target_id": validated["target_id"],
         "binding_digest": validated["binding_digest"],
         "dataset_class": dataset_class,
+        "calibration_only_non_promotable": calibration_only,
+        "eval_valid": eval_valid,
         "verdict_status": verdict_status,
         "passed": passed,
         "promotion_eligible": promotion_eligible,
-        "blockers": blockers,
+        "invalid_reasons": invalid_reasons,
+        "blockers": all_blockers,
         "attribution": {
             "total_assigned_cases": total_assigned,
+            "unique_case_count": len(seen_case_ids),
+            "duplicate_case_count": len(duplicate_case_ids),
+            "missing_paired_outcome_count": len(missing_outcome_cases),
             "confirmed_adapter_served_count": len(confirmed_rows),
             "configured_only_unconfirmed_count": len(configured_only_cases),
+            "unconfirmed_base_model_count": len(unconfirmed_base_cases),
             "wrong_adapter_count": len(wrong_adapter_cases),
             "wrong_base_model_count": len(wrong_base_cases),
             "deterministic_bypass_count": len(bypass_cases),
@@ -294,6 +396,7 @@ def evaluate_specialization_observations(
             "wrong_adapter_cases": wrong_adapter_cases,
             "deterministic_bypass_cases": bypass_cases,
             "configured_only_cases": configured_only_cases,
+            "duplicate_case_ids": duplicate_case_ids,
         },
         "complete_assigned_population": {
             "target_count": len(target_all),

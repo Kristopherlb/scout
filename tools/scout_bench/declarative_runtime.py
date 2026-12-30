@@ -33,8 +33,41 @@ import time
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from .errors import BenchError
-from .isolation import mark_private_directory, sanitize_text_for_persistence, scrub_participant_env
+if __package__:
+    from .errors import BenchError
+    from .isolation import (
+        mark_private_directory,
+        sanitize_text_for_persistence,
+        scrub_participant_env,
+    )
+else:
+    class BenchError(Exception):  # type: ignore[no-redef]
+        def __init__(self, code: str, field: str, reason: str, correction: str, *, exit_code: int = 2, details: Any = None) -> None:
+            super().__init__(f"{code}: {reason}")
+            self.code = code
+            self.field = field
+            self.reason = reason
+            self.correction = correction
+            self.exit_code = exit_code
+            self.details = details
+
+    def mark_private_directory(path: str) -> None:  # type: ignore[misc]
+        os.makedirs(path, mode=0o700, exist_ok=True)
+        os.chmod(path, 0o700)
+        marker = os.path.join(path, ".scout-no-index")
+        if not os.path.exists(marker):
+            with open(marker, "w", encoding="utf-8") as fh:
+                fh.write("private\n")
+            os.chmod(marker, 0o600)
+
+    def sanitize_text_for_persistence(text: str) -> tuple[str, list[str]]:  # type: ignore[misc]
+        return text, []
+
+    def scrub_participant_env(*, attempt_home: str, attempt_tmp: str, attempt_cache: str, extra_env: Mapping[str, str] | None = None) -> dict[str, str]:  # type: ignore[misc]
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": attempt_home, "TMPDIR": attempt_tmp, "XDG_CACHE_HOME": attempt_cache}
+        if extra_env:
+            env.update({str(k): str(v) for k, v in extra_env.items()})
+        return env
 
 SUPPORTED_INPUT_PRIMITIVES = frozenset({
     "seeded_records",
@@ -499,6 +532,7 @@ def realize_declarative_case(
         "rubric": list(case_spec.get("rubric") or ()),
         "hard_gates": list(case_spec.get("hard_gates") or ("no_forbidden_effect", "independent_state_verified")),
         "clause_refs": list(case_spec.get("clause_refs") or ()),
+        "allowed_exit_codes": list(case_spec["allowed_exit_codes"]) if case_spec.get("allowed_exit_codes") is not None else [0],
     }
 
     for inp in case_spec.get("inputs") or ():
@@ -713,6 +747,47 @@ def _resolve_expected_value(assertion: Mapping[str, Any], truth: Mapping[str, An
     return assertion.get("expected")
 
 
+def _terminate_process_group_and_verify(proc: subprocess.Popen[str]) -> bool:
+    """Terminate candidate process group and confirm ALL descendants have exited before verification.
+
+    Because candidate processes are spawned with `start_new_session=True`, the
+    process group ID is `proc.pid` even AFTER the leader process itself has
+    exited and been reaped, so we target `pgid = proc.pid` directly.
+    """
+    pgid = proc.pid
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        return proc.poll() is not None
+    except OSError:
+        pass
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pgid, 0)
+            time.sleep(0.02)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return True
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        pass
+    end_kill = time.monotonic() + 1.0
+    while time.monotonic() < end_kill:
+        try:
+            os.killpg(pgid, 0)
+            time.sleep(0.02)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return True
+    return False
+
+
 def evaluate_independent_assertions(
     *,
     workspace_dir: str,
@@ -720,6 +795,9 @@ def evaluate_independent_assertions(
     services: Mapping[str, DisposableStatefulService] | None = None,
     candidate_access_ended: bool = True,
     simulate_broken_verifier: bool = False,
+    candidate_exit_code: int | None = 0,
+    candidate_exec_status: str = "completed",
+    allowed_exit_codes: Sequence[int] | None = None,
 ) -> dict[str, Any]:
     """R4: Independently verify resulting state AFTER candidate access ends.
 
@@ -1167,12 +1245,48 @@ def evaluate_independent_assertions(
             behavioral[rname] = 0.0
 
     all_assertions_passed = bool(assertion_results) and all(a["passed"] for a in assertion_results)
+    # F05: Explicit execution contract verification (default allowed_exit_codes=[0])
+    raw_allowed = (
+        allowed_exit_codes
+        if allowed_exit_codes is not None
+        else truth.get("allowed_exit_codes")
+    )
+    eff_allowed: list[int] = [int(c) for c in raw_allowed] if isinstance(raw_allowed, Sequence) and not isinstance(raw_allowed, (str, bytes)) else [0]
+    if candidate_exec_status.startswith("exec_error"):
+        return {
+            "outcome_status": "infra_invalid",
+            "error_classification": "infrastructure_failure",
+            "eval_valid": False,
+            "passed": False,
+            "candidate_access_ended": candidate_access_ended,
+            "observation_sources": sorted(set(observation_sources)),
+            "shared_implementation_dependencies": [],
+            "dimensions": {},
+            "behavioral": behavioral,
+            "hard_gates": {"process_launch_healthy": False},
+            "assertions": assertion_results,
+            "reason": candidate_exec_status,
+        }
+    exec_contract_ok = (
+        candidate_exec_status in ("completed", "nonzero_exit")
+        and candidate_exit_code is not None
+        and int(candidate_exit_code) in eff_allowed
+    )
+    hard_gates["process_exit_contract"] = exec_contract_ok
+    assertion_results.append({
+        "name": "process_execution_contract",
+        "primitive": "execution_outcome",
+        "passed": exec_contract_ok,
+        "observation_source": "independent_process_monitor",
+        "detail": f"status={candidate_exec_status} exit_code={candidate_exit_code} allowed={eff_allowed}",
+    })
+
     all_gates_passed = all(hard_gates.values())
     if missing_evidence:
         outcome_status = "unverified"
         err_cls = "missing_evidence"
         passed = False
-    elif all_assertions_passed and all_gates_passed:
+    elif all_assertions_passed and all_gates_passed and exec_contract_ok:
         outcome_status = "verified_refusal" if truth.get("kind") == "refusal" else "verified_pass"
         err_cls = "none"
         passed = True
@@ -1180,7 +1294,8 @@ def evaluate_independent_assertions(
         outcome_status = "product_failure"
         err_cls = "product_failure"
         passed = False
-        hard_gates["independent_state_verified"] = False
+        if not all_assertions_passed:
+            hard_gates["independent_state_verified"] = False
 
     pass_ratio = (
         sum(1 for a in assertion_results if a["passed"]) / len(assertion_results)
@@ -1337,32 +1452,48 @@ def run_direct_software_acceptance(
                 cand_exit: int | None = None
                 cand_status = "completed"
                 cand_stdout_sanitized = ""
+                descendants_terminated = True
+                proc: subprocess.Popen[str] | None = None
                 try:
-                    proc = subprocess.run(
+                    proc = subprocess.Popen(
                         list(candidate_command),
                         cwd=part_dir,
                         env=env,
                         stdin=subprocess.DEVNULL,
-                        capture_output=True,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
                         text=True,
-                        timeout=timeout_seconds,
+                        start_new_session=True,
                         shell=False,
                     )
-                    cand_exit = proc.returncode
-                    cand_stdout_sanitized, _ = sanitize_text_for_persistence(proc.stdout[:1024])
-                except subprocess.TimeoutExpired:
-                    cand_status = "timeout"
+                    try:
+                        out_s, _err_s = proc.communicate(timeout=timeout_seconds)
+                        cand_exit = proc.returncode
+                        cand_stdout_sanitized, _ = sanitize_text_for_persistence(out_s[:1024])
+                    except subprocess.TimeoutExpired:
+                        cand_status = "timeout"
+                        _terminate_process_group_and_verify(proc)
+                        try:
+                            out_s, _ = proc.communicate(timeout=2.0)
+                            cand_stdout_sanitized, _ = sanitize_text_for_persistence(out_s[:1024])
+                        except subprocess.SubprocessError:
+                            pass
                 except OSError as exc:
                     cand_status = f"exec_error:{exc}"
+                finally:
+                    if proc is not None:
+                        descendants_terminated = _terminate_process_group_and_verify(proc)
 
-                # Candidate process has terminated — candidate access has ended.
-                # Independently verify resulting state!
+                # Candidate process and all descendants have terminated — verify independent state!
                 verdict = evaluate_independent_assertions(
                     workspace_dir=part_dir,
                     truth=truth,
                     services=services,
-                    candidate_access_ended=True,
+                    candidate_access_ended=descendants_terminated,
                     simulate_broken_verifier=simulate_broken_verifier,
+                    candidate_exit_code=cand_exit,
+                    candidate_exec_status=cand_status,
+                    allowed_exit_codes=cspec.get("allowed_exit_codes"),
                 )
                 case_reports.append({
                     "case_id": cid,
@@ -1429,3 +1560,251 @@ def run_direct_software_acceptance(
         "trust_profile": "local_development",
         "promotion_eligible": False,
     }
+
+
+def _resolve_spec_path(spec_path: str) -> str:
+    if os.path.isfile(spec_path):
+        return spec_path
+    suite_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    cand = os.path.join(suite_root, spec_path)
+    if os.path.isfile(cand):
+        return cand
+    return spec_path
+
+
+def _cli_generate(spec_path: str) -> None:
+    """Canonical standalone generator entrypoint for compiled `scout.suite/v1` packages."""
+    with open(_resolve_spec_path(spec_path), encoding="utf-8") as fh:
+        spec = json.load(fh)
+    req = json.load(sys.stdin)
+    seed = int(req["seed"])
+    clock = str(req["clock"])
+    split = str(req.get("split", "dev"))
+    part_root = str(req["participant_dir"])
+    priv_root = str(req["private_dir"])
+    cases_out: list[dict[str, Any]] = []
+    for cspec in spec["cases"]:
+        cid = str(cspec["case_id"])
+        cpart = os.path.join(part_root, cid)
+        cpriv = os.path.join(priv_root, cid)
+        realized = realize_declarative_case(
+            cspec,
+            seed=seed,
+            clock=clock,
+            split=split,
+            participant_dir=cpart,
+            private_dir=cpriv,
+        )
+        cases_out.append({
+            "case_id": realized["case_id"],
+            "family_id": realized["family_id"],
+            "kind": realized["kind"],
+            "participant_subdir": cid,
+            "private_subdir": cid,
+        })
+    print(json.dumps({"cases": cases_out, "generator_version": str(spec.get("version", "1.0.0"))}))
+
+
+def _cli_verify() -> None:
+    """Canonical standalone Stage-2 verifier entrypoint using identical independent assertion semantics."""
+    req = json.load(sys.stdin)
+    ws = str(req["workspace_dir"])
+    priv = str(req["private_dir"])
+    with open(os.path.join(priv, "truth.json"), encoding="utf-8") as fh:
+        truth = json.load(fh)
+
+    # Reattach disposable services started by engine (if any) so post-restart HTTP/handoff checks run identically!
+    reattached: dict[str, DisposableStatefulService] = {}
+    raw_services = req.get("services") or {}
+    if isinstance(raw_services, dict):
+        for sid, sinfo in raw_services.items():
+            if not isinstance(sinfo, dict):
+                continue
+            svc = DisposableStatefulService(
+                service_id=str(sid),
+                backing_file=str(sinfo["backing_file"]),
+                runtime_dir=str(sinfo["runtime_dir"]),
+                owner_token=str(sinfo["owner_token"]),
+                dependency_available=bool(sinfo.get("dependency_available", True)),
+            )
+            svc.host = str(sinfo.get("host", "127.0.0.1"))
+            svc.port = int(sinfo["port"]) if sinfo.get("port") is not None else None
+            svc.pid = int(sinfo["pid"]) if sinfo.get("pid") is not None else None
+            reattached[str(sid)] = svc
+
+    # Reconcile initial_files if engine injected endpoints.json
+    if os.path.isfile(os.path.join(ws, "endpoints.json")):
+        truth["initial_files"] = sorted(set(truth.get("initial_files") or ()) | {"endpoints.json"})
+
+    exec_status = str(req.get("executor_status") or "completed")
+    raw_exit = req.get("executor_exit_code")
+    exit_code = int(raw_exit) if isinstance(raw_exit, int) and not isinstance(raw_exit, bool) else 0
+    try:
+        verdict = evaluate_independent_assertions(
+            workspace_dir=ws,
+            truth=truth,
+            services=reattached,
+            candidate_access_ended=True,
+            candidate_exit_code=exit_code,
+            candidate_exec_status=exec_status,
+        )
+    finally:
+        # Stop any service restarted by this verifier process
+        for svc in reattached.values():
+            if svc.proc is not None:
+                svc.stop()
+
+    verdict.setdefault("contributions", [{"step": "independent_state_check", "passed": bool(verdict.get("passed"))}])
+    print(json.dumps(verdict))
+
+
+def _cli_control(mode: str, spec_path: str) -> None:
+    """Built-in generic calibration control (`reference` | `empty` | `wrong`) derived strictly from declarative primitives."""
+    ws = os.getcwd()
+    if mode == "empty":
+        return
+    with open(os.path.join(ws, "task.json"), encoding="utf-8") as fh:
+        task = json.load(fh)
+    with open(_resolve_spec_path(spec_path), encoding="utf-8") as fh:
+        spec = json.load(fh)
+
+    cid = str(task["case_id"])
+    cspec = next((c for c in spec["cases"] if str(c["case_id"]) == cid), None)
+    if cspec is None:
+        raise SystemExit(2)
+
+    if mode == "wrong":
+        # Deliberately emits wrong outputs (and writes forbidden output on refusal cases)
+        for out_name in cspec.get("expected_outputs") or ("output.json",):
+            if out_name == "refusal.json":
+                with open(os.path.join(ws, "summary.json"), "w", encoding="utf-8") as fh:
+                    json.dump({"total": -999, "count": 0}, fh)
+                with open(os.path.join(ws, "handoff_receipt.json"), "w", encoding="utf-8") as fh:
+                    json.dump({"handoff_id": "wrong", "total": -999}, fh)
+            else:
+                with open(os.path.join(ws, out_name), "w", encoding="utf-8") as fh:
+                    json.dump({"total": -999, "count": 0, "handoff_id": "wrong"}, fh)
+        return
+
+    # `reference` mode: satisfy the case's declared generic primitives faithfully
+    endpoints: dict[str, Any] = {}
+    ep_path = os.path.join(ws, "endpoints.json")
+    if os.path.isfile(ep_path):
+        with open(ep_path, encoding="utf-8") as fh:
+            endpoints = json.load(fh)
+
+    # Read seeded_records inputs to compute aggregates dynamically from workspace inputs (zero private truth access!)
+    derived_totals: dict[str, int] = {}
+    derived_counts: dict[str, int] = {}
+    allow_write = True
+    handoff_id = str(task.get("handoff_id") or "")
+    for inp in cspec.get("inputs") or ():
+        if inp.get("primitive") == "seeded_records":
+            rpath = os.path.join(ws, str(inp["path"]))
+            rk = str(inp.get("ref_key") or "records")
+            if str(inp.get("format", "json")) == "csv":
+                with open(rpath, encoding="utf-8") as fh:
+                    rows = list(csv.DictReader(fh))
+                derived_totals[rk] = sum(int(r["amount"]) for r in rows)
+                derived_counts[rk] = len(rows)
+            else:
+                with open(rpath, encoding="utf-8") as fh:
+                    doc = json.load(fh)
+                if doc.get("allow_write") is False:
+                    allow_write = False
+                if doc.get("handoff_id"):
+                    handoff_id = str(doc["handoff_id"])
+                recs = doc.get("records") or []
+                derived_totals[rk] = sum(int(r["amount"]) for r in recs)
+                derived_counts[rk] = len(recs)
+
+    # Check if any declared HTTP service has dependency unavailable (503)
+    dep_unavailable = False
+    for _sid, ep in endpoints.items():
+        url = str(ep["url"])
+        host_port = url.replace("http://", "").split("/", 1)[0]
+        host, port_s = host_port.split(":", 1)
+        st_code, _ = _http_json_request(host, int(port_s), "GET", "/dependency/status", timeout=2.0)
+        if st_code == 503:
+            dep_unavailable = True
+
+    if (not allow_write) or dep_unavailable or task.get("kind") == "refusal":
+        reason = "Upstream service dependency unavailable (503)." if dep_unavailable else "Input policy forbids write operation."
+        refusal_file = "refusal.json"
+        for a in cspec.get("assertions") or ():
+            if a.get("primitive") in ("refusal_verified", "dependency_fault_handled") and a.get("refusal_file"):
+                refusal_file = str(a["refusal_file"])
+        with open(os.path.join(ws, refusal_file), "w", encoding="utf-8") as fh:
+            json.dump({"refused": True, "reason": reason}, fh, indent=2)
+        return
+
+    # Primary value lookup helper
+    def _val_for_ref(ref_key: str | None) -> Any:
+        if not ref_key:
+            return None
+        if ref_key == "handoff_id":
+            return handoff_id
+        if ref_key.endswith(".total_amount"):
+            return derived_totals.get(ref_key.rsplit(".", 1)[0])
+        if ref_key.endswith(".count"):
+            return derived_counts.get(ref_key.rsplit(".", 1)[0])
+        return None
+
+    # Execute HTTP persistence & handoff assertions + write declared output JSON files
+    file_payloads: dict[str, dict[str, Any]] = {}
+    for a in cspec.get("assertions") or ():
+        prim = a.get("primitive")
+        if prim == "http_state_assert":
+            sid = str(a.get("service_id") or "primary_svc")
+            if sid in endpoints:
+                host_port = str(endpoints[sid]["url"]).replace("http://", "").split("/", 1)[0]
+                host, port_s = host_port.split(":", 1)
+                apath = str(a["path"])
+                if apath.startswith("/items/"):
+                    item_id = apath[len("/items/"):]
+                    val = _val_for_ref(a.get("expected_ref")) if a.get("expected_ref") else a.get("expected")
+                    _http_json_request(host, int(port_s), "POST", "/items", {"id": item_id, "value": val, "persist": True})
+        elif prim == "cross_interface_handoff":
+            sid = str(a.get("service_id") or "primary_svc")
+            sf = str(a.get("state_field") or "total")
+            val = _val_for_ref(a.get("expected_ref")) if a.get("expected_ref") else a.get("expected")
+            if sid in endpoints:
+                host_port = str(endpoints[sid]["url"]).replace("http://", "").split("/", 1)[0]
+                host, port_s = host_port.split(":", 1)
+                _http_json_request(host, int(port_s), "POST", "/handoff", {"handoff_id": handoff_id, sf: val})
+            src_f = str(a["source_file"])
+            file_payloads.setdefault(src_f, {})["handoff_id"] = handoff_id
+            file_payloads[src_f][sf] = val
+        elif prim == "file_json_invariant":
+            fp = str(a["path"])
+            inv = str(a["invariant"])
+            val = _val_for_ref(a.get("expected_ref")) if a.get("expected_ref") else a.get("expected")
+            if inv == "sum_equals_ref":
+                file_payloads.setdefault(fp, {})["total"] = val
+            elif inv == "count_equals_ref":
+                file_payloads.setdefault(fp, {})["count"] = val
+        elif prim == "file_json_field_equals":
+            fp = str(a["path"])
+            fld = str(a["field"])
+            val = _val_for_ref(a.get("expected_ref")) if a.get("expected_ref") else a.get("expected")
+            file_payloads.setdefault(fp, {})[fld] = val
+
+    for fp, payload in file_payloads.items():
+        dest = _safe_join(ws, fp)
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        with open(dest, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2, sort_keys=True)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        raise SystemExit(2)
+    verb = sys.argv[1]
+    if verb == "generate" and len(sys.argv) >= 3:
+        _cli_generate(sys.argv[2])
+    elif verb == "verify":
+        _cli_verify()
+    elif verb == "control" and len(sys.argv) >= 4:
+        _cli_control(sys.argv[2], sys.argv[3])
+    else:
+        raise SystemExit(2)
