@@ -1,0 +1,13 @@
+[task]
+name = "synthetic-inventory-normalize"
+version = "1.0.0"
+
+[metadata]
+license = "Apache-2.0"
+source_family = "harbor-synthetic-inventory"
+difficulty = "easy"
+
+[environment]
+cpus = 1
+memory_mb = 512
+storage_mb = 512

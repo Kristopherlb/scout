@@ -308,6 +308,62 @@
       "enforcement": "ci",
       "severity": "FAIL",
       "evidence": "python3 -m unittest tools.tests.test_walkthrough.TestPublicWalkthrough.test_release_workflow_keeps_required_jobs_blocking"
+    },
+    {
+      "control_id": "SCOUT-GEN-001",
+      "requirement": "rac/requirements/scout-m15-generation-and-holdouts.md#REQ-001",
+      "enforcement": "ci",
+      "severity": "FAIL",
+      "evidence": "python3 -m unittest tools.tests.test_bench_m15_authoring.TestM15SourceDiscoveryAndPlanning"
+    },
+    {
+      "control_id": "SCOUT-GEN-002",
+      "requirement": "rac/requirements/scout-m15-generation-and-holdouts.md#REQ-002",
+      "enforcement": "ci",
+      "severity": "FAIL",
+      "evidence": "python3 -m unittest tools.tests.test_bench_m15_authoring.TestM15GenerationAndHarborImport"
+    },
+    {
+      "control_id": "SCOUT-GEN-003",
+      "requirement": "rac/requirements/scout-m15-generation-and-holdouts.md#REQ-003",
+      "enforcement": "ci",
+      "severity": "FAIL",
+      "evidence": "python3 -m unittest tools.tests.test_bench_m15_software_acceptance.TestM15DirectSoftwareAcceptance.test_rebuild_twice_reset_and_cleanup"
+    },
+    {
+      "control_id": "SCOUT-GEN-004",
+      "requirement": "rac/requirements/scout-m15-generation-and-holdouts.md#REQ-004",
+      "enforcement": "ci",
+      "severity": "FAIL",
+      "evidence": "python3 -m unittest tools.tests.test_bench_m15_software_acceptance.TestM15DirectSoftwareAcceptance"
+    },
+    {
+      "control_id": "SCOUT-GEN-005",
+      "requirement": "rac/requirements/scout-m15-generation-and-holdouts.md#REQ-005",
+      "enforcement": "ci",
+      "severity": "FAIL",
+      "evidence": "python3 -m unittest tools.tests.test_bench_m15_custodian.TestM15CustodianLifecycleAndConcurrency"
+    },
+    {
+      "control_id": "SCOUT-GEN-006",
+      "requirement": "rac/requirements/scout-m15-generation-and-holdouts.md#REQ-006",
+      "enforcement": "ci",
+      "severity": "FAIL",
+      "evidence": "python3 -m unittest tools.tests.test_bench_m15_custodian.TestM15ProtectedIsolationContract"
+    },
+    {
+      "control_id": "SCOUT-GEN-007",
+      "requirement": "rac/requirements/scout-m15-generation-and-holdouts.md#REQ-007",
+      "enforcement": "ci",
+      "severity": "FAIL",
+      "evidence": "python3 -m unittest tools.tests.test_bench_m15_targets_economics.TestM15TargetsAndSpecialization"
+    },
+    {
+      "control_id": "SCOUT-GEN-008",
+      "requirement": "rac/requirements/scout-m15-generation-and-holdouts.md#REQ-008",
+      "enforcement": "ci",
+      "severity": "FAIL",
+      "evidence": "python3 -m unittest tools.tests.test_bench_m15_targets_economics.TestM15EconomicsAndEvidenceRefs"
     }
   ]
 }
