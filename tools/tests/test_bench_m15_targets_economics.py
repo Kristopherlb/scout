@@ -15,9 +15,11 @@ if TOOLS_DIR not in sys.path:
 
 from scout_bench.schemas import export_schemas, get_schemas  # noqa: E402
 from scout_bench.targets import (  # noqa: E402
+    build_evaluation_population_manifest,
     build_evidence_reference,
     evaluate_specialization_observations,
     summarize_m15_economics,
+    validate_evaluation_population_manifest,
     validate_target_binding,
 )
 
@@ -232,6 +234,158 @@ class TestM15TargetsAndSpecialization(unittest.TestCase):
         )
         self.assertEqual(res_membership["verdict_status"], "invalid_evidence")
         self.assertTrue(any("dataset_membership_missing_cases" in r for r in res_membership["invalid_reasons"]))
+
+    def test_m15_r04_authoritative_population_manifest_all_membership_invariants_and_cli(self) -> None:
+        """M15-R04: Enforce authoritative population manifest across Python + CLI for drop, dup, extra, swap, partial, control, reorder & replacement."""
+        import subprocess
+
+        base_sha = "1" * 96
+        adapter_sha = "2" * 96
+        pop_cases = [
+            {"case_id": "c1", "source_family_id": "fam-a", "case_kind": "ordinary", "required_control": False},
+            {"case_id": "c2", "source_family_id": "fam-b", "case_kind": "ordinary", "required_control": False},
+            {"case_id": "m1", "source_family_id": "fam-c", "case_kind": "mutation", "required_control": False},
+            {"case_id": "g1", "source_family_id": "general_control", "case_kind": "general", "required_control": True},
+        ]
+        pop_manifest = build_evaluation_population_manifest(
+            dataset_id="public-contract-fixture",
+            dataset_revision="v1",
+            cases=pop_cases,
+            source_manifest_digest="a" * 96,
+            frozen_before_execution=True,
+        )
+        vpop = validate_evaluation_population_manifest(pop_manifest)
+        self.assertEqual(vpop["case_count"], 4)
+
+        binding = {
+            "schema_version": "scout.target-binding/v1",
+            "target_id": "spec-pop-test",
+            "target_kind": "model_specialization",
+            "spec": {
+                "base_model_digest": base_sha,
+                "adapter_digest": adapter_sha,
+                "serving_scale": 1.0,
+                "runtime": "local-shim",
+                "tokenizer_digest": "3" * 64,
+                "routing_policy": "slot_router",
+                "calibration_only_non_promotable": True,
+                "expected_population_digest": pop_manifest["population_digest"],
+            },
+        }
+        good_obs = [
+            {"case_id": "c1", "source_family_id": "fam-a", "case_kind": "ordinary", "base_passed": False, "specialized_passed": True, "execution_path": "model_invoked", "observed_served_base_digest": base_sha, "observed_served_adapter_digest": adapter_sha},
+            {"case_id": "c2", "source_family_id": "fam-b", "case_kind": "ordinary", "base_passed": False, "specialized_passed": True, "execution_path": "model_invoked", "observed_served_base_digest": base_sha, "observed_served_adapter_digest": adapter_sha},
+            {"case_id": "m1", "source_family_id": "fam-c", "case_kind": "mutation", "base_passed": False, "specialized_passed": True, "execution_path": "model_invoked", "observed_served_base_digest": base_sha, "observed_served_adapter_digest": adapter_sha},
+            {"case_id": "g1", "source_family_id": "general_control", "case_kind": "general", "base_passed": True, "specialized_passed": True, "execution_path": "model_invoked", "observed_served_base_digest": base_sha, "observed_served_adapter_digest": adapter_sha},
+        ]
+
+        # 1. Exact authoritative population passes (qualifying=True, promotion_eligible=False due to calibration_only)
+        res_ok = evaluate_specialization_observations(
+            target_binding=binding,
+            observations=good_obs,
+            population_manifest=pop_manifest,
+            dataset_class="sealed_confirmation",
+            consumer_promotion_policy_allows=True,
+        )
+        self.assertEqual(res_ok["verdict_status"], "pass")
+        self.assertTrue(res_ok["qualifying"])
+        self.assertFalse(res_ok["promotion_eligible"])
+        self.assertTrue(res_ok["population_membership"]["authoritative_manifest_verified"])
+
+        # 2. Pure reordering preserves exact verdict & metrics
+        res_reord = evaluate_specialization_observations(
+            target_binding=binding,
+            observations=list(reversed(good_obs)),
+            population_manifest=pop_manifest,
+            dataset_class="development",
+        )
+        self.assertEqual(res_reord["verdict_status"], "pass")
+        self.assertEqual(res_reord["confirmed_execution_subset"], res_ok["confirmed_execution_subset"])
+        self.assertEqual(res_reord["family_clustered_paired"], res_ok["family_clustered_paired"])
+
+        # 3. Dropped 1 case -> invalid_evidence
+        res_drop = evaluate_specialization_observations(target_binding=binding, observations=good_obs[:-1], population_manifest=pop_manifest)
+        self.assertEqual(res_drop["verdict_status"], "invalid_evidence")
+        self.assertTrue(any("dataset_membership_missing_cases" in r for r in res_drop["invalid_reasons"]))
+
+        # 4. Duplicate case -> invalid_evidence
+        res_dup = evaluate_specialization_observations(target_binding=binding, observations=good_obs + [good_obs[0]], population_manifest=pop_manifest)
+        self.assertEqual(res_dup["verdict_status"], "invalid_evidence")
+        self.assertTrue(any("duplicate_case_ids" in r for r in res_dup["invalid_reasons"]))
+
+        # 5. Extra case -> invalid_evidence
+        extra = dict(good_obs[0], case_id="c-extra")
+        res_extra = evaluate_specialization_observations(target_binding=binding, observations=good_obs + [extra], population_manifest=pop_manifest)
+        self.assertEqual(res_extra["verdict_status"], "invalid_evidence")
+        self.assertTrue(any("dataset_membership_unexpected_cases" in r for r in res_extra["invalid_reasons"]))
+
+        # 6. Swapped / relabeled family -> invalid_evidence
+        swapped = list(good_obs)
+        swapped[0] = dict(good_obs[0], source_family_id="fam-b")
+        swapped[1] = dict(good_obs[1], source_family_id="fam-a")
+        res_swap = evaluate_specialization_observations(target_binding=binding, observations=swapped, population_manifest=pop_manifest)
+        self.assertEqual(res_swap["verdict_status"], "invalid_evidence")
+        self.assertTrue(any("dataset_membership_family_mismatch" in r for r in res_swap["invalid_reasons"]))
+
+        # 7. Partial pair (missing baseline) -> invalid_evidence
+        partial = list(good_obs)
+        partial[0] = dict(good_obs[0], base_passed=None)
+        res_part = evaluate_specialization_observations(target_binding=binding, observations=partial, population_manifest=pop_manifest)
+        self.assertEqual(res_part["verdict_status"], "invalid_evidence")
+        self.assertTrue(any("missing_paired_outcomes" in r for r in res_part["invalid_reasons"]))
+
+        # 8. Omitted/unconfirmed required control -> invalid_evidence
+        unconf_ctrl = list(good_obs)
+        unconf_ctrl[3] = dict(good_obs[3], observed_served_adapter_digest=None)
+        res_ctrl = evaluate_specialization_observations(target_binding=binding, observations=unconf_ctrl, population_manifest=pop_manifest)
+        self.assertEqual(res_ctrl["verdict_status"], "invalid_evidence")
+        self.assertTrue(any("dataset_membership_missing_required_control" in r for r in res_ctrl["invalid_reasons"]))
+
+        # 9. Replacement manifest derived from truncated observations -> digest mismatch!
+        trunc_manifest = build_evaluation_population_manifest(
+            dataset_id="public-contract-fixture",
+            dataset_revision="v1",
+            cases=pop_cases[:3],
+            source_manifest_digest="a" * 96,
+            frozen_before_execution=True,
+        )
+        res_repl = evaluate_specialization_observations(
+            target_binding=binding,
+            observations=good_obs[:3],
+            population_manifest=trunc_manifest,
+        )
+        self.assertEqual(res_repl["verdict_status"], "invalid_evidence")
+        self.assertTrue(any("population_manifest_digest_mismatch" in r for r in res_repl["invalid_reasons"]))
+
+        # 10. CLI enforcement: missing manifest -> nonzero; valid manifest -> 0; truncated -> nonzero; replacement -> nonzero; exploratory -> non-qualifying
+        lfd_bin = os.path.join(HUB_ROOT, "bin", "lfd")
+        with tempfile.TemporaryDirectory(prefix="scout-cli-pop-") as tmp:
+            b_p = os.path.join(tmp, "b.json")
+            o_ok = os.path.join(tmp, "o_ok.json")
+            o_drop = os.path.join(tmp, "o_drop.json")
+            m_ok = os.path.join(tmp, "m_ok.json")
+            m_repl = os.path.join(tmp, "m_repl.json")
+            for p, d in ((b_p, binding), (o_ok, {"observations": good_obs}), (o_drop, {"observations": good_obs[:-1]}), (m_ok, pop_manifest), (m_repl, trunc_manifest)):
+                with open(p, "w", encoding="utf-8") as fh:
+                    json.dump(d, fh)
+
+            p_no_man = subprocess.run([lfd_bin, "bench", "eval-target", "--binding", b_p, "--observations", o_ok, "--json"], capture_output=True, text=True)
+            self.assertNotEqual(p_no_man.returncode, 0)
+
+            p_ok = subprocess.run([lfd_bin, "bench", "eval-target", "--binding", b_p, "--observations", o_ok, "--population-manifest", m_ok, "--json"], capture_output=True, text=True)
+            self.assertEqual(p_ok.returncode, 0, p_ok.stdout + p_ok.stderr)
+
+            p_drop = subprocess.run([lfd_bin, "bench", "eval-target", "--binding", b_p, "--observations", o_drop, "--population-manifest", m_ok, "--json"], capture_output=True, text=True)
+            self.assertNotEqual(p_drop.returncode, 0)
+
+            p_repl = subprocess.run([lfd_bin, "bench", "eval-target", "--binding", b_p, "--observations", o_drop, "--population-manifest", m_repl, "--json"], capture_output=True, text=True)
+            self.assertNotEqual(p_repl.returncode, 0)
+
+            p_expl = subprocess.run([lfd_bin, "bench", "eval-target", "--binding", b_p, "--observations", o_ok, "--exploratory-unqualified", "--json"], capture_output=True, text=True)
+            self.assertEqual(p_expl.returncode, 0, p_expl.stdout + p_expl.stderr)
+            expl_doc = json.loads(p_expl.stdout)["artifacts"][0]
+            self.assertFalse(expl_doc["qualifying"])
+            self.assertFalse(expl_doc["promotion_eligible"])
 
 
 class TestM15EconomicsAndEvidenceRefs(unittest.TestCase):

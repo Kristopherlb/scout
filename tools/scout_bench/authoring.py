@@ -1250,7 +1250,7 @@ def import_harbor_package(
 
 
 _MODEL_BOUNDARY_GUARD_SHIM = '''#!/usr/bin/env python3
-"""Scout pre-dispatch invocation-boundary guard shim for Skill2Env model calls."""
+"""Scout pre-dispatch invocation-boundary guard shim for direct CLI model calls."""
 
 import fcntl
 import json
@@ -1267,7 +1267,7 @@ with open(lock_path, "a+", encoding="utf-8") as lock_fh:
         with open(res_path, encoding="utf-8") as fh:
             state = json.load(fh)
         max_calls = int(state["max_calls"])
-        used = int(state.get("boundary_dispatches", 0))
+        used = int(state.get("boundary_dispatches", 0)) + int(state.get("uncertain_dispatches", 0))
         if used >= max_calls:
             state["boundary_blocked"] = int(state.get("boundary_blocked", 0)) + 1
             state["status"] = "ceiling_exceeded"
@@ -1277,9 +1277,9 @@ with open(lock_path, "a+", encoding="utf-8") as lock_fh:
                 out.flush()
                 os.fsync(out.fileno())
             os.replace(tmp, res_path)
-            sys.stderr.write(f"SCOUT_CALL_CEILING_EXCEEDED: boundary_dispatches={used} >= max_calls={max_calls}\\n")
+            sys.stderr.write(f"SCOUT_CALL_CEILING_EXCEEDED: committed={used} >= max_calls={max_calls}\\n")
             sys.exit(97)
-        state["boundary_dispatches"] = used + 1
+        state["boundary_dispatches"] = int(state.get("boundary_dispatches", 0)) + 1
         tmp = res_path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as out:
             json.dump(state, out, indent=2, sort_keys=True)
@@ -1290,6 +1290,230 @@ with open(lock_path, "a+", encoding="utf-8") as lock_fh:
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
 os.execv(real_bin, [real_bin] + sys.argv[1:])
+'''
+
+_DOCKER_BOUNDARY_GUARD_SHIM = '''#!/usr/bin/env python3
+"""Scout trusted container-launch invocation-boundary guard shim for Skill2Env Docker runs."""
+
+import fcntl
+import json
+import os
+import signal
+import subprocess
+import sys
+import uuid
+
+res_path = os.environ["SCOUT_AUTHORING_RESERVATION_PATH"]
+real_docker = os.environ["SCOUT_GUARDED_REAL_DOCKER"]
+trusted_control_dir = os.path.realpath(os.environ["SCOUT_TRUSTED_CONTROL_DIR"])
+allowed_image = os.environ.get("SCOUT_ALLOWED_GENERATOR_IMAGE", "").strip()
+run_token = os.environ.get("SCOUT_BOUNDARY_RUN_TOKEN", "run")
+lock_path = res_path + ".lock"
+
+argv = sys.argv[1:]
+
+GLOBAL_VALUE_FLAGS = {"-H", "--host", "--context", "--config", "-l", "--log-level", "--tlscacert", "--tlscert", "--tlskey"}
+RUN_VALUE_FLAGS = {
+    "-a", "--attach", "--add-host", "--annotation", "--blkio-weight", "--cap-add", "--cap-drop",
+    "--cgroup-parent", "--cgroupns", "--cidfile", "--cpu-period", "--cpu-quota", "--cpu-rt-period",
+    "--cpu-rt-runtime", "-c", "--cpu-shares", "--cpus", "--cpuset-cpus", "--cpuset-mems",
+    "--detach-keys", "--device", "--dns", "--dns-option", "--dns-search", "--domainname",
+    "--entrypoint", "-e", "--env", "--env-file", "--expose", "--gpus", "--group-add",
+    "-h", "--hostname", "--ip", "--ip6", "--ipc", "--isolation", "--kernel-memory",
+    "-l", "--label", "--label-file", "--link", "--log-driver", "--log-opt", "--mac-address",
+    "-m", "--memory", "--memory-reservation", "--memory-swap", "--memory-swappiness",
+    "--mount", "--name", "--network", "--net", "--network-alias", "--pids-limit", "--platform",
+    "-p", "--publish", "--pull", "--restart", "--runtime", "--security-opt", "--shm-size",
+    "--stop-signal", "--stop-timeout", "--storage-opt", "--sysctl", "--tmpfs", "--ulimit",
+    "-u", "--user", "--userns", "--uts", "-v", "--volume", "--volume-driver", "--volumes-from",
+    "-w", "--workdir",
+}
+
+
+def _atomic_write(path: str, doc: dict) -> None:
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as out:
+        json.dump(doc, out, indent=2, sort_keys=True)
+        out.write("\\n")
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(tmp, path)
+
+
+def _find_subcommand(args: list) -> tuple:
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--":
+            return None, i
+        if tok.startswith("-"):
+            if "=" not in tok and tok in GLOBAL_VALUE_FLAGS:
+                i += 2
+            else:
+                i += 1
+            continue
+        return tok, i
+    return None, len(args)
+
+
+def _extract_host_mount_paths(mount_vals: list, volume_vals: list) -> list:
+    paths = []
+    for mv in mount_vals:
+        for part in mv.split(","):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                if k.strip() in ("src", "source") and v.strip():
+                    paths.append(os.path.realpath(v.strip()))
+    for vv in volume_vals:
+        if ":" in vv:
+            host_part = vv.split(":", 1)[0].strip()
+            if host_part.startswith("/") or host_part.startswith("."):
+                paths.append(os.path.realpath(host_part))
+    return paths
+
+
+def _overlaps(path_a: str, path_b: str) -> bool:
+    return path_a == path_b or path_a.startswith(path_b + os.sep) or path_b.startswith(path_a + os.sep)
+
+
+subcmd, sub_idx = _find_subcommand(argv)
+if subcmd in ("exec", "create", "start"):
+    sys.stderr.write(f"SCOUT_CONTAINER_BOUNDARY_DENIED: docker {subcmd} is forbidden under guarded execution\\n")
+    sys.exit(96)
+
+if subcmd != "run":
+    os.execv(real_docker, [real_docker] + argv)
+
+run_args = argv[sub_idx + 1:]
+mount_vals = []
+volume_vals = []
+existing_name = None
+entrypoint = None
+image = None
+container_args = []
+
+i = 0
+while i < len(run_args):
+    tok = run_args[i]
+    if tok == "--":
+        i += 1
+        if i < len(run_args):
+            image = run_args[i]
+            container_args = run_args[i + 1:]
+        break
+    if tok.startswith("-"):
+        if "=" in tok:
+            flag, val = tok.split("=", 1)
+            if flag == "--mount":
+                mount_vals.append(val)
+            elif flag in ("-v", "--volume"):
+                volume_vals.append(val)
+            elif flag == "--name":
+                existing_name = val
+            elif flag == "--entrypoint":
+                entrypoint = val
+            i += 1
+        elif tok in RUN_VALUE_FLAGS and i + 1 < len(run_args):
+            val = run_args[i + 1]
+            if tok == "--mount":
+                mount_vals.append(val)
+            elif tok in ("-v", "--volume"):
+                volume_vals.append(val)
+            elif tok == "--name":
+                existing_name = val
+            elif tok == "--entrypoint":
+                entrypoint = val
+            i += 2
+        else:
+            i += 1
+        continue
+    image = tok
+    container_args = run_args[i + 1:]
+    break
+
+for mp in _extract_host_mount_paths(mount_vals, volume_vals):
+    if _overlaps(mp, trusted_control_dir):
+        sys.stderr.write(f"SCOUT_CONTAINER_BOUNDARY_DENIED: mount exposes trusted control dir: {mp}\\n")
+        sys.exit(96)
+
+if allowed_image and image != allowed_image:
+    sys.stderr.write(f"SCOUT_CONTAINER_BOUNDARY_DENIED: unapproved image {image!r} (allowed={allowed_image!r})\\n")
+    sys.exit(96)
+
+# Harmless readiness check (`docker run --rm --entrypoint codex <image> --version`) does not invoke a model
+is_version_probe = bool(
+    container_args == ["--version"]
+    and (entrypoint in (None, "codex") or os.path.basename(str(entrypoint)) == "codex")
+)
+if is_version_probe:
+    os.execv(real_docker, [real_docker] + argv)
+
+res_id = f"ctr-{run_token}-{uuid.uuid4().hex[:8]}"
+cname = existing_name or f"scout-s2e-{run_token}-{uuid.uuid4().hex[:8]}"
+
+with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+    try:
+        with open(res_path, encoding="utf-8") as fh:
+            state = json.load(fh)
+        max_calls = int(state["max_calls"])
+        committed = int(state.get("boundary_dispatches", 0)) + int(state.get("uncertain_dispatches", 0))
+        if committed >= max_calls:
+            state["boundary_blocked"] = int(state.get("boundary_blocked", 0)) + 1
+            state["status"] = "ceiling_exceeded"
+            _atomic_write(res_path, state)
+            sys.stderr.write(f"SCOUT_CONTAINER_CALL_CEILING_EXCEEDED: committed={committed} >= max_calls={max_calls}\\n")
+            sys.exit(97)
+        state["boundary_dispatches"] = int(state.get("boundary_dispatches", 0)) + 1
+        in_flight_res = list(state.get("in_flight_reservations") or ())
+        in_flight_res.append(res_id)
+        state["in_flight_reservations"] = in_flight_res
+        in_flight_ctrs = list(state.get("in_flight_containers") or ())
+        if cname not in in_flight_ctrs:
+            in_flight_ctrs.append(cname)
+        state["in_flight_containers"] = in_flight_ctrs
+        _atomic_write(res_path, state)
+    finally:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+launch_argv = list(argv)
+if not existing_name:
+    launch_argv = argv[:sub_idx + 1] + ["--name", cname] + run_args
+
+child = subprocess.Popen([real_docker] + launch_argv, shell=False)
+
+
+def _handle_sig(signum, _frame):
+    try:
+        child.terminate()
+    except OSError:
+        pass
+    try:
+        subprocess.run([real_docker, "rm", "-f", cname], capture_output=True, timeout=5.0, shell=False)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    sys.exit(128 + signum)
+
+
+signal.signal(signal.SIGTERM, _handle_sig)
+signal.signal(signal.SIGINT, _handle_sig)
+
+rc = 1
+try:
+    rc = child.wait()
+finally:
+    with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            with open(res_path, encoding="utf-8") as fh:
+                state = json.load(fh)
+            state["in_flight_reservations"] = [x for x in (state.get("in_flight_reservations") or ()) if x != res_id]
+            state["in_flight_containers"] = [x for x in (state.get("in_flight_containers") or ()) if x != cname]
+            _atomic_write(res_path, state)
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+sys.exit(rc)
 '''
 
 
@@ -1303,6 +1527,57 @@ def _write_durable_json(path: str, doc: Mapping[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+def _extract_summary_doc(stdout_text: str, run_state_dir: str) -> tuple[dict[str, Any], str | None]:
+    """Parse Skill2Env JSON summary even when progress logs precede the final JSON object."""
+    text = stdout_text.strip()
+    if text:
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                return parsed, None
+            return {}, "summary_root_not_object"
+        except json.JSONDecodeError:
+            pass
+        # Scan backwards from every '{' line or brace offset to recover final JSON object after progress logs
+        decoder = json.JSONDecoder()
+        brace_positions = [idx for idx, ch in enumerate(text) if ch == "{"]
+        for pos in reversed(brace_positions):
+            try:
+                candidate, end_idx = decoder.raw_decode(text, pos)
+                if isinstance(candidate, dict) and not text[end_idx:].strip():
+                    return candidate, None
+            except json.JSONDecodeError:
+                continue
+        return {}, "malformed_provider_summary_json"
+
+    # Optional fallback to run_dir/summary.json if stdout was empty
+    summary_file = os.path.join(run_state_dir, "summary.json")
+    if os.path.isfile(summary_file):
+        try:
+            with open(summary_file, encoding="utf-8") as fh:
+                parsed = json.load(fh)
+            if isinstance(parsed, dict):
+                return parsed, None
+        except (OSError, json.JSONDecodeError):
+            return {}, "malformed_provider_summary_file"
+    return {}, "missing_provider_summary"
+
+
+def _discover_generated_harbor_tasks(raw_out: str) -> list[tuple[str, str]]:
+    """Recursively locate all generated Harbor task directories (`task.toml`) without following symlinks."""
+    found: list[tuple[str, str]] = []
+    if not os.path.isdir(raw_out):
+        return found
+    for root, dirs, files in os.walk(raw_out, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not os.path.islink(os.path.join(root, d)))
+        if "task.toml" in files:
+            rel = os.path.relpath(root, raw_out).replace(os.sep, "/")
+            safe_slug = re.sub(r"[^a-zA-Z0-9._-]+", "__", rel).strip("_") or "task"
+            found.append((safe_slug, root))
+            dirs[:] = []  # Do not descend inside a task package
+    return sorted(found, key=lambda item: item[0])
+
+
 def _verify_skill2env_provenance(
     cmd_prefix: Sequence[str],
     *,
@@ -1311,7 +1586,13 @@ def _verify_skill2env_provenance(
 ) -> dict[str, Any]:
     """Verify upstream executable provenance BEFORE dispatch (fail closed on mismatch)."""
     target_path: str | None = None
-    if cmd_prefix:
+    is_module_launch = bool(
+        len(cmd_prefix) >= 3
+        and os.path.basename(str(cmd_prefix[0])).startswith("python")
+        and str(cmd_prefix[1]) == "-m"
+        and str(cmd_prefix[2]).split(".")[0] == "skill2env"
+    )
+    if cmd_prefix and not is_module_launch:
         first = str(cmd_prefix[0])
         if os.path.basename(first).startswith("python") and len(cmd_prefix) >= 2 and os.path.isfile(str(cmd_prefix[1])):
             target_path = os.path.realpath(str(cmd_prefix[1]))
@@ -1342,18 +1623,66 @@ def _verify_skill2env_provenance(
             head_sha = rev_proc.stdout.strip()
             dirty = bool(stat_proc.stdout.strip())
             if rev_proc.returncode == 0 and head_sha == PINNED_SKILL2ENV_REVISION and not dirty:
-                # Confirm target executable lives inside repo OR explicit sha256 matches
+                if is_module_launch:
+                    # Verify via safe spec lookup that `skill2env` ACTUALLY resolves inside `repo_real`!
+                    probe_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "PYTHONPATH": repo_real}
+                    spec_proc = subprocess.run(
+                        [
+                            str(cmd_prefix[0]),
+                            "-c",
+                            "import importlib.util, os; s = importlib.util.find_spec('skill2env'); "
+                            "print(os.path.realpath(s.origin) if (s and s.origin) else '')",
+                        ],
+                        env=probe_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=5.0,
+                        shell=False,
+                    )
+                    resolved_origin = spec_proc.stdout.strip()
+                    origin_in_repo = bool(
+                        spec_proc.returncode == 0
+                        and resolved_origin
+                        and (resolved_origin == repo_real or resolved_origin.startswith(repo_real + os.sep))
+                    )
+                    origin_sha = _file_sha256(resolved_origin) if origin_in_repo and os.path.isfile(resolved_origin) else None
+                    if origin_in_repo:
+                        return {
+                            "verified": True,
+                            "method": "git_checkout_module_pin",
+                            "observed_revision": head_sha,
+                            "executable_path": resolved_origin,
+                            "executable_sha256": origin_sha,
+                            "detail": "clean git checkout matches pinned revision and module resolves inside repo",
+                        }
+                    return {
+                        "verified": False,
+                        "method": "git_checkout_module_pin",
+                        "observed_revision": head_sha,
+                        "executable_path": resolved_origin or None,
+                        "executable_sha256": None,
+                        "detail": f"launched python -m skill2env resolves outside pinned repo ({resolved_origin!r})",
+                    }
+                # Non-module launch: executable MUST reside inside verified repo OR match expected_executable_sha256
                 in_repo = bool(target_path and (target_path == repo_real or target_path.startswith(repo_real + os.sep)))
                 sha_ok = bool(expected_executable_sha256 and exe_sha == expected_executable_sha256.lower())
-                if in_repo or sha_ok or (len(cmd_prefix) >= 3 and cmd_prefix[1:3] == ["-m", "skill2env"]):
+                if in_repo or sha_ok:
                     return {
                         "verified": True,
                         "method": "git_checkout_pin",
                         "observed_revision": head_sha,
                         "executable_path": target_path,
                         "executable_sha256": exe_sha,
-                        "detail": "clean git checkout matches pinned revision",
+                        "detail": "clean git checkout matches pinned revision and launched executable is verified",
                     }
+                return {
+                    "verified": False,
+                    "method": "git_checkout_pin",
+                    "observed_revision": head_sha,
+                    "executable_path": target_path,
+                    "executable_sha256": exe_sha,
+                    "detail": f"launched executable {target_path!r} is outside pinned repo {repo_real!r}",
+                }
             return {
                 "verified": False,
                 "method": "git_checkout_pin",
@@ -1393,6 +1722,79 @@ def _verify_skill2env_provenance(
     }
 
 
+def _verify_generator_image_provenance(
+    *,
+    docker_bin: str | None,
+    generator_image: str | None,
+    expected_generator_image_digest: str | None,
+) -> dict[str, Any]:
+    """Verify container image provenance before launching Docker-backed Skill2Env."""
+    if not generator_image:
+        return {
+            "verified": not bool(expected_generator_image_digest),
+            "image": None,
+            "observed_digest": None,
+            "detail": "no generator_image override supplied" if not expected_generator_image_digest else "expected_generator_image_digest requires generator_image",
+        }
+    embedded_digest: str | None = None
+    if "@sha256:" in generator_image:
+        embedded_digest = "sha256:" + generator_image.split("@sha256:", 1)[1].strip().lower()
+    if expected_generator_image_digest:
+        exp_norm = expected_generator_image_digest.strip().lower()
+        if not exp_norm.startswith("sha256:"):
+            exp_norm = "sha256:" + exp_norm
+        if embedded_digest and embedded_digest == exp_norm:
+            return {
+                "verified": True,
+                "image": generator_image,
+                "observed_digest": embedded_digest,
+                "detail": "generator_image digest pin matches expected_generator_image_digest",
+            }
+        if docker_bin and os.path.isfile(docker_bin):
+            try:
+                iproc = subprocess.run(
+                    [docker_bin, "image", "inspect", "--format", "{{.Id}} {{json .RepoDigests}}", generator_image],
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                    shell=False,
+                )
+                if iproc.returncode == 0:
+                    out_txt = iproc.stdout.strip().lower()
+                    if exp_norm in out_txt:
+                        return {
+                            "verified": True,
+                            "image": generator_image,
+                            "observed_digest": exp_norm,
+                            "detail": "local docker image inspect matches expected_generator_image_digest",
+                        }
+                    return {
+                        "verified": False,
+                        "image": generator_image,
+                        "observed_digest": out_txt[:120],
+                        "detail": f"generator_image digest mismatch (expected={exp_norm})",
+                    }
+            except (OSError, subprocess.SubprocessError) as exc:
+                return {
+                    "verified": False,
+                    "image": generator_image,
+                    "observed_digest": None,
+                    "detail": f"docker image inspect failed: {exc}",
+                }
+        return {
+            "verified": False,
+            "image": generator_image,
+            "observed_digest": embedded_digest,
+            "detail": f"generator_image digest could not be verified against {exp_norm}",
+        }
+    return {
+        "verified": True,
+        "image": generator_image,
+        "observed_digest": embedded_digest,
+        "detail": "generator_image locked in container boundary guard",
+    }
+
+
 def _kill_process_group(proc: subprocess.Popen[str]) -> None:
     pgid = proc.pid
     try:
@@ -1423,6 +1825,7 @@ def run_skill2env_provider(
     max_wall_seconds: float = 1800.0,
     max_tasks_per_skill: int = 2,
     codex_max_attempts: int = 1,
+    max_parallel_workers: int = 1,
     model: str = "gpt-5.6-sol",
     reasoning_effort: str = "high",
     network_authorized: bool = False,
@@ -1431,18 +1834,24 @@ def run_skill2env_provider(
     require_docker: bool = True,
     skill2env_repo_dir: str | None = None,
     expected_executable_sha256: str | None = None,
+    generator_image: str | None = None,
+    expected_generator_image_digest: str | None = None,
     guarded_binary_name: str = "codex",
     guarded_binary_path: str | None = None,
+    guarded_docker_path: str | None = None,
 ) -> dict[str, Any]:
     """Route 3 (R2 / Slice B): Out-of-process wrapper for pinned `NVlabs/Skill2Env`.
 
-    Enforces all authorization (invoiced budget OR subscription-only), executable
-    provenance, durable pre-dispatch reservation, model invocation-boundary call
-    ceiling shim, process-group timeout termination, and exact NVIDIA Skill2Env
-    batch summary accounting (`generator_invocations`, `attempts`, `retained_tasks`,
-    `terminal_records`, `status_counts`, `acceptance_gate`) OUTSIDE the upstream
-    provider. Fails closed with `status: "blocked"` whenever prerequisites or
-    provenance checks fail (zero calls, zero spend).
+    Enforces all authorization (invoiced budget OR subscription-only), provider
+    code & container image provenance, durable pre-dispatch reservation outside
+    the provider's writable mount scope, trusted Docker container-launch
+    invocation-boundary enforcement (planner + creator + retries + workers),
+    process-group timeout & orphaned-container cleanup, and exact pinned NVIDIA
+    Skill2Env batch.py v3.0 summary accounting (`terminal_records` as int,
+    `requested_skills`, `generator_invocations`, `attempts`, `retained_tasks`,
+    `status_counts`, `acceptance_gate`) OUTSIDE the upstream provider. Fails
+    closed with `status: "blocked"` whenever prerequisites, provenance, or
+    container-boundary enforcement cannot be established (zero calls, zero spend).
     """
     t0 = time.monotonic()
     discovery = discover_source(skill_dir, sensitivity="synthetic")
@@ -1461,7 +1870,7 @@ def run_skill2env_provider(
 
     if max_calls is None or max_calls < 1:
         missing_prereqs.append("approved_max_calls_ceiling_required")
-    elif max_tasks_per_skill < 1 or codex_max_attempts < 1:
+    elif max_tasks_per_skill < 1 or codex_max_attempts < 1 or max_parallel_workers < 1:
         missing_prereqs.append("invalid_task_or_attempt_bound")
     elif int(max_tasks_per_skill) * int(codex_max_attempts) > int(max_calls):
         missing_prereqs.append(
@@ -1489,17 +1898,32 @@ def run_skill2env_provider(
     if cmd_prefix and not provenance["verified"]:
         missing_prereqs.append(f"unverified_skill2env_executable_provenance ({provenance['detail']})")
 
+    base_path = os.environ.get("PATH", "/usr/bin:/bin")
+    real_docker_bin = (
+        os.path.realpath(guarded_docker_path)
+        if guarded_docker_path and os.path.isfile(guarded_docker_path)
+        else shutil.which("docker", path=base_path)
+    )
     if require_docker:
-        docker_bin = shutil.which("docker")
         docker_ok = False
-        if docker_bin:
+        if real_docker_bin and os.path.isfile(real_docker_bin):
             try:
-                dproc = subprocess.run([docker_bin, "info"], capture_output=True, text=True, timeout=5.0, shell=False)
+                dproc = subprocess.run([real_docker_bin, "info"], capture_output=True, text=True, timeout=5.0, shell=False)
                 docker_ok = dproc.returncode == 0
             except (OSError, subprocess.SubprocessError):
                 docker_ok = False
         if not docker_ok:
             missing_prereqs.append("docker_daemon_unreachable")
+        if not (real_docker_bin and os.path.isfile(real_docker_bin)):
+            missing_prereqs.append("container_boundary_guard_unavailable")
+
+    image_prov = _verify_generator_image_provenance(
+        docker_bin=real_docker_bin,
+        generator_image=generator_image,
+        expected_generator_image_digest=expected_generator_image_digest,
+    )
+    if not image_prov["verified"]:
+        missing_prereqs.append(f"unverified_generator_image_provenance ({image_prov['detail']})")
 
     if missing_prereqs:
         return {
@@ -1515,10 +1939,19 @@ def run_skill2env_provider(
                 "provenance_method": provenance["method"],
                 "observed_revision": provenance["observed_revision"],
                 "executable_sha256": provenance["executable_sha256"],
+                "generator_image": image_prov["image"],
+                "generator_image_verified": bool(image_prov["verified"]),
+                "generator_image_digest": image_prov["observed_digest"],
             },
             "source_discovery": discovery,
             "missing_prerequisites": missing_prereqs,
-            "reservation": {"reserved": False, "reservation_path": None, "status": "not_reserved"},
+            "reservation": {
+                "reserved": False,
+                "reservation_path": None,
+                "boundary_guard_active": False,
+                "boundary_guard_kind": "none",
+                "status": "not_reserved",
+            },
             "invocations": {
                 "planner_calls": 0,
                 "creator_calls": 0,
@@ -1526,6 +1959,7 @@ def run_skill2env_provider(
                 "generator_invocations": 0,
                 "attempts_count": 0,
                 "boundary_dispatches": 0,
+                "uncertain_dispatches": 0,
                 "boundary_blocked": 0,
                 "total_calls": 0,
                 "max_calls_ceiling": max_calls,
@@ -1546,17 +1980,134 @@ def run_skill2env_provider(
             "grader_secrets_mounted": False,
         }
 
-    # Execute out-of-process with durable pre-dispatch reservation, boundary shim & process-group timeout
+    # Execute out-of-process with trusted control state OUTSIDE raw_out / run_state mounts!
     out_abs = os.path.abspath(out_dir)
     os.makedirs(out_abs, mode=0o700, exist_ok=True)
+    trusted_control_dir = os.path.join(out_abs, ".scout_trusted_control")
     raw_out = os.path.join(out_abs, "raw_provider_output")
     run_state = os.path.join(out_abs, "provider_run_state")
     quarantine_root = os.path.join(out_abs, "quarantined_suites")
-    shim_bin_dir = os.path.join(out_abs, "boundary_shims")
-    for d in (raw_out, run_state, quarantine_root, shim_bin_dir):
+    shim_bin_dir = os.path.join(trusted_control_dir, "boundary_shims")
+    for d in (trusted_control_dir, raw_out, run_state, quarantine_root, shim_bin_dir):
         os.makedirs(d, mode=0o700, exist_ok=True)
 
-    reservation_path = os.path.join(out_abs, "authoring-reservation.json")
+    reservation_path = os.path.join(trusted_control_dir, "authoring-reservation.json")
+    prior_boundary_dispatches = 0
+    prior_boundary_blocked = 0
+    prior_uncertain = 0
+    prior_in_flight: list[str] = []
+    if os.path.isfile(reservation_path):
+        try:
+            with open(reservation_path, encoding="utf-8") as fh:
+                prev_res = json.load(fh)
+            if isinstance(prev_res, dict):
+                prior_boundary_dispatches = int(prev_res.get("boundary_dispatches", 0))
+                prior_boundary_blocked = int(prev_res.get("boundary_blocked", 0))
+                prior_uncertain = int(prev_res.get("uncertain_dispatches", 0))
+                prev_in_flight = list(prev_res.get("in_flight_reservations") or ())
+                if prev_in_flight:
+                    prior_uncertain += len(prev_in_flight)
+                    prior_in_flight = prev_in_flight
+        except (OSError, ValueError, json.JSONDecodeError):
+            # Corrupt prior reservation fails closed!
+            return {
+                "schema_version": AUTHORING_RUN_SCHEMA_VERSION,
+                "route": "live_skill2env_provider",
+                "evidence_id": f"ev-s2e-corrupt-{discovery['source_digest'][:12]}",
+                "status": "blocked",
+                "missing_prerequisites": ["corrupt_prior_authoring_reservation"],
+                "reservation": {
+                    "reserved": False,
+                    "reservation_path": reservation_path,
+                    "boundary_guard_active": False,
+                    "boundary_guard_kind": "none",
+                    "status": "corrupt_reservation",
+                },
+                "invocations": {
+                    "planner_calls": 0,
+                    "creator_calls": 0,
+                    "retries": 0,
+                    "generator_invocations": 0,
+                    "attempts_count": 0,
+                    "boundary_dispatches": 0,
+                    "uncertain_dispatches": 0,
+                    "boundary_blocked": 0,
+                    "total_calls": 0,
+                    "max_calls_ceiling": max_calls,
+                },
+                "spend": {
+                    "authorization_mode": authorization_mode,
+                    "known_invoiced_usd": 0.0,
+                    "budget_ceiling_usd": budget_usd,
+                    "subscription_billed_externally": authorization_mode == "subscription_only",
+                    "ceiling_enforced_externally": True,
+                    "ceiling_violations": ["corrupt_prior_authoring_reservation"],
+                },
+                "elapsed_seconds": round(time.monotonic() - t0, 4),
+                "host_isolation_relaxed": False,
+                "grader_secrets_mounted": False,
+            }
+
+    # If prior dispatches + uncertain dispatches in this same run directory ALREADY reached max_calls, block BEFORE launching!
+    if max_calls is not None and (prior_boundary_dispatches + prior_uncertain) >= int(max_calls):
+        return {
+            "schema_version": AUTHORING_RUN_SCHEMA_VERSION,
+            "route": "live_skill2env_provider",
+            "evidence_id": f"ev-s2e-exhausted-{discovery['source_digest'][:12]}",
+            "status": "ceiling_exceeded",
+            "upstream": {
+                "repo": PINNED_SKILL2ENV_REPO,
+                "pinned_revision": PINNED_SKILL2ENV_REVISION,
+                "license": PINNED_SKILL2ENV_LICENSE,
+                "provenance_verified": True,
+                "provenance_method": provenance["method"],
+                "observed_revision": provenance["observed_revision"],
+                "executable_sha256": provenance["executable_sha256"],
+                "generator_image": image_prov["image"],
+                "generator_image_verified": bool(image_prov["verified"]),
+                "generator_image_digest": image_prov["observed_digest"],
+            },
+            "source_discovery": discovery,
+            "reservation": {
+                "reserved": True,
+                "reservation_path": reservation_path,
+                "boundary_guard_active": True,
+                "boundary_guard_kind": "prior_reservation_exhausted",
+                "reconciled_prior_in_flight": len(prior_in_flight),
+                "status": "ceiling_exceeded",
+            },
+            "invocations": {
+                "planner_calls": 0,
+                "creator_calls": 0,
+                "retries": 0,
+                "generator_invocations": 0,
+                "attempts_count": 0,
+                "retained_tasks": 0,
+                "boundary_dispatches": prior_boundary_dispatches,
+                "uncertain_dispatches": prior_uncertain,
+                "boundary_blocked": prior_boundary_blocked + 1,
+                "total_calls": prior_boundary_dispatches + prior_uncertain,
+                "max_calls_ceiling": max_calls,
+            },
+            "spend": {
+                "authorization_mode": authorization_mode,
+                "known_invoiced_usd": 0.0 if authorization_mode == "invoiced_budget" else None,
+                "budget_ceiling_usd": budget_usd,
+                "subscription_billed_externally": authorization_mode == "subscription_only",
+                "ceiling_enforced_externally": True,
+                "ceiling_violations": [
+                    f"prior_call_ceiling_exhausted:{prior_boundary_dispatches + prior_uncertain}>={max_calls}"
+                ],
+            },
+            "generated_task_count": 0,
+            "quarantined_imports": [],
+            "rejected_tasks": [],
+            "elapsed_seconds": round(time.monotonic() - t0, 4),
+            "host_isolation_relaxed": False,
+            "grader_secrets_mounted": False,
+        }
+
+    run_token = _canonical_sha256({"src": discovery["source_digest"], "t": time.monotonic_ns()})[:8]
     reservation_doc: dict[str, Any] = {
         "schema_version": "scout.authoring-reservation/v1",
         "evidence_id": f"ev-s2e-{discovery['source_digest'][:12]}",
@@ -1567,29 +2118,54 @@ def run_skill2env_provider(
         "max_calls": int(max_calls or 1),
         "max_tasks_per_skill": int(max_tasks_per_skill),
         "codex_max_attempts": int(codex_max_attempts),
-        "boundary_dispatches": 0,
-        "boundary_blocked": 0,
-        "observed_total_calls": 0,
+        "boundary_dispatches": prior_boundary_dispatches,
+        "uncertain_dispatches": prior_uncertain,
+        "boundary_blocked": prior_boundary_blocked,
+        "in_flight_reservations": [],
+        "in_flight_containers": [],
+        "observed_total_calls": prior_boundary_dispatches + prior_uncertain,
         "provenance_verified": True,
         "executable_sha256": provenance["executable_sha256"],
+        "generator_image": image_prov["image"],
+        "generator_image_digest": image_prov["observed_digest"],
     }
     _write_durable_json(reservation_path, reservation_doc)
 
-    # Install PATH invocation-boundary guard shim for the real model CLI (`codex` or test binary)
-    base_path = os.environ.get("PATH", "/usr/bin:/bin")
-    real_guarded_bin = guarded_binary_path or shutil.which(guarded_binary_name, path=base_path)
-    boundary_guard_active = False
+    # Install trusted invocation-boundary guard shims (Docker container boundary + optional direct CLI boundary)
     eff_path = base_path
     env_extra: dict[str, str] = {}
+    boundary_guard_active = False
+    boundary_guard_kind = "none"
+
+    use_docker_guard = bool((require_docker or guarded_docker_path) and real_docker_bin and os.path.isfile(real_docker_bin))
+    if use_docker_guard and real_docker_bin:
+        docker_shim = os.path.join(shim_bin_dir, "docker")
+        with open(docker_shim, "w", encoding="utf-8") as fh:
+            fh.write(_DOCKER_BOUNDARY_GUARD_SHIM)
+        os.chmod(docker_shim, 0o700)
+        eff_path = f"{shim_bin_dir}{os.pathsep}{eff_path}"
+        env_extra["SCOUT_GUARDED_REAL_DOCKER"] = os.path.realpath(real_docker_bin)
+        env_extra["SCOUT_TRUSTED_CONTROL_DIR"] = os.path.realpath(trusted_control_dir)
+        env_extra["SCOUT_BOUNDARY_RUN_TOKEN"] = run_token
+        if generator_image:
+            env_extra["SCOUT_ALLOWED_GENERATOR_IMAGE"] = generator_image
+        boundary_guard_active = True
+        boundary_guard_kind = "docker_container_boundary"
+
+    real_guarded_bin = guarded_binary_path or shutil.which(guarded_binary_name, path=base_path)
     if real_guarded_bin and os.path.isfile(real_guarded_bin):
         shim_path = os.path.join(shim_bin_dir, os.path.basename(guarded_binary_name))
         with open(shim_path, "w", encoding="utf-8") as fh:
             fh.write(_MODEL_BOUNDARY_GUARD_SHIM)
         os.chmod(shim_path, 0o700)
-        eff_path = f"{shim_bin_dir}{os.pathsep}{base_path}"
-        env_extra["SCOUT_AUTHORING_RESERVATION_PATH"] = reservation_path
+        if shim_bin_dir not in eff_path.split(os.pathsep):
+            eff_path = f"{shim_bin_dir}{os.pathsep}{eff_path}"
         env_extra["SCOUT_GUARDED_REAL_BIN"] = os.path.realpath(real_guarded_bin)
         boundary_guard_active = True
+        if boundary_guard_kind == "none":
+            boundary_guard_kind = "host_cli_boundary"
+        else:
+            boundary_guard_kind = "docker_and_host_cli_boundary"
 
     full_cmd = cmd_prefix + [
         "generate",
@@ -1604,7 +2180,7 @@ def run_skill2env_provider(
         "--codex-max-attempts",
         str(int(codex_max_attempts)),
         "--max-parallel-workers",
-        "1",
+        str(int(max_parallel_workers)),
         "--model",
         model,
         "--reasoning-effort",
@@ -1612,6 +2188,8 @@ def run_skill2env_provider(
         "--auth-json",
         os.path.abspath(str(auth_json_path)),
     ]
+    if generator_image:
+        full_cmd.extend(["--generator-image", generator_image])
 
     # Scrubbed env: never pass evaluator workspace secrets or grader keys
     env = {
@@ -1631,6 +2209,7 @@ def run_skill2env_provider(
     proc_rc = -1
     stdout_text = ""
     stderr_text = ""
+    cleaned_orphaned_containers: list[str] = []
     proc: subprocess.Popen[str] | None = None
     try:
         proc = subprocess.Popen(
@@ -1659,6 +2238,24 @@ def run_skill2env_provider(
     finally:
         if proc is not None:
             _kill_process_group(proc)
+        # Guaranteed cleanup of any tracked containers still recorded in_flight after timeout/crash
+        if use_docker_guard and real_docker_bin and os.path.isfile(reservation_path):
+            try:
+                with open(reservation_path, encoding="utf-8") as fh:
+                    cur_res = json.load(fh)
+                for orphan_cname in list(cur_res.get("in_flight_containers") or ()):
+                    try:
+                        subprocess.run(
+                            [real_docker_bin, "rm", "-f", str(orphan_cname)],
+                            capture_output=True,
+                            timeout=5.0,
+                            shell=False,
+                        )
+                        cleaned_orphaned_containers.append(str(orphan_cname))
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+            except (OSError, json.JSONDecodeError):
+                pass
 
     elapsed = round(time.monotonic() - t0, 4)
 
@@ -1667,17 +2264,12 @@ def run_skill2env_provider(
         post_res = json.load(fh)
     boundary_dispatches = int(post_res.get("boundary_dispatches", 0))
     boundary_blocked = int(post_res.get("boundary_blocked", 0))
+    lingering_in_flight = list(post_res.get("in_flight_reservations") or ())
+    uncertain_dispatches = int(post_res.get("uncertain_dispatches", 0)) + len(lingering_in_flight)
 
-    summary_doc: dict[str, Any] = {}
-    if stdout_text.strip():
-        try:
-            parsed = json.loads(stdout_text)
-            if isinstance(parsed, dict):
-                summary_doc = parsed
-        except json.JSONDecodeError:
-            pass
+    summary_doc, summary_parse_error = _extract_summary_doc(stdout_text, run_state)
 
-    # Support BOTH pinned NVIDIA Skill2Env batch.py v3.0 schema AND legacy fields
+    # Support pinned NVIDIA Skill2Env batch.py v3.0 schema (where terminal_records is an int!) AND legacy fields
     raw_gen_inv = summary_doc.get("generator_invocations")
     nvidia_gen_invocations = (
         int(raw_gen_inv) if isinstance(raw_gen_inv, int) and not isinstance(raw_gen_inv, bool) and raw_gen_inv >= 0 else 0
@@ -1690,15 +2282,33 @@ def run_skill2env_provider(
     else:
         nvidia_attempts_count = 0
 
-    planner_calls = int(summary_doc.get("planner_calls", 0)) if isinstance(summary_doc.get("planner_calls"), int) else 0
-    creator_calls = int(summary_doc.get("creator_calls", 0)) if isinstance(summary_doc.get("creator_calls"), int) else 0
-    retries = int(summary_doc.get("retries", 0)) if isinstance(summary_doc.get("retries"), int) else 0
+    raw_term = summary_doc.get("terminal_records")
+    if isinstance(raw_term, int) and not isinstance(raw_term, bool) and raw_term >= 0:
+        terminal_records_count = int(raw_term)
+    elif isinstance(raw_term, list):
+        terminal_records_count = len(raw_term)
+    else:
+        terminal_records_count = 0
+
+    raw_req_skills = summary_doc.get("requested_skills")
+    requested_skills_count = (
+        int(raw_req_skills)
+        if isinstance(raw_req_skills, int) and not isinstance(raw_req_skills, bool) and raw_req_skills >= 0
+        else None
+    )
+
+    raw_pc = summary_doc.get("planner_calls", 0)
+    raw_cc = summary_doc.get("creator_calls", 0)
+    raw_rt = summary_doc.get("retries", 0)
+    planner_calls = int(raw_pc) if isinstance(raw_pc, int) and not isinstance(raw_pc, bool) else 0
+    creator_calls = int(raw_cc) if isinstance(raw_cc, int) and not isinstance(raw_cc, bool) else 0
+    retries = int(raw_rt) if isinstance(raw_rt, int) and not isinstance(raw_rt, bool) else 0
     legacy_calls = planner_calls + creator_calls + retries
 
     has_summary_accounting = any(
         k in summary_doc for k in ("generator_invocations", "attempts", "planner_calls", "creator_calls", "retries")
     )
-    total_calls = max(boundary_dispatches, nvidia_gen_invocations, nvidia_attempts_count, legacy_calls)
+    total_calls = max(boundary_dispatches + uncertain_dispatches, nvidia_gen_invocations, nvidia_attempts_count, legacy_calls)
 
     raw_retained = summary_doc.get("retained_tasks")
     retained_tasks_count = (
@@ -1706,11 +2316,13 @@ def run_skill2env_provider(
     )
     reported_cost = summary_doc.get("cost_usd")
     rejected_tasks = list(summary_doc.get("rejected_tasks") or ())
+    acceptance_gate = summary_doc.get("acceptance_gate")
+    acceptance_gate_failed = bool(isinstance(acceptance_gate, dict) and acceptance_gate.get("passed") is False)
 
     ceiling_violations: list[str] = []
     if timed_out:
         ceiling_violations.append(f"wall_timeout_exceeded:{max_wall_seconds}s")
-    if boundary_blocked > 0:
+    if boundary_blocked > prior_boundary_blocked or boundary_blocked > 0:
         ceiling_violations.append(f"boundary_call_ceiling_enforced:blocked={boundary_blocked},max_calls={max_calls}")
     if max_calls is not None and total_calls > max_calls:
         ceiling_violations.append(f"call_ceiling_exceeded:{total_calls}>{max_calls}")
@@ -1725,30 +2337,51 @@ def run_skill2env_provider(
     ):
         ceiling_violations.append(f"budget_ceiling_exceeded:{reported_cost}>{budget_usd}")
 
-    # Quarantine every generated Harbor task directory (never execute generated tasks!)
-    quarantined_imports: list[dict[str, Any]] = []
-    if proc_rc == 0 and not ceiling_violations:
-        for entry in sorted(os.listdir(raw_out)):
-            cand_dir = os.path.join(raw_out, entry)
-            if os.path.isdir(cand_dir) and os.path.isfile(os.path.join(cand_dir, "task.toml")):
-                q_dest = os.path.join(quarantine_root, entry)
-                imp = import_harbor_package(cand_dir, quarantine_out_dir=q_dest)
-                quarantined_imports.append(imp)
+    failure_reasons: list[str] = []
+    if summary_parse_error:
+        failure_reasons.append(summary_parse_error)
+    if acceptance_gate_failed:
+        failure_reasons.append("acceptance_gate_failed")
+    if proc_rc != 0:
+        failure_reasons.append(f"provider_nonzero_exit:{proc_rc}")
 
-    status = "completed" if (proc_rc == 0 and not ceiling_violations and quarantined_imports) else (
-        "ceiling_exceeded" if ceiling_violations else "failed"
+    # Quarantine every generated Harbor task directory recursively (handles both flat and nested <skill>/<task> layouts!)
+    quarantined_imports: list[dict[str, Any]] = []
+    if proc_rc == 0 and not ceiling_violations and not acceptance_gate_failed and not summary_parse_error:
+        for safe_slug, cand_dir in _discover_generated_harbor_tasks(raw_out):
+            q_dest = os.path.join(quarantine_root, safe_slug)
+            imp = import_harbor_package(cand_dir, quarantine_out_dir=q_dest)
+            quarantined_imports.append(imp)
+
+    status = (
+        "completed"
+        if (
+            proc_rc == 0
+            and not ceiling_violations
+            and not acceptance_gate_failed
+            and not summary_parse_error
+            and quarantined_imports
+        )
+        else ("ceiling_exceeded" if ceiling_violations else "failed")
     )
 
-    # Reconcile durable reservation record post-exit
+    # Reconcile durable reservation record post-exit (preserving in_flight_reservations as uncertain if interrupted!)
     post_res.update({
         "reconciled_at_utc": _utc_now(),
         "status": status,
         "provider_returncode": proc_rc,
         "observed_total_calls": total_calls,
+        "uncertain_dispatches": uncertain_dispatches,
+        "in_flight_reservations": [],
+        "in_flight_containers": [],
+        "cleaned_orphaned_containers": cleaned_orphaned_containers,
         "generator_invocations": nvidia_gen_invocations,
         "attempts_count": nvidia_attempts_count,
         "retained_tasks": retained_tasks_count,
+        "terminal_records_count": terminal_records_count,
+        "summary_parse_error": summary_parse_error,
         "ceiling_violations": ceiling_violations,
+        "failure_reasons": failure_reasons,
     })
     _write_durable_json(reservation_path, post_res)
 
@@ -1765,12 +2398,18 @@ def run_skill2env_provider(
             "provenance_method": provenance["method"],
             "observed_revision": provenance["observed_revision"],
             "executable_sha256": provenance["executable_sha256"],
+            "generator_image": image_prov["image"],
+            "generator_image_verified": bool(image_prov["verified"]),
+            "generator_image_digest": image_prov["observed_digest"],
         },
         "source_discovery": discovery,
         "reservation": {
             "reserved": True,
             "reservation_path": reservation_path,
+            "trusted_control_dir": trusted_control_dir,
             "boundary_guard_active": boundary_guard_active,
+            "boundary_guard_kind": boundary_guard_kind,
+            "cleaned_orphaned_containers": cleaned_orphaned_containers,
             "status": status,
         },
         "selectors": {
@@ -1778,6 +2417,8 @@ def run_skill2env_provider(
             "reasoning_effort": reasoning_effort,
             "max_tasks_per_skill": int(max_tasks_per_skill),
             "codex_max_attempts": int(codex_max_attempts),
+            "max_parallel_workers": int(max_parallel_workers),
+            "generator_image": image_prov["image"],
             "network_authorized": bool(network_authorized),
             "images_downloaded": list(summary_doc.get("images_downloaded") or ()),
         },
@@ -1789,15 +2430,18 @@ def run_skill2env_provider(
             "attempts_count": nvidia_attempts_count,
             "retained_tasks": retained_tasks_count,
             "boundary_dispatches": boundary_dispatches,
+            "uncertain_dispatches": uncertain_dispatches,
             "boundary_blocked": boundary_blocked,
             "total_calls": total_calls,
             "max_calls_ceiling": max_calls,
         },
         "upstream_summary": {
             "schema_version": summary_doc.get("schema_version"),
+            "requested_skills": requested_skills_count,
             "status_counts": summary_doc.get("status_counts"),
-            "acceptance_gate": summary_doc.get("acceptance_gate"),
-            "terminal_records_count": len(summary_doc.get("terminal_records") or ()),
+            "acceptance_gate": acceptance_gate,
+            "terminal_records_count": terminal_records_count,
+            "summary_parse_error": summary_parse_error,
         },
         "spend": {
             "authorization_mode": authorization_mode,
@@ -1811,8 +2455,10 @@ def run_skill2env_provider(
             "ceiling_enforced_externally": True,
             "ceiling_violations": ceiling_violations,
         },
+        "failure_reasons": failure_reasons,
         "provider_returncode": proc_rc,
         "timed_out": timed_out,
+        "stdout_excerpt": stdout_text[:400],
         "stderr_excerpt": stderr_text[:400],
         "generated_task_count": len(quarantined_imports),
         "quarantined_imports": quarantined_imports,

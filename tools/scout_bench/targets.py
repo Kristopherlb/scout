@@ -35,8 +35,17 @@ from .errors import BenchError
 from .isolation import SENTINEL_RE
 
 TARGET_BINDING_SCHEMA_VERSION = "scout.target-binding/v1"
+EVALUATION_POPULATION_SCHEMA_VERSION = "scout.evaluation-population/v1"
 EVIDENCE_REF_SCHEMA_VERSION = "scout.evidence-ref/v1"
 M15_ECONOMICS_SCHEMA_VERSION = "scout.m15-economics/v1"
+
+ALLOWED_POPULATION_CASE_KINDS = frozenset({
+    "ordinary",
+    "mutation",
+    "general",
+    "refusal",
+    "control",
+})
 
 ALLOWED_TARGET_KINDS = frozenset({
     "software",
@@ -132,6 +141,118 @@ def validate_target_binding(binding: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
+def build_evaluation_population_manifest(
+    *,
+    dataset_id: str,
+    dataset_revision: str,
+    cases: Sequence[Mapping[str, Any]],
+    source_manifest_digest: str | None = None,
+    frozen_before_execution: bool = True,
+) -> dict[str, Any]:
+    """Build a canonical, tamper-evident `scout.evaluation-population/v1` manifest."""
+    did = str(dataset_id).strip()
+    drev = str(dataset_revision).strip()
+    if not did:
+        raise BenchError("missing_field", "dataset_id", "dataset_id must be non-empty", "Provide a dataset_id.")
+    if not drev:
+        raise BenchError("missing_field", "dataset_revision", "dataset_revision must be non-empty", "Provide a dataset_revision.")
+    if not cases:
+        raise BenchError("empty_population", "cases", "population manifest must contain at least one case", "Add expected cases.")
+
+    norm_cases: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for idx, raw_c in enumerate(cases):
+        if not isinstance(raw_c, Mapping):
+            raise BenchError("invalid_population_case", f"cases[{idx}]", "case entry must be a mapping", "Provide a case object.")
+        cid = str(raw_c.get("case_id") or "").strip()
+        fam = str(raw_c.get("source_family_id") or "").strip()
+        ckind = str(raw_c.get("case_kind") or "ordinary").strip()
+        req_ctrl = bool(raw_c.get("required_control", ckind == "general"))
+        if not cid:
+            raise BenchError("missing_field", f"cases[{idx}].case_id", "case_id must be non-empty", "Provide case_id.")
+        if cid in seen_ids:
+            raise BenchError("duplicate_case_id", f"cases[{idx}].case_id", f"duplicate case_id {cid!r}", "Ensure every population case_id is unique.")
+        if not fam or fam.lower() == "unknown":
+            raise BenchError("missing_field", f"cases[{idx}].source_family_id", f"case {cid!r} missing source_family_id", "Provide source_family_id.")
+        if ckind not in ALLOWED_POPULATION_CASE_KINDS:
+            raise BenchError(
+                "invalid_case_kind",
+                f"cases[{idx}].case_kind",
+                f"unsupported case_kind {ckind!r}",
+                f"Use one of: {', '.join(sorted(ALLOWED_POPULATION_CASE_KINDS))}.",
+            )
+        seen_ids.add(cid)
+        norm_cases.append({
+            "case_id": cid,
+            "source_family_id": fam,
+            "case_kind": ckind,
+            "required_control": req_ctrl,
+        })
+
+    norm_cases.sort(key=lambda c: c["case_id"])
+    body: dict[str, Any] = {
+        "schema_version": EVALUATION_POPULATION_SCHEMA_VERSION,
+        "dataset_id": did,
+        "dataset_revision": drev,
+        "source_manifest_digest": str(source_manifest_digest).strip() if source_manifest_digest else None,
+        "frozen_before_execution": bool(frozen_before_execution),
+        "cases": norm_cases,
+    }
+    pop_digest = _canonical_sha256(body)
+    out = dict(body)
+    out["case_count"] = len(norm_cases)
+    out["population_digest"] = pop_digest
+    return out
+
+
+def validate_evaluation_population_manifest(doc: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate an authoritative `scout.evaluation-population/v1` manifest fail-closed."""
+    if not isinstance(doc, Mapping):
+        raise BenchError("invalid_population_manifest", "$", "population manifest must be a mapping", "Provide a JSON/YAML object.")
+    if doc.get("schema_version") != EVALUATION_POPULATION_SCHEMA_VERSION:
+        raise BenchError(
+            "unsupported_version",
+            "schema_version",
+            f"expected {EVALUATION_POPULATION_SCHEMA_VERSION!r}",
+            f"Set schema_version to {EVALUATION_POPULATION_SCHEMA_VERSION!r}.",
+        )
+    if doc.get("derived_from_observations") is True:
+        raise BenchError(
+            "observation_derived_population_forbidden",
+            "derived_from_observations",
+            "population manifest cannot be derived from observations",
+            "Freeze the authoritative population manifest independently before execution.",
+        )
+    if doc.get("frozen_before_execution") is not True:
+        raise BenchError(
+            "unfrozen_population_manifest",
+            "frozen_before_execution",
+            "population manifest must declare frozen_before_execution=true",
+            "Freeze the authoritative population manifest independently before execution.",
+        )
+    raw_cases = doc.get("cases")
+    if not isinstance(raw_cases, Sequence) or isinstance(raw_cases, (str, bytes)) or not raw_cases:
+        raise BenchError("empty_population", "cases", "cases must be a non-empty list", "Include all expected dataset cases.")
+
+    rebuilt = build_evaluation_population_manifest(
+        dataset_id=str(doc.get("dataset_id") or ""),
+        dataset_revision=str(doc.get("dataset_revision") or ""),
+        cases=raw_cases,
+        source_manifest_digest=str(doc["source_manifest_digest"]) if doc.get("source_manifest_digest") else None,
+        frozen_before_execution=True,
+    )
+    claimed_digest = str(doc.get("population_digest") or "").strip()
+    if not claimed_digest or claimed_digest != rebuilt["population_digest"]:
+        raise BenchError(
+            "population_digest_mismatch",
+            "population_digest",
+            f"population_digest mismatch (claimed={claimed_digest!r}, computed={rebuilt['population_digest']!r})",
+            "Use an unmodified authoritative population manifest whose population_digest matches its canonical contents.",
+        )
+    rebuilt["case_map"] = {c["case_id"]: c for c in rebuilt["cases"]}
+    return rebuilt
+
+
 def evaluate_specialization_observations(
     *,
     target_binding: Mapping[str, Any],
@@ -141,6 +262,9 @@ def evaluate_specialization_observations(
     dataset_class: str = "development",
     consumer_promotion_policy_allows: bool = False,
     expected_case_ids: Sequence[str] | None = None,
+    population_manifest: Mapping[str, Any] | None = None,
+    expected_population_digest: str | None = None,
+    exploratory_unqualified: bool = False,
 ) -> dict[str, Any]:
     """R7 / G7 / F01: Evaluate matched base-only vs specialized observations fail-closed.
 
@@ -170,6 +294,17 @@ def evaluate_specialization_observations(
 
     invalid_reasons: list[str] = []
 
+    # M15-R03: Propagate source benchmark run invalidation fail-closed
+    raw_src_reasons = spec.get("source_run_invalid_reasons")
+    src_reasons = (
+        [str(r) for r in raw_src_reasons]
+        if isinstance(raw_src_reasons, Sequence) and not isinstance(raw_src_reasons, (str, bytes))
+        else []
+    )
+    if spec.get("source_run_eval_valid") is False or src_reasons:
+        detail = ",".join(sorted(set(src_reasons))) if src_reasons else "source_eval_valid_false"
+        invalid_reasons.append(f"source_run_invalid:{detail}")
+
     # Check disk artifact verification block if present on the binding
     vod = spec.get("verified_on_disk")
     if isinstance(vod, Mapping):
@@ -195,6 +330,7 @@ def evaluate_specialization_observations(
     missing_outcome_cases: list[str] = []
     missing_family_cases: list[str] = []
     seen_case_ids: set[str] = set()
+    obs_by_case_id: dict[str, Mapping[str, Any]] = {}
 
     for idx, row in enumerate(observations):
         if not isinstance(row, Mapping):
@@ -209,6 +345,7 @@ def evaluate_specialization_observations(
             duplicate_case_ids.append(cid)
             continue
         seen_case_ids.add(cid)
+        obs_by_case_id[cid] = row
 
         raw_fam = row.get("source_family_id")
         fam = str(raw_fam).strip() if isinstance(raw_fam, str) else ""
@@ -258,15 +395,74 @@ def evaluate_specialization_observations(
             continue
         confirmed_rows.append(row)
 
-    # Immutable dataset membership check when caller/custodian supplies expected_case_ids
-    if expected_case_ids is not None:
+    # M15-R04: Authoritative immutable dataset population membership check
+    confirmed_ids = {str(r.get("case_id") or "").strip() for r in confirmed_rows}
+    req_pop_digest = (
+        str(expected_population_digest).strip()
+        if expected_population_digest
+        else (str(spec.get("expected_population_digest")).strip() if spec.get("expected_population_digest") else None)
+    )
+    pop_manifest_verified = False
+    pop_digest_used: str | None = None
+    pop_expected_count: int | None = None
+    pop_missing_cases: list[str] = []
+    pop_extra_cases: list[str] = []
+    pop_family_mismatches: list[str] = []
+    pop_kind_mismatches: list[str] = []
+    pop_missing_controls: list[str] = []
+
+    if population_manifest is not None:
+        try:
+            vpop = validate_evaluation_population_manifest(population_manifest)
+            pop_digest_used = vpop["population_digest"]
+            pop_expected_count = int(vpop["case_count"])
+            if req_pop_digest and pop_digest_used != req_pop_digest:
+                invalid_reasons.append(f"population_manifest_digest_mismatch:{pop_digest_used[:12]}!={req_pop_digest[:12]}")
+            else:
+                pop_manifest_verified = True
+            pop_case_map: dict[str, dict[str, Any]] = vpop["case_map"]
+            exp_set = set(pop_case_map.keys())
+            pop_missing_cases = sorted(exp_set - seen_case_ids)
+            pop_extra_cases = sorted(seen_case_ids - exp_set)
+            for cid, exp_meta in sorted(pop_case_map.items()):
+                obs_row = obs_by_case_id.get(cid)
+                if obs_row is None:
+                    if exp_meta.get("required_control"):
+                        pop_missing_controls.append(cid)
+                    continue
+                obs_fam = str(obs_row.get("source_family_id") or "").strip()
+                if obs_fam != exp_meta["source_family_id"]:
+                    pop_family_mismatches.append(cid)
+                obs_kind = str(obs_row.get("case_kind") or "ordinary").strip()
+                if obs_kind != exp_meta["case_kind"]:
+                    pop_kind_mismatches.append(cid)
+                if exp_meta.get("required_control") and cid not in confirmed_ids:
+                    pop_missing_controls.append(cid)
+            if pop_missing_cases:
+                invalid_reasons.append(f"dataset_membership_missing_cases:{len(pop_missing_cases)}")
+            if pop_extra_cases:
+                invalid_reasons.append(f"dataset_membership_unexpected_cases:{len(pop_extra_cases)}")
+            if pop_family_mismatches:
+                invalid_reasons.append(f"dataset_membership_family_mismatch:{len(pop_family_mismatches)}")
+            if pop_kind_mismatches:
+                invalid_reasons.append(f"dataset_membership_kind_mismatch:{len(pop_kind_mismatches)}")
+            if pop_missing_controls:
+                invalid_reasons.append(f"dataset_membership_missing_required_control:{len(pop_missing_controls)}")
+        except BenchError as exc:
+            invalid_reasons.append(f"invalid_population_manifest:{exc.code}")
+    elif expected_case_ids is not None:
         exp_set = {str(c).strip() for c in expected_case_ids if str(c).strip()}
-        missing_expected = sorted(exp_set - seen_case_ids)
-        extra_unexpected = sorted(seen_case_ids - exp_set)
-        if missing_expected:
-            invalid_reasons.append(f"dataset_membership_missing_cases:{len(missing_expected)}")
-        if extra_unexpected:
-            invalid_reasons.append(f"dataset_membership_unexpected_cases:{len(extra_unexpected)}")
+        pop_expected_count = len(exp_set)
+        pop_missing_cases = sorted(exp_set - seen_case_ids)
+        pop_extra_cases = sorted(seen_case_ids - exp_set)
+        if pop_missing_cases:
+            invalid_reasons.append(f"dataset_membership_missing_cases:{len(pop_missing_cases)}")
+        if pop_extra_cases:
+            invalid_reasons.append(f"dataset_membership_unexpected_cases:{len(pop_extra_cases)}")
+    elif req_pop_digest and not exploratory_unqualified:
+        invalid_reasons.append("missing_authoritative_population_manifest")
+    elif dataset_class in ("blind_validation", "sealed_confirmation") and not exploratory_unqualified:
+        invalid_reasons.append("missing_authoritative_population_manifest")
 
     if duplicate_case_ids:
         invalid_reasons.append(f"duplicate_case_ids:{len(duplicate_case_ids)}")
@@ -357,11 +553,18 @@ def evaluate_specialization_observations(
         passed = True
         eval_valid = True
 
-    # Monotonic promotion gate: calibration-only bindings, non-sealed datasets, or invalid evidence NEVER promote!
+    # Monotonic promotion gate: calibration-only bindings, exploratory runs, non-sealed datasets, or invalid evidence NEVER promote!
+    qualifying = bool(
+        eval_valid
+        and not exploratory_unqualified
+        and (pop_manifest_verified or (population_manifest is None and req_pop_digest is None and expected_case_ids is not None))
+    )
     promotion_eligible = bool(
         eval_valid
+        and qualifying
         and passed
         and not calibration_only
+        and not exploratory_unqualified
         and dataset_class == "sealed_confirmation"
         and consumer_promotion_policy_allows
         and len(fam_vals) >= 2
@@ -375,12 +578,26 @@ def evaluate_specialization_observations(
         "binding_digest": validated["binding_digest"],
         "dataset_class": dataset_class,
         "calibration_only_non_promotable": calibration_only,
+        "exploratory_unqualified": bool(exploratory_unqualified),
+        "qualifying": qualifying,
         "eval_valid": eval_valid,
         "verdict_status": verdict_status,
         "passed": passed,
         "promotion_eligible": promotion_eligible,
         "invalid_reasons": invalid_reasons,
         "blockers": all_blockers,
+        "population_membership": {
+            "authoritative_manifest_verified": pop_manifest_verified,
+            "expected_population_digest": req_pop_digest,
+            "observed_population_digest": pop_digest_used,
+            "expected_case_count": pop_expected_count,
+            "observed_unique_case_count": len(seen_case_ids),
+            "missing_cases": pop_missing_cases,
+            "extra_cases": pop_extra_cases,
+            "family_mismatches": pop_family_mismatches,
+            "kind_mismatches": pop_kind_mismatches,
+            "missing_required_controls": pop_missing_controls,
+        },
         "attribution": {
             "total_assigned_cases": total_assigned,
             "unique_case_count": len(seen_case_ids),

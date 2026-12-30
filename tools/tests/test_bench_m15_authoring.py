@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -392,6 +393,312 @@ class TestM15GenerationAndHarborImport(unittest.TestCase):
             self.assertEqual(shim_res["invocations"]["boundary_dispatches"], 2)
             self.assertEqual(shim_res["invocations"]["boundary_blocked"], 2)
             self.assertTrue(any("boundary_call_ceiling_enforced" in v for v in shim_res["spend"]["ceiling_violations"]))
+
+    def test_m15_r01_r02_nvidia_v3_summary_docker_container_boundary_and_provenance(self) -> None:
+        """M15-R01 & M15-R02: Real v3.0 int terminal_records, nested layout, Docker container boundary, workers, provenance, repeated run, and timeout cleanup."""
+        skill_dir = os.path.join(HUB_ROOT, "examples", "m15", "sample_skill")
+        harbor_src = os.path.join(HUB_ROOT, "examples", "m15", "sample_harbor_task")
+        with tempfile.TemporaryDirectory(prefix="scout-m15-r01-r02-") as tmp:
+            auth_file = os.path.join(tmp, "scoped_auth.json")
+            with open(auth_file, "w", encoding="utf-8") as fh:
+                json.dump({"scoped": True}, fh)
+
+            # 1. M15-R01: Exact pinned NVlabs/Skill2Env@8cef4aee v3.0 summary with int terminal_records,
+            #    progress logs before JSON, and nested <skill>/<task>/task.toml output layout.
+            nv3_cli = os.path.join(tmp, "nv3_nested_s2e.py")
+            with open(nv3_cli, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "import json, os, shutil, sys\n"
+                    "args = sys.argv[1:]\n"
+                    "out_dir = args[args.index('--out') + 1]\n"
+                    "nested = os.path.join(out_dir, 'sample_skill', 'task_nested_01')\n"
+                    "os.makedirs(os.path.dirname(nested), exist_ok=True)\n"
+                    f"shutil.copytree({harbor_src!r}, nested)\n"
+                    "print('[skill2env] starting batch generation for 1 skill...')\n"
+                    "print('[skill2env] skill=sample_skill status=retained')\n"
+                    "print(json.dumps({\n"
+                    "    'schema_version': '3.0',\n"
+                    "    'requested_skills': 1,\n"
+                    "    'terminal_records': 1,\n"
+                    "    'status_counts': {'retained': 1},\n"
+                    "    'retained_tasks': 1,\n"
+                    "    'attempts': 1,\n"
+                    "    'generator_invocations': 1,\n"
+                    "    'acceptance_gate': {'passed': True, 'failures': []},\n"
+                    "}))\n"
+                )
+            with open(nv3_cli, "rb") as fh:
+                nv3_sha = hashlib.sha256(fh.read()).hexdigest()
+
+            r01_ok = run_skill2env_provider(
+                skill_dir=skill_dir,
+                out_dir=os.path.join(tmp, "r01_ok"),
+                live_authorized=True,
+                subscription_authorized=True,
+                max_calls=2,
+                max_tasks_per_skill=1,
+                codex_max_attempts=1,
+                network_authorized=True,
+                auth_json_path=auth_file,
+                provider_command=[sys.executable, nv3_cli],
+                expected_executable_sha256=nv3_sha,
+                require_docker=False,
+            )
+            self.assertEqual(r01_ok["status"], "completed")
+            self.assertEqual(r01_ok["upstream_summary"]["terminal_records_count"], 1)
+            self.assertEqual(r01_ok["upstream_summary"]["requested_skills"], 1)
+            self.assertEqual(r01_ok["generated_task_count"], 1)
+
+            # Failing acceptance_gate or malformed summary never produces completed status
+            bad_gate_cli = os.path.join(tmp, "nv3_bad_gate.py")
+            with open(bad_gate_cli, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "import json, os, shutil, sys\n"
+                    "args = sys.argv[1:]\n"
+                    "out_dir = args[args.index('--out') + 1]\n"
+                    f"shutil.copytree({harbor_src!r}, os.path.join(out_dir, 't1'))\n"
+                    "print(json.dumps({'schema_version': '3.0', 'requested_skills': 1, 'terminal_records': 1, "
+                    "'retained_tasks': 1, 'attempts': 1, 'generator_invocations': 1, 'acceptance_gate': {'passed': False}}))\n"
+                )
+            with open(bad_gate_cli, "rb") as fh:
+                bad_gate_sha = hashlib.sha256(fh.read()).hexdigest()
+            r01_gate = run_skill2env_provider(
+                skill_dir=skill_dir,
+                out_dir=os.path.join(tmp, "r01_bad_gate"),
+                live_authorized=True,
+                subscription_authorized=True,
+                max_calls=2,
+                max_tasks_per_skill=1,
+                codex_max_attempts=1,
+                network_authorized=True,
+                auth_json_path=auth_file,
+                provider_command=[sys.executable, bad_gate_cli],
+                expected_executable_sha256=bad_gate_sha,
+                require_docker=False,
+            )
+            self.assertEqual(r01_gate["status"], "failed")
+            self.assertIn("acceptance_gate_failed", r01_gate["failure_reasons"])
+
+            malformed_cli = os.path.join(tmp, "nv3_malformed.py")
+            with open(malformed_cli, "w", encoding="utf-8") as fh:
+                fh.write("print('not-json-at-all {{broken')\n")
+            with open(malformed_cli, "rb") as fh:
+                mal_sha = hashlib.sha256(fh.read()).hexdigest()
+            r01_mal = run_skill2env_provider(
+                skill_dir=skill_dir,
+                out_dir=os.path.join(tmp, "r01_malformed"),
+                live_authorized=True,
+                subscription_authorized=True,
+                max_calls=2,
+                max_tasks_per_skill=1,
+                codex_max_attempts=1,
+                network_authorized=True,
+                auth_json_path=auth_file,
+                provider_command=[sys.executable, malformed_cli],
+                expected_executable_sha256=mal_sha,
+                require_docker=False,
+            )
+            self.assertNotEqual(r01_mal["status"], "completed")
+            self.assertEqual(r01_mal["upstream_summary"]["summary_parse_error"], "malformed_provider_summary_json")
+            self.assertTrue(os.path.isfile(r01_mal["reservation"]["reservation_path"]))
+
+            # 2. M15-R02: Docker container invocation boundary enforces planner + creator + retries + parallel workers
+            docker_log = os.path.join(tmp, "docker_invocations.jsonl")
+            fake_docker = os.path.join(tmp, "fake_docker.py")
+            with open(fake_docker, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "#!/usr/bin/env python3\n"
+                    "import json, os, sys, time\n"
+                    f"LOG = {docker_log!r}\n"
+                    "args = sys.argv[1:]\n"
+                    "with open(LOG, 'a', encoding='utf-8') as f:\n"
+                    "    f.write(json.dumps(args) + '\\n')\n"
+                    "if args and args[0] == 'info':\n"
+                    "    sys.exit(0)\n"
+                    "if args and args[0] == 'rm':\n"
+                    "    sys.exit(0)\n"
+                    "if '--version' in args:\n"
+                    "    print('codex 0.1.0-inert')\n"
+                    "    sys.exit(0)\n"
+                    "if 'SLEEP_HANG' in args:\n"
+                    "    time.sleep(30)\n"
+                    "print('inert-container-exec-ok')\n"
+                )
+            os.chmod(fake_docker, 0o755)
+
+            # Provider simulates real NVIDIA ContainerizedCodexRunner: 1x --version probe + 1x planner + 3x parallel workers
+            docker_provider = os.path.join(tmp, "docker_s2e_provider.py")
+            with open(docker_provider, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "import concurrent.futures, json, os, shutil, subprocess, sys\n"
+                    "args = sys.argv[1:]\n"
+                    "out_dir = args[args.index('--out') + 1]\n"
+                    "img = args[args.index('--generator-image') + 1]\n"
+                    "# 1. Readiness probe (--version) must not consume model call budget\n"
+                    "p_ver = subprocess.run(['docker', 'run', '--rm', '--entrypoint', 'codex', img, '--version'], capture_output=True, text=True)\n"
+                    "# 2. Planner container call (analyze)\n"
+                    "p_plan = subprocess.run(['docker', 'run', '--rm', '--interactive', img, '--sandbox', 'workspace-write', 'exec', 'analyze'], capture_output=True, text=True)\n"
+                    "# 3. Three concurrent creator/retry container calls racing against max_calls=2\n"
+                    "def _creator(i):\n"
+                    "    p = subprocess.run(['docker', 'run', '--rm', '--interactive', img, '--sandbox', 'workspace-write', 'exec', f'create-{i}'], capture_output=True, text=True)\n"
+                    "    return p.returncode\n"
+                    "with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:\n"
+                    "    rcs = list(ex.map(_creator, range(3)))\n"
+                    "# 4. Bypass attempts (docker exec & wrong image) must be denied (exit 96)\n"
+                    "p_exec_bypass = subprocess.run(['docker', 'exec', 'any', 'codex'], capture_output=True, text=True)\n"
+                    "p_bad_img = subprocess.run(['docker', 'run', '--rm', 'evil/unpinned:latest', 'exec'], capture_output=True, text=True)\n"
+                    "print(json.dumps({\n"
+                    "    'schema_version': '3.0', 'requested_skills': 1, 'terminal_records': 1, 'retained_tasks': 0,\n"
+                    "    'attempts': 1, 'generator_invocations': 1, 'acceptance_gate': {'passed': True},\n"
+                    "    'ver_rc': p_ver.returncode, 'plan_rc': p_plan.returncode, 'creator_rcs': rcs,\n"
+                    "    'exec_bypass_rc': p_exec_bypass.returncode, 'bad_img_rc': p_bad_img.returncode,\n"
+                    "}))\n"
+                )
+            with open(docker_provider, "rb") as fh:
+                dp_sha = hashlib.sha256(fh.read()).hexdigest()
+
+            pinned_img = "ghcr.io/nvlabs/skill2env-codex@sha256:" + ("a" * 64)
+            docker_out_dir = os.path.join(tmp, "docker_boundary_out")
+            r02_res = run_skill2env_provider(
+                skill_dir=skill_dir,
+                out_dir=docker_out_dir,
+                live_authorized=True,
+                subscription_authorized=True,
+                max_calls=2,
+                max_tasks_per_skill=1,
+                codex_max_attempts=1,
+                max_parallel_workers=3,
+                network_authorized=True,
+                auth_json_path=auth_file,
+                provider_command=[sys.executable, docker_provider],
+                expected_executable_sha256=dp_sha,
+                require_docker=True,
+                generator_image=pinned_img,
+                expected_generator_image_digest="sha256:" + ("a" * 64),
+                guarded_docker_path=fake_docker,
+            )
+            self.assertEqual(r02_res["status"], "ceiling_exceeded")
+            self.assertEqual(r02_res["reservation"]["boundary_guard_kind"], "docker_container_boundary")
+            self.assertEqual(r02_res["invocations"]["boundary_dispatches"], 2)
+            self.assertEqual(r02_res["invocations"]["boundary_blocked"], 2)
+            # Trusted control dir is strictly outside raw_provider_output & provider_run_state
+            self.assertIn(".scout_trusted_control", r02_res["reservation"]["reservation_path"])
+            # Real fake_docker saw ONLY: 1 info + 1 --version probe + 2 admitted model runs (NOT the 2 blocked calls or bypasses!)
+            with open(docker_log, encoding="utf-8") as dl:
+                docker_calls = [json.loads(ln) for ln in dl if ln.strip()]
+            exec_launches = [c for c in docker_calls if "exec" in c and c[0] == "run"]
+            self.assertEqual(len(exec_launches), 2, f"expected strictly 2 container model launches, got {exec_launches}")
+
+            # 3. Repeated invocation in SAME out_dir MUST NOT reset capacity!
+            r02_repeat = run_skill2env_provider(
+                skill_dir=skill_dir,
+                out_dir=docker_out_dir,
+                live_authorized=True,
+                subscription_authorized=True,
+                max_calls=2,
+                max_tasks_per_skill=1,
+                codex_max_attempts=1,
+                network_authorized=True,
+                auth_json_path=auth_file,
+                provider_command=[sys.executable, docker_provider],
+                expected_executable_sha256=dp_sha,
+                require_docker=True,
+                generator_image=pinned_img,
+                expected_generator_image_digest="sha256:" + ("a" * 64),
+                guarded_docker_path=fake_docker,
+            )
+            self.assertEqual(r02_repeat["status"], "ceiling_exceeded")
+            self.assertEqual(r02_repeat["reservation"]["boundary_guard_kind"], "prior_reservation_exhausted")
+            # Zero additional docker exec launches occurred!
+            with open(docker_log, encoding="utf-8") as dl:
+                docker_calls_after = [json.loads(ln) for ln in dl if ln.strip()]
+            self.assertEqual(len([c for c in docker_calls_after if "exec" in c and c[0] == "run"]), 2)
+
+            # 4. Image digest mismatch blocks BEFORE dispatch
+            r02_bad_img = run_skill2env_provider(
+                skill_dir=skill_dir,
+                out_dir=os.path.join(tmp, "bad_img_out"),
+                live_authorized=True,
+                subscription_authorized=True,
+                max_calls=2,
+                max_tasks_per_skill=1,
+                codex_max_attempts=1,
+                network_authorized=True,
+                auth_json_path=auth_file,
+                provider_command=[sys.executable, docker_provider],
+                expected_executable_sha256=dp_sha,
+                require_docker=True,
+                generator_image=pinned_img,
+                expected_generator_image_digest="sha256:" + ("b" * 64),
+                guarded_docker_path=fake_docker,
+            )
+            self.assertEqual(r02_bad_img["status"], "blocked")
+            self.assertTrue(any("unverified_generator_image_provenance" in m for m in r02_bad_img["missing_prerequisites"]))
+
+            # 5. Wall timeout kills hanging container AND calls `docker rm -f <tracked_name>` (zero orphaned containers!)
+            hang_provider = os.path.join(tmp, "hang_docker_provider.py")
+            with open(hang_provider, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "import subprocess, sys\n"
+                    "args = sys.argv[1:]\n"
+                    "img = args[args.index('--generator-image') + 1]\n"
+                    "subprocess.run(['docker', 'run', '--rm', img, 'exec', 'SLEEP_HANG'])\n"
+                )
+            with open(hang_provider, "rb") as fh:
+                hang_sha = hashlib.sha256(fh.read()).hexdigest()
+            r02_timeout = run_skill2env_provider(
+                skill_dir=skill_dir,
+                out_dir=os.path.join(tmp, "timeout_out"),
+                live_authorized=True,
+                subscription_authorized=True,
+                max_calls=2,
+                max_wall_seconds=1.2,
+                max_tasks_per_skill=1,
+                codex_max_attempts=1,
+                network_authorized=True,
+                auth_json_path=auth_file,
+                provider_command=[sys.executable, hang_provider],
+                expected_executable_sha256=hang_sha,
+                require_docker=True,
+                generator_image=pinned_img,
+                expected_generator_image_digest="sha256:" + ("a" * 64),
+                guarded_docker_path=fake_docker,
+            )
+            self.assertTrue(r02_timeout["timed_out"])
+            self.assertEqual(r02_timeout["status"], "ceiling_exceeded")
+            with open(docker_log, encoding="utf-8") as dl:
+                all_dcalls = [json.loads(ln) for ln in dl if ln.strip()]
+            self.assertTrue(
+                any(len(c) >= 3 and c[0] == "rm" and c[1] == "-f" and c[2].startswith("scout-s2e-") for c in all_dcalls),
+                f"expected forced container cleanup via docker rm -f, got {all_dcalls}",
+            )
+
+            # 6. Provenance rejects unrelated executable even when an adjacent repo checkout has matching HEAD
+            fake_repo = os.path.join(tmp, "fake_repo")
+            os.makedirs(fake_repo)
+            subprocess.run(["git", "-C", fake_repo, "init", "-q"], check=True)
+            subprocess.run(["git", "-C", fake_repo, "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", fake_repo, "config", "user.name", "T"], check=True)
+            with open(os.path.join(fake_repo, "README.md"), "w", encoding="utf-8") as fh:
+                fh.write("x\n")
+            subprocess.run(["git", "-C", fake_repo, "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", fake_repo, "commit", "-q", "-m", "init"], check=True)
+            r02_unrel = run_skill2env_provider(
+                skill_dir=skill_dir,
+                out_dir=os.path.join(tmp, "unrel_out"),
+                live_authorized=True,
+                subscription_authorized=True,
+                max_calls=2,
+                max_tasks_per_skill=1,
+                codex_max_attempts=1,
+                network_authorized=True,
+                auth_json_path=auth_file,
+                provider_command=[sys.executable, nv3_cli],
+                skill2env_repo_dir=fake_repo,
+                require_docker=False,
+            )
+            self.assertEqual(r02_unrel["status"], "blocked")
+            self.assertTrue(any("unverified_skill2env_executable_provenance" in m for m in r02_unrel["missing_prerequisites"]))
 
 
 if __name__ == "__main__":
