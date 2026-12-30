@@ -244,6 +244,7 @@ class TestM15GenerationAndHarborImport(unittest.TestCase):
                 provider_command=[sys.executable, fake_cli],
                 expected_executable_sha256=fake_cli_sha,
                 require_docker=False,
+                summary_contract="legacy",
             )
             self.assertEqual(ok_run["status"], "completed")
             self.assertTrue(ok_run["upstream"]["provenance_verified"])
@@ -268,6 +269,7 @@ class TestM15GenerationAndHarborImport(unittest.TestCase):
                 provider_command=[sys.executable, fake_cli],
                 expected_executable_sha256=fake_cli_sha,
                 require_docker=False,
+                summary_contract="legacy",
             )
             self.assertEqual(over_calls["status"], "ceiling_exceeded")
             self.assertTrue(any("call_ceiling_exceeded" in v for v in over_calls["spend"]["ceiling_violations"]))
@@ -422,9 +424,9 @@ class TestM15GenerationAndHarborImport(unittest.TestCase):
                     "    'terminal_records': 1,\n"
                     "    'status_counts': {'retained': 1},\n"
                     "    'retained_tasks': 1,\n"
-                    "    'attempts': 1,\n"
+                    "    'attempts': [{'task_name': 'task_nested_01', 'variant': 0, 'status': 'retained', 'path': nested}],\n"
                     "    'generator_invocations': 1,\n"
-                    "    'acceptance_gate': {'passed': True, 'failures': []},\n"
+                    "    'acceptance_gate': {'all_retained_tasks_host_accepted': True, 'no_generation_failures': True, 'passed': True},\n"
                     "}))\n"
                 )
             with open(nv3_cli, "rb") as fh:
@@ -559,6 +561,11 @@ class TestM15GenerationAndHarborImport(unittest.TestCase):
 
             pinned_img = "ghcr.io/nvlabs/skill2env-codex@sha256:" + ("a" * 64)
             docker_out_dir = os.path.join(tmp, "docker_boundary_out")
+            # Deterministic controlled PATH guaranteed to contain NO `codex` executable (independent of host PATH!)
+            clean_bin_dir = os.path.join(tmp, "clean_host_path")
+            os.makedirs(clean_bin_dir, exist_ok=True)
+            controlled_clean_path = f"{clean_bin_dir}{os.pathsep}{os.path.dirname(sys.executable)}"
+
             r02_res = run_skill2env_provider(
                 skill_dir=skill_dir,
                 out_dir=docker_out_dir,
@@ -576,6 +583,7 @@ class TestM15GenerationAndHarborImport(unittest.TestCase):
                 generator_image=pinned_img,
                 expected_generator_image_digest="sha256:" + ("a" * 64),
                 guarded_docker_path=fake_docker,
+                host_path=controlled_clean_path,
             )
             self.assertEqual(r02_res["status"], "ceiling_exceeded")
             self.assertEqual(r02_res["reservation"]["boundary_guard_kind"], "docker_container_boundary")
@@ -606,6 +614,7 @@ class TestM15GenerationAndHarborImport(unittest.TestCase):
                 generator_image=pinned_img,
                 expected_generator_image_digest="sha256:" + ("a" * 64),
                 guarded_docker_path=fake_docker,
+                host_path=controlled_clean_path,
             )
             self.assertEqual(r02_repeat["status"], "ceiling_exceeded")
             self.assertEqual(r02_repeat["reservation"]["boundary_guard_kind"], "prior_reservation_exhausted")
@@ -631,6 +640,7 @@ class TestM15GenerationAndHarborImport(unittest.TestCase):
                 generator_image=pinned_img,
                 expected_generator_image_digest="sha256:" + ("b" * 64),
                 guarded_docker_path=fake_docker,
+                host_path=controlled_clean_path,
             )
             self.assertEqual(r02_bad_img["status"], "blocked")
             self.assertTrue(any("unverified_generator_image_provenance" in m for m in r02_bad_img["missing_prerequisites"]))
@@ -663,15 +673,123 @@ class TestM15GenerationAndHarborImport(unittest.TestCase):
                 generator_image=pinned_img,
                 expected_generator_image_digest="sha256:" + ("a" * 64),
                 guarded_docker_path=fake_docker,
+                host_path=controlled_clean_path,
             )
             self.assertTrue(r02_timeout["timed_out"])
             self.assertEqual(r02_timeout["status"], "ceiling_exceeded")
+            self.assertEqual(r02_timeout["reservation"]["boundary_guard_kind"], "docker_container_boundary")
             with open(docker_log, encoding="utf-8") as dl:
                 all_dcalls = [json.loads(ln) for ln in dl if ln.strip()]
             self.assertTrue(
                 any(len(c) >= 3 and c[0] == "rm" and c[1] == "-f" and c[2].startswith("scout-s2e-") for c in all_dcalls),
                 f"expected forced container cleanup via docker rm -f, got {all_dcalls}",
             )
+
+            # 5b. F4 deterministic combined mode: Docker + inert host `codex` on controlled PATH -> `docker_and_host_cli_boundary`
+            combined_bin_dir = os.path.join(tmp, "combined_host_path")
+            os.makedirs(combined_bin_dir, exist_ok=True)
+            host_codex_log = os.path.join(tmp, "inert_host_codex.jsonl")
+            inert_host_codex = os.path.join(combined_bin_dir, "codex")
+            with open(inert_host_codex, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "#!/usr/bin/env python3\n"
+                    "import json, sys\n"
+                    f"with open({host_codex_log!r}, 'a', encoding='utf-8') as f:\n"
+                    "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                    "print('inert-host-codex-ok')\n"
+                )
+            os.chmod(inert_host_codex, 0o755)
+            controlled_combined_path = f"{combined_bin_dir}{os.pathsep}{os.path.dirname(sys.executable)}"
+
+            combined_provider = os.path.join(tmp, "combined_provider.py")
+            with open(combined_provider, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "import json, subprocess, sys\n"
+                    "args = sys.argv[1:]\n"
+                    "img = args[args.index('--generator-image') + 1]\n"
+                    "p1 = subprocess.run(['docker', 'run', '--rm', img, 'exec', 'from-docker'], capture_output=True, text=True)\n"
+                    "p2 = subprocess.run(['codex', 'exec', 'from-host-1'], capture_output=True, text=True)\n"
+                    "p3 = subprocess.run(['codex', 'exec', 'from-host-2-over-cap'], capture_output=True, text=True)\n"
+                    "p4 = subprocess.run(['docker', 'run', '--rm', img, 'exec', 'from-docker-over-cap'], capture_output=True, text=True)\n"
+                    "print(json.dumps({'rcs': [p1.returncode, p2.returncode, p3.returncode, p4.returncode]}))\n"
+                )
+            with open(combined_provider, "rb") as fh:
+                comb_sha = hashlib.sha256(fh.read()).hexdigest()
+
+            comb_out = os.path.join(tmp, "combined_boundary_out")
+            r_comb = run_skill2env_provider(
+                skill_dir=skill_dir,
+                out_dir=comb_out,
+                live_authorized=True,
+                subscription_authorized=True,
+                max_calls=2,
+                max_tasks_per_skill=1,
+                codex_max_attempts=1,
+                network_authorized=True,
+                auth_json_path=auth_file,
+                provider_command=[sys.executable, combined_provider],
+                expected_executable_sha256=comb_sha,
+                require_docker=True,
+                generator_image=pinned_img,
+                expected_generator_image_digest="sha256:" + ("a" * 64),
+                guarded_docker_path=fake_docker,
+                host_path=controlled_combined_path,
+            )
+            self.assertEqual(r_comb["status"], "ceiling_exceeded")
+            self.assertEqual(r_comb["reservation"]["boundary_guard_kind"], "docker_and_host_cli_boundary")
+            self.assertEqual(r_comb["invocations"]["boundary_dispatches"], 2)
+            self.assertEqual(r_comb["invocations"]["boundary_blocked"], 2)
+            with open(host_codex_log, encoding="utf-8") as hcl:
+                host_codex_calls = [json.loads(ln) for ln in hcl if ln.strip()]
+            self.assertEqual(len(host_codex_calls), 1, f"expected strictly 1 admitted inert host codex call, got {host_codex_calls}")
+
+            # Restart in same combined out_dir stays exhausted (0 extra dispatches)
+            r_comb_rep = run_skill2env_provider(
+                skill_dir=skill_dir,
+                out_dir=comb_out,
+                live_authorized=True,
+                subscription_authorized=True,
+                max_calls=2,
+                max_tasks_per_skill=1,
+                codex_max_attempts=1,
+                network_authorized=True,
+                auth_json_path=auth_file,
+                provider_command=[sys.executable, combined_provider],
+                expected_executable_sha256=comb_sha,
+                require_docker=True,
+                generator_image=pinned_img,
+                expected_generator_image_digest="sha256:" + ("a" * 64),
+                guarded_docker_path=fake_docker,
+                host_path=controlled_combined_path,
+            )
+            self.assertEqual(r_comb_rep["status"], "ceiling_exceeded")
+            self.assertEqual(r_comb_rep["reservation"]["boundary_guard_kind"], "prior_reservation_exhausted")
+            with open(host_codex_log, encoding="utf-8") as hcl:
+                self.assertEqual(len([ln for ln in hcl if ln.strip()]), 1)
+
+            # Timeout cleanup in combined mode also cleans up container cleanly
+            r_comb_to = run_skill2env_provider(
+                skill_dir=skill_dir,
+                out_dir=os.path.join(tmp, "combined_timeout_out"),
+                live_authorized=True,
+                subscription_authorized=True,
+                max_calls=2,
+                max_wall_seconds=1.2,
+                max_tasks_per_skill=1,
+                codex_max_attempts=1,
+                network_authorized=True,
+                auth_json_path=auth_file,
+                provider_command=[sys.executable, hang_provider],
+                expected_executable_sha256=hang_sha,
+                require_docker=True,
+                generator_image=pinned_img,
+                expected_generator_image_digest="sha256:" + ("a" * 64),
+                guarded_docker_path=fake_docker,
+                host_path=controlled_combined_path,
+            )
+            self.assertTrue(r_comb_to["timed_out"])
+            self.assertEqual(r_comb_to["reservation"]["boundary_guard_kind"], "docker_and_host_cli_boundary")
+            self.assertTrue(any("wall_timeout_exceeded" in v for v in r_comb_to["spend"]["ceiling_violations"]))
 
             # 6. Provenance rejects unrelated executable even when an adjacent repo checkout has matching HEAD
             fake_repo = os.path.join(tmp, "fake_repo")
@@ -699,6 +817,137 @@ class TestM15GenerationAndHarborImport(unittest.TestCase):
             )
             self.assertEqual(r02_unrel["status"], "blocked")
             self.assertTrue(any("unverified_skill2env_executable_provenance" in m for m in r02_unrel["missing_prerequisites"]))
+
+    def test_f3_reject_contradictory_skill2env_v3_results_and_preserve_quarantine(self) -> None:
+        """F3 regression: reject every contradictory/incomplete Skill2Env v3.0 summary, preserve quarantine & accounting, and accept valid multi-task nested output."""
+        skill_dir = os.path.join(HUB_ROOT, "examples", "m15", "sample_skill")
+        harbor_src = os.path.join(HUB_ROOT, "examples", "m15", "sample_harbor_task")
+        fixture_path = os.path.join(HUB_ROOT, "examples", "m15", "skill2env_v3_summary_fixture.json")
+        with open(fixture_path, encoding="utf-8") as fh:
+            fixture = json.load(fh)
+        pos_summary = fixture["positive_single_skill_summary"]
+        rej_summary = fixture["rejected_batch_summary"]
+
+        with tempfile.TemporaryDirectory(prefix="scout-f3-s2e-") as tmp:
+            auth_file = os.path.join(tmp, "auth.json")
+            with open(auth_file, "w", encoding="utf-8") as fh:
+                json.dump({"inert": True}, fh)
+            clean_bin = os.path.join(tmp, "clean_bin")
+            os.makedirs(clean_bin, exist_ok=True)
+            clean_path = f"{clean_bin}{os.pathsep}{os.path.dirname(sys.executable)}"
+
+            def _run_case(name: str, summary_obj: object, task_rel_dirs: list[str], *, raw_stdout: str | None = None, max_calls: int = 4) -> dict:
+                cli = os.path.join(tmp, f"cli_{name}.py")
+                lines = [
+                    "import json, os, shutil, sys",
+                    "args = sys.argv[1:]",
+                    "out_dir = args[args.index('--out') + 1]",
+                ]
+                for rel in task_rel_dirs:
+                    lines.append(f"dest = os.path.join(out_dir, {rel!r})")
+                    lines.append("os.makedirs(os.path.dirname(dest), exist_ok=True)")
+                    lines.append(f"shutil.copytree({harbor_src!r}, dest)")
+                if raw_stdout is not None:
+                    lines.append(f"print({raw_stdout!r})")
+                else:
+                    lines.append(f"print(json.dumps({summary_obj!r}))")
+                with open(cli, "w", encoding="utf-8") as fh:
+                    fh.write("\n".join(lines) + "\n")
+                with open(cli, "rb") as fh:
+                    sha = hashlib.sha256(fh.read()).hexdigest()
+                return run_skill2env_provider(
+                    skill_dir=skill_dir,
+                    out_dir=os.path.join(tmp, f"out_{name}"),
+                    live_authorized=True,
+                    subscription_authorized=True,
+                    max_calls=max_calls,
+                    max_tasks_per_skill=2,
+                    codex_max_attempts=1,
+                    network_authorized=True,
+                    auth_json_path=auth_file,
+                    provider_command=[sys.executable, cli],
+                    expected_executable_sha256=sha,
+                    require_docker=False,
+                    host_path=clean_path,
+                )
+
+            # 1. Valid positive v3.0 fixture derived from pinned NVlabs/Skill2Env@8cef4aee -> completed
+            ok_1 = _run_case("pos_fixture", pos_summary, ["sample_skill/task_01"])
+            self.assertEqual(ok_1["status"], "completed", ok_1)
+            self.assertEqual(ok_1["failure_reasons"], [])
+            self.assertEqual(ok_1["generated_task_count"], 1)
+
+            # 2. Valid multi-task nested output (1 skill -> 2 retained tasks, 3 invocations) respects skills vs tasks vs invocations!
+            multi_summary = {
+                "schema_version": "3.0",
+                "requested_skills": 1,
+                "terminal_records": 1,
+                "status_counts": {"retained": 1},
+                "retained_tasks": 2,
+                "generator_invocations": 3,
+                "attempts": [
+                    {"task_name": "task_01", "variant": 0, "status": "retained", "path": "/out/s/task_01"},
+                    {"task_name": "task_02", "variant": 1, "status": "retained", "path": "/out/s/task_02"},
+                ],
+                "acceptance_gate": {
+                    "all_retained_tasks_host_accepted": True,
+                    "no_generation_failures": True,
+                    "passed": True,
+                },
+            }
+            ok_multi = _run_case("multi_nested", multi_summary, ["sample_skill/task_01", "sample_skill/task_02"])
+            self.assertEqual(ok_multi["status"], "completed", ok_multi)
+            self.assertEqual(ok_multi["generated_task_count"], 2)
+            self.assertEqual(ok_multi["invocations"]["generator_invocations"], 3)
+
+            # 3. Exact F3 contradictory case: 0-exit, 1 skill, 0 terminal_records, 0 retained_tasks, no acceptance_gate, 1 task dir
+            f3_exact = _run_case(
+                "f3_exact",
+                {"schema_version": "3.0", "requested_skills": 1, "terminal_records": 0, "retained_tasks": 0, "generator_invocations": 1},
+                ["sample_skill/task_01"],
+            )
+            self.assertEqual(f3_exact["status"], "failed")
+            self.assertEqual(f3_exact["invocations"]["generator_invocations"], 1)
+            self.assertEqual(len(f3_exact["quarantined_imports"]), 1)
+            self.assertIn("v3_missing_or_invalid_field:acceptance_gate", f3_exact["failure_reasons"])
+            self.assertIn("v3_terminal_records_insufficient:0<1", f3_exact["failure_reasons"])
+            self.assertIn("v3_no_retained_tasks", f3_exact["failure_reasons"])
+            self.assertIn("v3_retained_tasks_inventory_mismatch:summary=0!=disk=1", f3_exact["failure_reasons"])
+
+            # 4. Independent inconsistency matrix (each single defect rejected with specific reason!)
+            inconsistencies = [
+                ("missing_gate", {k: v for k, v in pos_summary.items() if k != "acceptance_gate"}, ["sample_skill/task_01"], "v3_missing_or_invalid_field:acceptance_gate"),
+                ("gate_host_false", {**pos_summary, "acceptance_gate": {"all_retained_tasks_host_accepted": False, "no_generation_failures": True, "passed": True}}, ["sample_skill/task_01"], "acceptance_gate_host_acceptance_false"),
+                ("gate_gen_fail", {**pos_summary, "acceptance_gate": {"all_retained_tasks_host_accepted": True, "no_generation_failures": False, "passed": True}}, ["sample_skill/task_01"], "acceptance_gate_generation_failures_present"),
+                ("disk_count_mismatch", {**pos_summary, "retained_tasks": 2, "attempts": pos_summary["attempts"] * 2, "generator_invocations": 2}, ["sample_skill/task_01"], "v3_retained_tasks_inventory_mismatch:summary=2!=disk=1"),
+                ("status_counts_mismatch", {**pos_summary, "status_counts": {"retained": 2}}, ["sample_skill/task_01"], "v3_status_counts_mismatch_terminal_records:2!=1"),
+                ("attempts_not_list", {**pos_summary, "attempts": 1}, ["sample_skill/task_01"], "v3_missing_or_invalid_field:attempts"),
+                ("attempts_retained_mismatch", {**pos_summary, "attempts": [{"task_name": "t1", "status": "skipped"}]}, ["sample_skill/task_01"], "v3_attempts_retained_mismatch"),
+                ("attempts_failed_present", {**pos_summary, "attempts": pos_summary["attempts"] + [{"task_name": "t2", "status": "failed"}]}, ["sample_skill/task_01"], "v3_failed_attempts_present:1"),
+                ("invocations_less_than_retained", {**pos_summary, "generator_invocations": 0}, ["sample_skill/task_01"], "v3_invocations_insufficient:0<1"),
+                ("wrong_terminal_type", {**pos_summary, "terminal_records": [1]}, ["sample_skill/task_01"], "v3_missing_or_invalid_field:terminal_records"),
+                ("wrong_schema_version", {**pos_summary, "schema_version": "2.0"}, ["sample_skill/task_01"], "v3_invalid_schema_version"),
+            ]
+            for cname, sobj, dirs, expected_reason_substr in inconsistencies:
+                res = _run_case(cname, sobj, dirs)
+                self.assertEqual(res["status"], "failed", f"{cname} should fail, got {res}")
+                self.assertTrue(
+                    any(expected_reason_substr in r for r in res["failure_reasons"]),
+                    f"{cname} expected {expected_reason_substr!r} in {res['failure_reasons']}",
+                )
+                self.assertEqual(len(res["quarantined_imports"]), len(dirs))
+
+            # 5. Rejected batch fixture (0 retained, failed acceptance_gate, 0 dirs) -> failed with preserved accounting
+            rej_res = _run_case("rejected_batch", rej_summary, [])
+            self.assertEqual(rej_res["status"], "failed")
+            self.assertIn("acceptance_gate_failed", rej_res["failure_reasons"])
+            self.assertEqual(rej_res["invocations"]["generator_invocations"], 1)
+
+            # 6. Malformed output preserves diagnostics & quarantine
+            mal_res = _run_case("malformed", {}, ["sample_skill/task_01"], raw_stdout="corrupt {{json")
+            self.assertEqual(mal_res["status"], "ceiling_exceeded")  # unaccounted_provider_invocations with 0 boundary dispatches
+            self.assertIn("malformed_provider_summary_json", mal_res["failure_reasons"])
+            self.assertEqual(len(mal_res["quarantined_imports"]), 1)
 
 
 if __name__ == "__main__":

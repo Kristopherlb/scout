@@ -57,7 +57,14 @@ class TestM15FiveBoundaryConformanceAndRealCLI(unittest.TestCase):
         skill_dir = os.path.join(HUB_ROOT, "examples", "m15", "sample_skill")
         harbor_src = os.path.join(HUB_ROOT, "examples", "m15", "sample_harbor_task")
 
-        # When SCOUT_TEST_SKILL2ENV_DIR is provided (local conformance refresh), generate summary directly from upstream!
+        fixture_path = os.path.join(HUB_ROOT, "examples", "m15", "skill2env_v3_summary_fixture.json")
+        with open(fixture_path, encoding="utf-8") as fh:
+            fixture_doc = json.load(fh)
+        frozen_summary = fixture_doc["positive_single_skill_summary"]
+        frozen_canonical = json.dumps(frozen_summary, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        self.assertEqual(hashlib.sha256(frozen_canonical).hexdigest(), fixture_doc["positive_summary_sha256"])
+
+        # When SCOUT_TEST_SKILL2ENV_DIR is provided (local conformance refresh), verify zero producer drift directly against upstream!
         s2e_dir = os.environ.get("SCOUT_TEST_SKILL2ENV_DIR")
         if s2e_dir and os.path.isdir(s2e_dir):
             if s2e_dir not in sys.path:
@@ -69,25 +76,26 @@ class TestM15FiveBoundaryConformanceAndRealCLI(unittest.TestCase):
             rec = GenerationRecord(
                 skill_id="sample-skill",
                 provider="local",
-                source_path="/tmp/skill",
+                source_path="/synthetic/sample-skill",
                 status="retained",
                 stage="complete",
                 generator_invocations=1,
-                attempts=[{"task_name": "task_01", "variant": 0, "status": "retained", "path": "/tmp/task_01"}],
+                attempts=[
+                    {
+                        "task_name": "task_01",
+                        "variant": 0,
+                        "status": "retained",
+                        "reason_code": None,
+                        "reason": None,
+                        "path": "/synthetic/out/sample-skill/task_01",
+                        "digest": "0" * 64,
+                    }
+                ],
             )
-            summary_payload = _aggregate_summaries({"0000-root": summarize_records([rec], requested=1)}, requested=1)
+            summary_payload = _aggregate_summaries({"0000-sample-skill": summarize_records([rec], requested=1)}, requested=1)
+            self.assertEqual(summary_payload, frozen_summary, "Pinned Skill2Env producer drifted from offline v3.0 fixture!")
         else:
-            # Frozen contract snapshot emitted verbatim by NVlabs/Skill2Env@8cef4aeeb1e859a9ea9b8963e13af981672724fe
-            summary_payload = {
-                "schema_version": "3.0",
-                "requested_skills": 1,
-                "terminal_records": 1,
-                "status_counts": {"retained": 1},
-                "retained_tasks": 1,
-                "attempts": 1,
-                "generator_invocations": 1,
-                "acceptance_gate": {"passed": True, "failures": []},
-            }
+            summary_payload = frozen_summary
 
         self.assertIsInstance(summary_payload["terminal_records"], int)
         with tempfile.TemporaryDirectory(prefix="scout-b1-conf-") as tmp:
