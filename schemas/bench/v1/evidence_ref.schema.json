@@ -1,0 +1,23 @@
+{
+  "$id": "https://scout.local/schemas/bench/v1/evidence_ref.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "schema_version": {
+      "const": "scout.evidence-ref/v1"
+    }
+  },
+  "required": [
+    "schema_version",
+    "ref_id",
+    "requirement_id",
+    "case_ref",
+    "control_ref",
+    "observation_source",
+    "verdict_status",
+    "dataset_class",
+    "eligible_audience",
+    "artifact_digest"
+  ],
+  "title": "Scout M1.5 Scoped Evidence Reference (v1)",
+  "type": "object"
+}

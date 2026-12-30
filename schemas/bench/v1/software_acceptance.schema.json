@@ -1,0 +1,23 @@
+{
+  "$id": "https://scout.local/schemas/bench/v1/software_acceptance.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "schema_version": {
+      "const": "scout.software-acceptance/v1"
+    }
+  },
+  "required": [
+    "schema_version",
+    "spec_id",
+    "candidate_id",
+    "verdict_status",
+    "error_classification",
+    "passed",
+    "eval_valid",
+    "cases",
+    "rebuild_checks",
+    "cleanup_verified"
+  ],
+  "title": "Scout M1.5 Direct Software Acceptance Report (v1)",
+  "type": "object"
+}

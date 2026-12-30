@@ -17,6 +17,13 @@ TELEMETRY_EXPORT_SCHEMA_VERSION = "scout.telemetry-export/v1"
 PROVENANCE_SCHEMA_VERSION = "scout.provenance/v1"
 TRAJECTORY_SCHEMA_VERSION = "scout.trajectory/v1"
 ACCOUNTING_MODEL_VERSION = "2.0.0"
+AUTHORING_PLAN_SCHEMA_VERSION = "scout.authoring-plan/v1"
+DECLARATIVE_SPEC_SCHEMA_VERSION = "scout.declarative-spec/v1"
+HARBOR_IMPORT_SCHEMA_VERSION = "scout.harbor-import/v1"
+CUSTODIAN_SCHEMA_VERSION = "scout.custodian/v1"
+TARGET_BINDING_SCHEMA_VERSION = "scout.target-binding/v1"
+EVIDENCE_REF_SCHEMA_VERSION = "scout.evidence-ref/v1"
+SOFTWARE_ACCEPTANCE_SCHEMA_VERSION = "scout.software-acceptance/v1"
 
 ALLOWED_MODEL_POLICIES = frozenset({
     "harness_default",

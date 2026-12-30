@@ -1,0 +1,28 @@
+{
+  "$id": "https://scout.local/schemas/bench/v1/target_binding.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "schema_version": {
+      "const": "scout.target-binding/v1"
+    },
+    "target_kind": {
+      "enum": [
+        "software",
+        "frontier_harness",
+        "local_inference",
+        "model_specialization",
+        "rl_policy_contract"
+      ],
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema_version",
+    "target_id",
+    "target_kind",
+    "spec",
+    "binding_digest"
+  ],
+  "title": "Scout M1.5 Generic Target Binding (v1)",
+  "type": "object"
+}

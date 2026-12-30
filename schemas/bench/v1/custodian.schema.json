@@ -1,0 +1,17 @@
+{
+  "$id": "https://scout.local/schemas/bench/v1/custodian.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "schema_version": {
+      "const": "scout.custodian/v1"
+    }
+  },
+  "required": [
+    "schema_version",
+    "custodian_id",
+    "datasets",
+    "requests"
+  ],
+  "title": "Scout M1.5 Holdout Custodian State & Exchange (v1)",
+  "type": "object"
+}

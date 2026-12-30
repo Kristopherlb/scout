@@ -27,7 +27,14 @@ from scout_bench import (  # noqa: E402
     EXIT_PENDING,
     EXIT_SUCCESS,
 )
+from scout_bench.authoring import (  # noqa: E402
+    compile_declarative_suite,
+    import_harbor_package,
+    plan_from_source,
+    run_skill2env_provider,
+)
 from scout_bench.bundle import pack_bundle, verify_bundle  # noqa: E402
+from scout_bench.declarative_runtime import run_direct_software_acceptance  # noqa: E402
 from scout_bench.engine import (  # noqa: E402
     calibrate_suite,
     clean_run,
@@ -45,6 +52,7 @@ from scout_bench.engine import (  # noqa: E402
 from scout_bench.errors import BenchError  # noqa: E402
 from scout_bench.executors import smoke_check_harness  # noqa: E402
 from scout_bench.isolation import doctor_host  # noqa: E402
+from scout_bench.protected_runner import qualify_and_run_protected_surrogate  # noqa: E402
 from scout_bench.providers import get_provider  # noqa: E402
 from scout_bench.schemas import (  # noqa: E402
     export_schemas,
@@ -52,6 +60,7 @@ from scout_bench.schemas import (  # noqa: E402
     scaffold_suite,
     validate_env_request,
 )
+from scout_bench.targets import evaluate_specialization_observations, validate_target_binding  # noqa: E402
 from scout_bench.yaml_loader import load_data_file  # noqa: E402
 
 
@@ -213,6 +222,66 @@ def build_parser() -> argparse.ArgumentParser:
     p_smk.add_argument("--budget-usd", type=float, default=None, help="Approved spend ceiling in USD")
     p_smk.add_argument("--subscription-authorized", action="store_true", help="Assert authorized subscription access")
     p_smk.add_argument("--json", action="store_true", dest="as_json")
+
+    p_ap = sub.add_parser("author-plan", help="Inertly discover a source and produce a traceable authoring plan (R1)")
+    p_ap.add_argument("source_path", help="Path to skill directory, requirements document, or declarative contract")
+    p_ap.add_argument("--seed", type=int, default=42)
+    p_ap.add_argument("--sensitivity", default="synthetic", choices=["public", "synthetic", "internal", "protected"])
+    p_ap.add_argument("--out", default=None, help="Optional output file for authoring plan JSON")
+    p_ap.add_argument("--json", action="store_true", dest="as_json")
+
+    p_ag = sub.add_parser("author-generate", help="Compile a declarative requirements spec into a standalone Scout suite (R2 Route 1)")
+    p_ag.add_argument("spec_path", help="Path to scout.declarative-spec/v1 YAML/JSON file")
+    p_ag.add_argument("--out", required=True, help="Output directory for generated scout.suite/v1")
+    p_ag.add_argument("--seed", type=int, default=42)
+    p_ag.add_argument("--clock", default="2026-01-01T00:00:00Z")
+    p_ag.add_argument("--json", action="store_true", dest="as_json")
+
+    p_ih = sub.add_parser("import-harbor", help="Quarantine and import an offline Harbor package without executing it (R2 Route 2)")
+    p_ih.add_argument("harbor_dir", help="Path to Harbor task package directory")
+    p_ih.add_argument("--out", required=True, help="Quarantine output directory")
+    p_ih.add_argument("--suite-id", default=None)
+    p_ih.add_argument("--reviewer", default=None)
+    p_ih.add_argument("--review-notes", default=None)
+    p_ih.add_argument("--approve", action="store_true", dest="approve_quarantined_verifier")
+    p_ih.add_argument("--json", action="store_true", dest="as_json")
+
+    p_s2e = sub.add_parser("author-skill2env", help="Invoke out-of-process pinned Skill2Env provider with external ceilings (R2 Route 3)")
+    p_s2e.add_argument("skill_dir", help="Path to unfamiliar skill directory")
+    p_s2e.add_argument("--out", required=True, help="Output directory for raw + quarantined outputs")
+    p_s2e.add_argument("--live-authorized", action="store_true")
+    p_s2e.add_argument("--network-authorized", action="store_true")
+    p_s2e.add_argument("--budget-usd", type=float, default=None)
+    p_s2e.add_argument("--max-calls", type=int, default=None)
+    p_s2e.add_argument("--max-wall-seconds", type=float, default=1800.0)
+    p_s2e.add_argument("--max-tasks-per-skill", type=int, default=2)
+    p_s2e.add_argument("--model", default="gpt-5.6-sol")
+    p_s2e.add_argument("--reasoning-effort", default="high")
+    p_s2e.add_argument("--auth-json", default=None)
+    p_s2e.add_argument("--json", action="store_true", dest="as_json")
+
+    p_acc = sub.add_parser("accept", help="Run direct software acceptance against a declarative requirements spec (Slice A)")
+    p_acc.add_argument("--spec", required=True, help="Path to scout.declarative-spec/v1 YAML/JSON file")
+    p_acc.add_argument("--candidate-id", required=True, help="Identifier for packaged software candidate")
+    p_acc.add_argument("--seed", type=int, default=42)
+    p_acc.add_argument("--clock", default="2026-01-01T00:00:00Z")
+    p_acc.add_argument("--timeout", type=float, default=15.0)
+    p_acc.add_argument("--simulate-broken-verifier", action="store_true")
+    p_acc.add_argument("--candidate-cmd", nargs="+", required=True, help="Direct candidate executable argv")
+    p_acc.add_argument("--json", action="store_true", dest="as_json")
+
+    p_qp = sub.add_parser("qualify-protected", help="Mechanically qualify single-host protected isolation using synthetic surrogates (R6/G6)")
+    p_qp.add_argument("--candidate-user", default=None, help="Distinct unprivileged OS username for candidate execution")
+    p_qp.add_argument("--backend", default="auto", choices=["auto", "bwrap_distinct_uid", "docker_network_none"])
+    p_qp.add_argument("--docker-image", default=None, help="Digest-pinned Docker image if using docker_network_none")
+    p_qp.add_argument("--work-root", default=None)
+    p_qp.add_argument("--json", action="store_true", dest="as_json")
+
+    p_et = sub.add_parser("eval-target", help="Validate generic target binding and evaluate specialization observations (R7)")
+    p_et.add_argument("--binding", required=True, help="Path to scout.target-binding/v1 JSON/YAML")
+    p_et.add_argument("--observations", default=None, help="Optional JSON file with paired specialization observations")
+    p_et.add_argument("--dataset-class", default="development", choices=["development", "blind_validation", "sealed_confirmation"])
+    p_et.add_argument("--json", action="store_true", dest="as_json")
 
     return parser
 
@@ -496,6 +565,142 @@ def main(argv: Sequence[str] | None = None) -> int:
                 human_text="\n".join(lines),
             )
             return code
+
+        if args.verb == "author-plan":
+            plan = plan_from_source(args.source_path, seed=args.seed, sensitivity=args.sensitivity)
+            if args.out:
+                with open(args.out, "w", encoding="utf-8") as stream:
+                    json.dump(plan, stream, indent=2, sort_keys=True)
+                    stream.write("\n")
+            cov = plan["coverage_summary"]
+            text = (
+                f"author-plan [{plan['source_discovery']['source_kind']}]: "
+                f"clauses={cov['total_clauses']} supported={cov['supported']} "
+                f"ambiguous={cov['ambiguous']} unsupported={cov['unsupported']} "
+                f"manual_required={plan['manual_interpretation_required']}"
+            )
+            _emit(as_json=as_json, command=verb, target=plan["source_discovery"]["source_family_id"], status="ok", stage="planned", artifacts=plan, human_text=text)
+            return EXIT_SUCCESS
+
+        if args.verb == "author-generate":
+            gen_res = compile_declarative_suite(args.spec_path, out_dir=args.out, seed=args.seed, clock=args.clock)
+            text = (
+                f"author-generate [{gen_res['suite_id']}]: evidence_id={gen_res['evidence_id']} "
+                f"out={gen_res['suite_dir']} unsupported_clauses={len(gen_res['plan']['unsupported_clauses'])}"
+            )
+            _emit(as_json=as_json, command=verb, target=gen_res["suite_id"], status="ok", stage="generated", artifacts=gen_res, human_text=text)
+            return EXIT_SUCCESS
+
+        if args.verb == "import-harbor":
+            imp = import_harbor_package(
+                args.harbor_dir,
+                quarantine_out_dir=args.out,
+                suite_id=args.suite_id,
+                reviewer=args.reviewer,
+                review_notes=args.review_notes,
+                approve_quarantined_verifier=args.approve_quarantined_verifier,
+            )
+            text = (
+                f"import-harbor [{imp['suite_id']}]: evidence_id={imp['evidence_id']} "
+                f"quarantine={imp['review']['quarantine_status']} dockerfile_ok={imp['dockerfile_audit']['passed']}"
+            )
+            _emit(as_json=as_json, command=verb, target=imp["suite_id"], status="ok", stage="quarantined", artifacts=imp, human_text=text)
+            return EXIT_SUCCESS
+
+        if args.verb == "author-skill2env":
+            s2e = run_skill2env_provider(
+                skill_dir=args.skill_dir,
+                out_dir=args.out,
+                live_authorized=args.live_authorized,
+                budget_usd=args.budget_usd,
+                max_calls=args.max_calls,
+                max_wall_seconds=args.max_wall_seconds,
+                max_tasks_per_skill=args.max_tasks_per_skill,
+                model=args.model,
+                reasoning_effort=args.reasoning_effort,
+                network_authorized=args.network_authorized,
+                auth_json_path=args.auth_json,
+            )
+            code = EXIT_SUCCESS if s2e["status"] == "completed" else EXIT_INFRASTRUCTURE
+            text = f"author-skill2env: status={s2e['status']} evidence_id={s2e['evidence_id']}"
+            _emit(
+                as_json=as_json,
+                command=verb,
+                target=s2e["evidence_id"],
+                status="ok" if code == 0 else s2e["status"],
+                stage="author_skill2env",
+                artifacts=s2e,
+                errors=[{"code": "skill2env_blocked", "message": m} for m in s2e.get("missing_prerequisites") or ()],
+                human_text=text,
+            )
+            return code
+
+        if args.verb == "accept":
+            spec = load_data_file(args.spec)
+            acc = run_direct_software_acceptance(
+                declarative_spec=spec,
+                candidate_command=args.candidate_cmd,
+                candidate_id=args.candidate_id,
+                seed=args.seed,
+                clock=args.clock,
+                timeout_seconds=args.timeout,
+                simulate_broken_verifier=args.simulate_broken_verifier,
+            )
+            if acc["verdict_status"] == "pass":
+                code = EXIT_SUCCESS
+            elif acc["error_classification"] == "infrastructure_failure":
+                code = EXIT_INFRASTRUCTURE
+            else:
+                code = EXIT_FAILURE
+            text = (
+                f"accept [{acc['spec_id']} / {acc['candidate_id']}]: verdict={acc['verdict_status']} "
+                f"classification={acc['error_classification']} passed={acc['cases_passed']}/{acc['cases_total']} "
+                f"cleanup={acc['cleanup_verified']}"
+            )
+            _emit(as_json=as_json, command=verb, target=acc["candidate_id"], status=acc["verdict_status"], stage="accepted", artifacts=acc, human_text=text)
+            return code
+
+        if args.verb == "qualify-protected":
+            qp = qualify_and_run_protected_surrogate(
+                work_root=args.work_root,
+                candidate_user=args.candidate_user,
+                isolation_backend=args.backend,
+                docker_image=args.docker_image,
+            )
+            code = EXIT_SUCCESS if qp["status"] == "qualified_pass" else EXIT_INFRASTRUCTURE
+            text = (
+                f"qualify-protected [{qp['host_os']}]: status={qp['status']} "
+                f"evaluator_uid={qp['evaluator_uid']} candidate_uid={qp['candidate_uid_observed']} "
+                f"exposures={qp['exposures_spent']} cleanup={qp['cleanup_verified']}"
+            )
+            _emit(
+                as_json=as_json,
+                command=verb,
+                target="protected",
+                status="ok" if code == 0 else qp["status"],
+                stage="qualify_protected",
+                artifacts=qp,
+                errors=[{"code": "protected_blocked", "message": b} for b in qp.get("blockers") or ()],
+                human_text=text,
+            )
+            return code
+
+        if args.verb == "eval-target":
+            binding = validate_target_binding(load_data_file(args.binding))
+            if args.observations:
+                obs_doc = load_data_file(args.observations)
+                obs_rows = obs_doc["observations"] if isinstance(obs_doc, dict) and "observations" in obs_doc else obs_doc
+                res = evaluate_specialization_observations(
+                    target_binding=binding,
+                    observations=obs_rows,
+                    dataset_class=args.dataset_class,
+                )
+                code = EXIT_SUCCESS if res["passed"] else (EXIT_INFRASTRUCTURE if res["verdict_status"] == "invalid_evidence" else EXIT_FAILURE)
+                text = f"eval-target [{res['target_id']}]: verdict={res['verdict_status']} promotion_eligible={res['promotion_eligible']}"
+                _emit(as_json=as_json, command=verb, target=res["target_id"], status=res["verdict_status"], stage="evaluated", artifacts=res, human_text=text)
+                return code
+            _emit(as_json=as_json, command=verb, target=binding["target_id"], status="ok", stage="validated", artifacts=binding, human_text=f"valid target binding {binding['target_id']} ({binding['target_kind']})")
+            return EXIT_SUCCESS
 
         raise BenchError("unknown_verb", "verb", f"unknown bench subcommand {args.verb!r}", "Run `bin/lfd bench --help`.")
 

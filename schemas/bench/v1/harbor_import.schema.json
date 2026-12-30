@@ -1,0 +1,24 @@
+{
+  "$id": "https://scout.local/schemas/bench/v1/harbor_import.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "schema_version": {
+      "const": "scout.harbor-import/v1"
+    }
+  },
+  "required": [
+    "schema_version",
+    "route",
+    "evidence_id",
+    "executed_on_import",
+    "suite_id",
+    "package_digest",
+    "license",
+    "dockerfile_audit",
+    "mapping",
+    "provenance",
+    "review"
+  ],
+  "title": "Scout M1.5 Quarantined Harbor Package Import (v1)",
+  "type": "object"
+}
