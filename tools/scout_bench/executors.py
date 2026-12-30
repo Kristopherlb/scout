@@ -43,6 +43,11 @@ def get_adapter_capabilities(arm_config: Mapping[str, Any]) -> dict[str, Any]:
     ex: Mapping[str, Any] = raw_ex if isinstance(raw_ex, Mapping) else {}
     parser = str(ex.get("output_parser") or "none")
     adapter = infer_adapter_name(arm_config)
+    enforces_cap = bool(
+        ex.get("cost_cap_enforcement") == "executor_enforced"
+        and parser != "codex_jsonl"
+        and adapter != "codex"
+    )
     if parser == "generic_jsonl":
         return {
             "adapter": adapter,
@@ -50,6 +55,7 @@ def get_adapter_capabilities(arm_config: Mapping[str, Any]) -> dict[str, Any]:
             "emits_observed_model_identity": True,
             "emits_per_request_timing": True,
             "emits_per_turn_timing": True,
+            "enforces_hard_cost_cap": enforces_cap,
         }
     if parser == "codex_jsonl":
         return {
@@ -58,6 +64,7 @@ def get_adapter_capabilities(arm_config: Mapping[str, Any]) -> dict[str, Any]:
             "emits_observed_model_identity": False,
             "emits_per_request_timing": False,
             "emits_per_turn_timing": False,
+            "enforces_hard_cost_cap": False,
         }
     return {
         "adapter": adapter,
@@ -65,6 +72,7 @@ def get_adapter_capabilities(arm_config: Mapping[str, Any]) -> dict[str, Any]:
         "emits_observed_model_identity": False,
         "emits_per_request_timing": False,
         "emits_per_turn_timing": False,
+        "enforces_hard_cost_cap": enforces_cap,
     }
 
 
@@ -841,6 +849,8 @@ def run_attempt_executor(
     is_rehearsal: bool = False,
     retry_idx: int = 0,
     planted_markers: Sequence[str] = (),
+    enforced_dispatch_cost_cap_usd: float | None = None,
+    remaining_cost_headroom_usd: float | None = None,
 ) -> dict[str, Any]:
     """Execute one attempt dispatch using `deterministic` or `cli_harness` executor."""
     ex = arm_config["executor"]
@@ -916,6 +926,7 @@ def run_attempt_executor(
                     and float((experiment_budgets or {})["max_cost_per_dispatch_usd"]) >= 0.0
                 )
             )
+            caps = get_adapter_capabilities(arm_config)
             if not has_pricing and not allow_retro:
                 raise BenchError(
                     "unenforceable_cost_cap",
@@ -924,12 +935,12 @@ def run_attempt_executor(
                     "Provide pricing_snapshot[pricing_key] or explicitly set allow_retrospective_cost_estimate: true for opaque billing.",
                     exit_code=2,
                 )
-            if not has_dispatch_bound and not allow_retro:
+            if (not has_dispatch_bound or not caps["enforces_hard_cost_cap"]) and not allow_retro:
                 raise BenchError(
                     "unenforceable_cost_cap",
-                    f"arms.{arm_config['name']}.executor.max_cost_per_dispatch_usd",
-                    "paid CLI harness has no bounded per-dispatch cost reservation to guarantee max_cost_usd",
-                    "Configure budgets.max_cost_per_dispatch_usd or executor.max_cost_per_dispatch_usd, or explicitly set allow_retrospective_cost_estimate: true.",
+                    f"arms.{arm_config['name']}.executor.cost_cap_enforcement",
+                    "paid CLI harness does not mechanically enforce a bounded per-dispatch cost ceiling",
+                    "Configure cost_cap_enforcement='executor_enforced' with max_cost_per_dispatch_usd on a supported executor, or explicitly set allow_retrospective_cost_estimate: true.",
                     exit_code=2,
                 )
 
@@ -941,6 +952,14 @@ def run_attempt_executor(
         arm_name=arm_config["name"],
     )
     cmd, applied_selectors = apply_arm_selectors(cmd, arm_config)
+    raw_atpl = ex.get("arg_templates")
+    if (
+        enforced_dispatch_cost_cap_usd is not None
+        and isinstance(raw_atpl, Mapping)
+        and isinstance(raw_atpl.get("max_cost_flag"), str)
+        and raw_atpl["max_cost_flag"]
+    ):
+        cmd = list(cmd) + [str(raw_atpl["max_cost_flag"]), f"{float(enforced_dispatch_cost_cap_usd):.8f}"]
 
     usage_out_path = os.path.join(attempt_tmp, "usage-events.json")
     extra_env = {
@@ -952,6 +971,10 @@ def run_attempt_executor(
         "SCOUT_USAGE_OUT": usage_out_path,
         "SCOUT_USAGE_MODE": usage_mode,
     }
+    if enforced_dispatch_cost_cap_usd is not None:
+        extra_env["SCOUT_MAX_DISPATCH_COST_USD"] = f"{float(enforced_dispatch_cost_cap_usd):.8f}"
+    if remaining_cost_headroom_usd is not None:
+        extra_env["SCOUT_REMAINING_COST_BUDGET_USD"] = f"{max(0.0, float(remaining_cost_headroom_usd)):.8f}"
 
     seeded_codex_auth: str | None = None
     codex_dir: str | None = None

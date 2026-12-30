@@ -50,6 +50,7 @@ ALLOWED_PROVIDER_IDS = frozenset({"local", "plan-only-graph"})
 ALLOWED_SCHEDULE_STRATEGIES = frozenset({"fixed", "randomized", "counterbalanced"})
 ALLOWED_OUTPUT_PARSERS = frozenset({"none", "codex_jsonl", "generic_jsonl"})
 ALLOWED_ADAPTERS = frozenset({"deterministic", "codex", "generic_cli"})
+ALLOWED_COST_CAP_ENFORCEMENT = frozenset({"none", "advisory", "executor_enforced"})
 
 
 def _req_dict(obj: Any, field: str) -> dict[str, Any]:
@@ -510,6 +511,7 @@ def validate_experiment_config(doc: Any) -> dict[str, Any]:
                 "authorized_paid",
                 "max_cost_usd",
                 "max_cost_per_dispatch_usd",
+                "cost_cap_enforcement",
                 "output_parser",
                 "allow_retrospective_cost_estimate",
                 "codex_home_mode",
@@ -529,6 +531,22 @@ def validate_experiment_config(doc: Any) -> dict[str, Any]:
             _req_num(ex["max_cost_usd"], f"$.arms[{i}].executor.max_cost_usd", minimum=0.0)
         if "max_cost_per_dispatch_usd" in ex and ex["max_cost_per_dispatch_usd"] is not None:
             _req_num(ex["max_cost_per_dispatch_usd"], f"$.arms[{i}].executor.max_cost_per_dispatch_usd", minimum=0.0)
+        if "cost_cap_enforcement" in ex and ex["cost_cap_enforcement"] is not None:
+            cce = _req_str(ex["cost_cap_enforcement"], f"$.arms[{i}].executor.cost_cap_enforcement")
+            if cce not in ALLOWED_COST_CAP_ENFORCEMENT:
+                raise BenchError(
+                    "invalid_value",
+                    f"$.arms[{i}].executor.cost_cap_enforcement",
+                    f"unsupported cost_cap_enforcement {cce!r}",
+                    f"Use one of: {', '.join(sorted(ALLOWED_COST_CAP_ENFORCEMENT))}.",
+                )
+            if cce == "executor_enforced" and (ex.get("output_parser") == "codex_jsonl" or ex.get("adapter") == "codex"):
+                raise BenchError(
+                    "unsupported_cost_cap_enforcement",
+                    f"$.arms[{i}].executor.cost_cap_enforcement",
+                    "codex adapter does not support mechanical per-dispatch spend-cap enforcement",
+                    "Use cost_cap_enforcement: 'none' (retrospective tracking) or a cost-enforcing proxy/gateway adapter.",
+                )
         if "output_parser" in ex and ex["output_parser"] is not None:
             op = _req_str(ex["output_parser"], f"$.arms[{i}].executor.output_parser")
             if op not in ALLOWED_OUTPUT_PARSERS:
@@ -539,7 +557,7 @@ def validate_experiment_config(doc: Any) -> dict[str, Any]:
                 raise BenchError("invalid_value", f"$.arms[{i}].executor.adapter", f"unsupported adapter {adp!r}", f"Use one of: {', '.join(sorted(ALLOWED_ADAPTERS))}.")
         if "arg_templates" in ex and ex["arg_templates"] is not None:
             atpl = _req_dict(ex["arg_templates"], f"$.arms[{i}].executor.arg_templates")
-            _check_keys(atpl, f"$.arms[{i}].executor.arg_templates", required=(), optional=("model_flag", "effort_flag", "revision_flag"))
+            _check_keys(atpl, f"$.arms[{i}].executor.arg_templates", required=(), optional=("model_flag", "effort_flag", "revision_flag", "max_cost_flag"))
             for tk, tv in atpl.items():
                 if tv is not None:
                     _req_str(tv, f"$.arms[{i}].executor.arg_templates.{tk}")
@@ -888,7 +906,18 @@ def get_schemas() -> dict[str, dict[str, Any]]:
                             "require_exact_revision": {"type": "boolean"},
                             "effort": {"type": "string"},
                             "transcript_mode": {"type": "string", "enum": sorted(ALLOWED_TRANSCRIPT_MODES)},
-                            "executor": {"type": "object", "required": ["kind", "command"]},
+                            "executor": {
+                                "type": "object",
+                                "required": ["kind", "command"],
+                                "properties": {
+                                    "max_cost_usd": {"type": "number", "minimum": 0},
+                                    "max_cost_per_dispatch_usd": {"type": "number", "minimum": 0},
+                                    "cost_cap_enforcement": {
+                                        "type": "string",
+                                        "enum": sorted(ALLOWED_COST_CAP_ENFORCEMENT),
+                                    },
+                                },
+                            },
                         },
                     },
                 },

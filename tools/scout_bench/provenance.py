@@ -446,8 +446,11 @@ def build_arm_provenance(
             "budget_mode": (
                 "enforceable_ceiling"
                 if (
-                    budgets.get("max_cost_usd") is not None
+                    (budgets.get("max_cost_usd") is not None or ex.get("max_cost_usd") is not None)
                     and bool(pricing_ref)
+                    and ex.get("cost_cap_enforcement") == "executor_enforced"
+                    and ex.get("output_parser") != "codex_jsonl"
+                    and infer_adapter_name(arm_config) != "codex"
                     and (
                         budgets.get("max_cost_per_dispatch_usd") is not None
                         or ex.get("max_cost_per_dispatch_usd") is not None

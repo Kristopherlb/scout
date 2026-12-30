@@ -1162,6 +1162,10 @@ def _execute_plan_items(
             ),
             "uncertain_reservations": prior_uncertain,
             "reservation_overruns": 0,
+            "arm_confirmed_monetary_usd": {
+                an: float(ad["cost"]["all_run_known_monetary_subtotal_usd"] or 0.0)
+                for an, ad in prior_summary["arms"].items()
+            },
         }
     else:
         budget_state.setdefault("confirmed_monetary_usd_total", float(budget_state.get("cost_usd_total") or 0.0))
@@ -1169,6 +1173,16 @@ def _execute_plan_items(
         budget_state.setdefault("unknown_cost_dispatches", 0)
         budget_state.setdefault("uncertain_reservations", 0)
         budget_state.setdefault("reservation_overruns", 0)
+        if "arm_confirmed_monetary_usd" not in budget_state:
+            norm_existing_for_arms = reclassify_legacy_grader_rows(existing_rows, run_state=run_state)
+            prior_summary_for_arms = summarize_study_accounting(
+                norm_existing_for_arms,
+                pricing_snapshot=pricing_snapshot,
+            )
+            budget_state["arm_confirmed_monetary_usd"] = {
+                an: float(ad["cost"]["all_run_known_monetary_subtotal_usd"] or 0.0)
+                for an, ad in prior_summary_for_arms["arms"].items()
+            }
         min_dispatches = max(
             sum(_row_dispatch_count(r) for r in existing_rows),
             prior_closed_dispatches,
@@ -1222,6 +1236,7 @@ def _execute_plan_items(
         grader_ms: float,
         extra_wait_ms: float = 0.0,
         reserved_cost_usd: float | None = None,
+        arm_name: str | None = None,
     ) -> None:
         del grader_cost_usd  # Grader cost is already represented with explicit provenance inside `rec`
         budget_state["dispatches_count"] = int(budget_state["dispatches_count"]) + 1
@@ -1238,12 +1253,17 @@ def _execute_plan_items(
             new_mon = round(float(budget_state["confirmed_monetary_usd_total"]) + float(mon_sub), 8)
             budget_state["confirmed_monetary_usd_total"] = new_mon
             budget_state["cost_usd_total"] = new_mon
+            if arm_name:
+                arm_spend = dict(budget_state.get("arm_confirmed_monetary_usd") or {})
+                arm_spend[arm_name] = round(float(arm_spend.get(arm_name, 0.0)) + float(mon_sub), 8)
+                budget_state["arm_confirmed_monetary_usd"] = arm_spend
             if reserved_cost_usd is not None and float(mon_sub) > float(reserved_cost_usd) + 1e-9:
                 budget_state["reservation_overruns"] = int(budget_state.get("reservation_overruns", 0)) + 1
                 budget_state["unknown_cost_dispatches"] = int(budget_state["unknown_cost_dispatches"]) + 1
+                budget_state["last_cost_enforcement_mode"] = "retrospective_estimate"
                 overrun_warn = (
-                    f"Dispatch confirmed monetary spend ({float(mon_sub):.6f}) exceeded declared "
-                    f"max_cost_per_dispatch_usd reservation ({float(reserved_cost_usd):.6f}); "
+                    f"Dispatch confirmed monetary spend ({float(mon_sub):.6f}) exceeded enforced "
+                    f"per-dispatch reservation ({float(reserved_cost_usd):.6f}); "
                     "enforceable ceiling guarantee revoked for subsequent dispatches."
                 )
                 if overrun_warn not in budget_warnings:
@@ -1283,6 +1303,11 @@ def _execute_plan_items(
             )
         )
         upcoming_bound = _compute_upcoming_dispatch_max_cost(arm)
+        caps = get_adapter_capabilities(arm)
+        ex_enforces = bool(caps.get("enforces_hard_cost_cap", False))
+        ex_max_cost = ex.get("max_cost_usd")
+        arm_spend_map = budget_state.get("arm_confirmed_monetary_usd") or {}
+        obs_arm_cost = float(arm_spend_map.get(arm["name"], 0.0))
         guard = evaluate_budget_guard(
             budgets,
             observed_cost_usd=float(budget_state["confirmed_monetary_usd_total"]),
@@ -1299,8 +1324,12 @@ def _execute_plan_items(
             scope=scope,
             require_enforceable_cost=require_enf,
             upcoming_dispatch_max_cost_usd=upcoming_bound,
+            executor_enforces_cost_cap=ex_enforces,
+            executor_max_cost_usd=float(ex_max_cost) if (ex_max_cost is not None and not isinstance(ex_max_cost, bool)) else None,
+            observed_arm_cost_usd=obs_arm_cost,
         )
         budget_state["last_cost_enforcement_mode"] = guard["cost_enforcement_mode"]
+        budget_state["effective_max_cost_usd"] = guard["effective_max_cost_usd"]
         for w in guard["warnings"]:
             if w not in budget_warnings:
                 budget_warnings.append(w)
@@ -1423,6 +1452,8 @@ def _execute_plan_items(
                     pair_id=f"rehearsal-{reh_case['case_id']}",
                     is_rehearsal=True,
                     planted_markers=reh_planted,
+                    enforced_dispatch_cost_cap_usd=guard.get("reserved_cost_usd"),
+                    remaining_cost_headroom_usd=guard.get("remaining_cost_headroom_usd"),
                 )
             except BenchError as exc:
                 _append_jsonl(reservations_path, {"event": "close", "reservation_id": res_id, "status": "error", "timestamp": _utc_now()})
@@ -1507,6 +1538,7 @@ def _execute_plan_items(
                 ver.get("grader_cost_usd", 0.0),
                 ver.get("grader_time_ms", 0.0),
                 reserved_cost_usd=guard.get("reserved_cost_usd"),
+                arm_name=arm["name"],
             )
 
             # Evaluate all rehearsal qualification checks
@@ -1833,6 +1865,8 @@ def _execute_plan_items(
                     is_rehearsal=False,
                     retry_idx=try_idx,
                     planted_markers=case_planted,
+                    enforced_dispatch_cost_cap_usd=active_guard.get("reserved_cost_usd"),
+                    remaining_cost_headroom_usd=active_guard.get("remaining_cost_headroom_usd"),
                 )
                 _append_jsonl(reservations_path, {
                     "event": "close",
@@ -1922,6 +1956,7 @@ def _execute_plan_items(
                     try_grader_cost,
                     try_grader_ms,
                     reserved_cost_usd=active_guard.get("reserved_cost_usd"),
+                    arm_name=arm["name"],
                 )
 
                 if first_response_ms is None and ex_res.get("first_response_ms") is not None:

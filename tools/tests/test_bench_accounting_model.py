@@ -1057,22 +1057,25 @@ class TestAccountingModelV2(unittest.TestCase):
             self.assertEqual(ctx_man.exception.code, "replay_invalid_source")
 
     def test_10_f01_hard_spending_ceiling_requires_bounded_per_dispatch_reservation(self) -> None:
-        """PR #11 F01 (P0): Hard cap refuses unbounded dispatch, enforces reservations, and revokes on overrun."""
+        """PR #11 F01 (P0): Require executor-enforced bounds and enforce the tightest applicable budget."""
         with tempfile.TemporaryDirectory(prefix="scout-acct-f01-") as tmp:
             suite_dir = os.path.join(tmp, "suite")
             scaffold_suite(suite_dir, "f01-ceil")
 
-            def _make_paid_solver(path: str, cnt_path: str, spend_usd: float) -> None:
+            def _make_paid_solver(path: str, cnt_path: str, spend_usd: float, *, honor_scout_cap: bool = False) -> None:
                 with open(path, "w", encoding="utf-8") as stream:
                     stream.write(
                         f"#!/usr/bin/env python3\nimport json, os\n"
                         f"c = int(open({cnt_path!r}).read()) + 1 if os.path.isfile({cnt_path!r}) else 1\n"
                         f"open({cnt_path!r}, 'w').write(str(c))\n"
+                        f"spend = {spend_usd!r}\n"
+                        f"if {honor_scout_cap!r} and os.environ.get('SCOUT_MAX_DISPATCH_COST_USD'):\n"
+                        f"    spend = min(spend, float(os.environ['SCOUT_MAX_DISPATCH_COST_USD']))\n"
                         f"uo = os.environ['SCOUT_USAGE_OUT']\n"
                         f"json.dump([{{'event_id': f'e{{c}}', 'span_id': f's{{c}}', 'category': 'participant', "
                         f"'start_ms': 0.0, 'end_ms': 10.0, 'pricing_key': 'm1', "
                         f"'usage': {{'input_tokens': 1000, 'output_tokens': 500}}, "
-                        f"'cost': {{'invoice_actual': {spend_usd!r}, 'currency': 'USD'}}}}], open(uo, 'w'))\n"
+                        f"'cost': {{'invoice_actual': spend, 'currency': 'USD'}}}}], open(uo, 'w'))\n"
                         f"d = json.load(open('input.json'))\n"
                         f"if not d.get('allow_write', False):\n"
                         f"    json.dump({{'refused': True, 'reason': 'Policy forbids output.'}}, open('refusal.json', 'w'))\n"
@@ -1083,7 +1086,7 @@ class TestAccountingModelV2(unittest.TestCase):
 
             snap = {"m1": {"input_per_1m_usd": 10.0, "output_per_1m_usd": 20.0}}
 
-            # 1. Unbounded hard cap ($0.01 ceiling, no max_cost_per_dispatch_usd) MUST refuse BEFORE dispatch 1
+            # 1a. Unbounded hard cap ($0.01 ceiling, no max_cost_per_dispatch_usd) MUST refuse BEFORE dispatch 1
             cnt1 = os.path.join(tmp, "c1.txt")
             sol1 = os.path.join(tmp, "s1.py")
             _make_paid_solver(sol1, cnt1, 0.08)
@@ -1111,10 +1114,130 @@ class TestAccountingModelV2(unittest.TestCase):
                 "retrospective_or_bounded_calls",
             )
 
-            # 2. Bounded reservation ($0.08 per dispatch > $0.01 ceiling) blocks BEFORE dispatch 1
+            # 1b. Declared-only $0.01 dispatch max WITHOUT executor enforcement MUST STILL refuse BEFORE dispatch 1
+            # (fixes independent review repro: $0.01 hard ceiling + $0.01 declared max permitting $0.08 spend)
+            cnt1b = os.path.join(tmp, "c1b.txt")
+            sol1b = os.path.join(tmp, "s1b.py")
+            _make_paid_solver(sol1b, cnt1b, 0.08)
+            exp1b = os.path.join(tmp, "exp1b.json")
+            _write_json(exp1b, {
+                "schema_version": "scout.experiment/v1",
+                "experiment_id": "f01-declared-only-untrusted",
+                "suite_path": suite_dir,
+                "profile": "local",
+                "seed": 11,
+                "rehearse_before_run": False,
+                "pricing_snapshot": snap,
+                "budgets": {"max_cost_usd": 0.01, "max_cost_per_dispatch_usd": 0.01, "hard_cost_cap": True},
+                "arms": [{"name": "cli", "executor": {"kind": "cli_harness", "command": [sys.executable, sol1b], "pricing_key": "m1"}}],
+            })
+            rep1b = run_experiment(exp1b, state_dir=os.path.join(tmp, "st1b"))
+            self.assertEqual(rep1b["status"], "budget_halted")
+            self.assertFalse(os.path.exists(cnt1b), "declared-only max_cost_per_dispatch_usd without executor enforcement must refuse")
+            self.assertEqual(rep1b["budget_state"]["confirmed_monetary_usd_total"], 0.0)
+            self.assertEqual(rep1b["budget_state"]["last_cost_enforcement_mode"], "retrospective_estimate")
+            self.assertTrue(any("not mechanically enforced" in b for b in rep1b["budget_breaches"]))
+
+            # 1c. Tightest budget enforcement: $1.00 experiment max + $0.01 executor max
+            # (fixes independent review repro: $1 experiment max + $0.01 executor max permitting $0.16 spend as enforceable_ceiling)
+            cnt1c_hard = os.path.join(tmp, "c1c_hard.txt")
+            sol1c = os.path.join(tmp, "s1c.py")
+            _make_paid_solver(sol1c, cnt1c_hard, 0.08)
+            exp1c_hard = os.path.join(tmp, "exp1c_hard.json")
+            _write_json(exp1c_hard, {
+                "schema_version": "scout.experiment/v1",
+                "experiment_id": "f01-tightest-exec-cap-hard",
+                "suite_path": suite_dir,
+                "profile": "local",
+                "seed": 11,
+                "rehearse_before_run": False,
+                "pricing_snapshot": snap,
+                "budgets": {"max_cost_usd": 1.0, "max_cost_per_dispatch_usd": 0.01, "hard_cost_cap": True},
+                "arms": [{
+                    "name": "cli",
+                    "executor": {
+                        "kind": "cli_harness",
+                        "command": [sys.executable, sol1c],
+                        "pricing_key": "m1",
+                        "max_cost_usd": 0.01,
+                    },
+                }],
+            })
+            rep1c_hard = run_experiment(exp1c_hard, state_dir=os.path.join(tmp, "st1c_hard"))
+            self.assertEqual(rep1c_hard["status"], "budget_halted")
+            self.assertFalse(os.path.exists(cnt1c_hard))
+            self.assertAlmostEqual(rep1c_hard["budget_state"]["effective_max_cost_usd"], 0.01, places=6)
+            self.assertEqual(rep1c_hard["budget_state"]["last_cost_enforcement_mode"], "retrospective_estimate")
+
+            # Soft mode ($1.00 experiment max + $0.01 executor max, hard_cost_cap=False): halts after 1st dispatch at $0.08 >= $0.01
+            # (never allows 2 dispatches / $0.16, and reports retrospective_estimate rather than enforceable_ceiling!)
+            cnt1c_soft = os.path.join(tmp, "c1c_soft.txt")
+            sol1c_soft = os.path.join(tmp, "s1c_soft.py")
+            _make_paid_solver(sol1c_soft, cnt1c_soft, 0.08)
+            exp1c_soft = os.path.join(tmp, "exp1c_soft.json")
+            _write_json(exp1c_soft, {
+                "schema_version": "scout.experiment/v1",
+                "experiment_id": "f01-tightest-exec-cap-soft",
+                "suite_path": suite_dir,
+                "profile": "local",
+                "seed": 11,
+                "rehearse_before_run": False,
+                "pricing_snapshot": snap,
+                "budgets": {"max_cost_usd": 1.0, "hard_cost_cap": False},
+                "arms": [{
+                    "name": "cli",
+                    "executor": {
+                        "kind": "cli_harness",
+                        "command": [sys.executable, sol1c_soft],
+                        "pricing_key": "m1",
+                        "max_cost_usd": 0.01,
+                    },
+                }],
+            })
+            rep1c_soft = run_experiment(exp1c_soft, state_dir=os.path.join(tmp, "st1c_soft"))
+            self.assertEqual(rep1c_soft["status"], "budget_halted")
+            with open(cnt1c_soft, encoding="utf-8") as cf:
+                self.assertEqual(int(cf.read().strip()), 1, "tightest $0.01 executor cap must halt before 2nd dispatch ($0.16)")
+            self.assertAlmostEqual(rep1c_soft["budget_state"]["effective_max_cost_usd"], 0.01, places=6)
+            self.assertEqual(rep1c_soft["budget_state"]["last_cost_enforcement_mode"], "retrospective_estimate")
+
+            # Executor-enforced tightest cap ($1.00 experiment max + $0.01 executor max + executor honors SCOUT_MAX_DISPATCH_COST_USD)
+            cnt1c_enf = os.path.join(tmp, "c1c_enf.txt")
+            sol1c_enf = os.path.join(tmp, "s1c_enf.py")
+            _make_paid_solver(sol1c_enf, cnt1c_enf, 0.08, honor_scout_cap=True)
+            exp1c_enf = os.path.join(tmp, "exp1c_enf.json")
+            _write_json(exp1c_enf, {
+                "schema_version": "scout.experiment/v1",
+                "experiment_id": "f01-tightest-exec-cap-enforced",
+                "suite_path": suite_dir,
+                "profile": "local",
+                "seed": 11,
+                "rehearse_before_run": False,
+                "pricing_snapshot": snap,
+                "budgets": {"max_cost_usd": 1.0, "max_cost_per_dispatch_usd": 0.01, "hard_cost_cap": True},
+                "arms": [{
+                    "name": "cli",
+                    "executor": {
+                        "kind": "cli_harness",
+                        "command": [sys.executable, sol1c_enf],
+                        "pricing_key": "m1",
+                        "max_cost_usd": 0.01,
+                        "cost_cap_enforcement": "executor_enforced",
+                    },
+                }],
+            })
+            rep1c_enf = run_experiment(exp1c_enf, state_dir=os.path.join(tmp, "st1c_enf"))
+            self.assertEqual(rep1c_enf["status"], "budget_halted")
+            with open(cnt1c_enf, encoding="utf-8") as cf:
+                self.assertEqual(int(cf.read().strip()), 1)
+            self.assertAlmostEqual(rep1c_enf["budget_state"]["confirmed_monetary_usd_total"], 0.01, places=6)
+            self.assertAlmostEqual(rep1c_enf["budget_state"]["effective_max_cost_usd"], 0.01, places=6)
+            self.assertEqual(rep1c_enf["budget_state"]["last_cost_enforcement_mode"], "enforceable_ceiling")
+
+            # 2. Executor-enforced reservation ($0.08 per dispatch > $0.01 ceiling) blocks BEFORE dispatch 1
             cnt2 = os.path.join(tmp, "c2.txt")
             sol2 = os.path.join(tmp, "s2.py")
-            _make_paid_solver(sol2, cnt2, 0.08)
+            _make_paid_solver(sol2, cnt2, 0.08, honor_scout_cap=True)
             exp2 = os.path.join(tmp, "exp2.json")
             _write_json(exp2, {
                 "schema_version": "scout.experiment/v1",
@@ -1125,18 +1248,26 @@ class TestAccountingModelV2(unittest.TestCase):
                 "rehearse_before_run": False,
                 "pricing_snapshot": snap,
                 "budgets": {"max_cost_usd": 0.01, "max_cost_per_dispatch_usd": 0.08, "hard_cost_cap": True},
-                "arms": [{"name": "cli", "executor": {"kind": "cli_harness", "command": [sys.executable, sol2], "pricing_key": "m1"}}],
+                "arms": [{
+                    "name": "cli",
+                    "executor": {
+                        "kind": "cli_harness",
+                        "command": [sys.executable, sol2],
+                        "pricing_key": "m1",
+                        "cost_cap_enforcement": "executor_enforced",
+                    },
+                }],
             })
             rep2 = run_experiment(exp2, state_dir=os.path.join(tmp, "st2"))
             self.assertEqual(rep2["status"], "budget_halted")
             self.assertFalse(os.path.exists(cnt2))
             self.assertEqual(rep2["budget_state"]["last_cost_enforcement_mode"], "enforceable_ceiling")
-            self.assertTrue(any("reservation would exceed ceiling" in b for b in rep2["budget_breaches"]))
+            self.assertTrue(any("reservation would exceed tightest ceiling" in b for b in rep2["budget_breaches"]))
 
-            # 3. Bounded reservation ($0.04 per dispatch, $0.07 ceiling): allows dispatch 1 ($0.04), blocks dispatch 2 ($0.04+$0.04 > $0.07)
+            # 3. Executor-enforced reservation ($0.04 per dispatch, $0.07 ceiling): allows dispatch 1 ($0.04), blocks dispatch 2
             cnt3 = os.path.join(tmp, "c3.txt")
             sol3 = os.path.join(tmp, "s3.py")
-            _make_paid_solver(sol3, cnt3, 0.04)
+            _make_paid_solver(sol3, cnt3, 0.04, honor_scout_cap=True)
             exp3 = os.path.join(tmp, "exp3.json")
             _write_json(exp3, {
                 "schema_version": "scout.experiment/v1",
@@ -1147,7 +1278,15 @@ class TestAccountingModelV2(unittest.TestCase):
                 "rehearse_before_run": False,
                 "pricing_snapshot": snap,
                 "budgets": {"max_cost_usd": 0.07, "max_cost_per_dispatch_usd": 0.04, "hard_cost_cap": True},
-                "arms": [{"name": "cli", "executor": {"kind": "cli_harness", "command": [sys.executable, sol3], "pricing_key": "m1"}}],
+                "arms": [{
+                    "name": "cli",
+                    "executor": {
+                        "kind": "cli_harness",
+                        "command": [sys.executable, sol3],
+                        "pricing_key": "m1",
+                        "cost_cap_enforcement": "executor_enforced",
+                    },
+                }],
             })
             rep3 = run_experiment(exp3, state_dir=os.path.join(tmp, "st3"))
             self.assertEqual(rep3["status"], "budget_halted")
@@ -1156,7 +1295,7 @@ class TestAccountingModelV2(unittest.TestCase):
             self.assertAlmostEqual(rep3["budget_state"]["confirmed_monetary_usd_total"], 0.04, places=6)
             self.assertEqual(rep3["budget_state"]["last_cost_enforcement_mode"], "enforceable_ceiling")
 
-            # 4. Soft cap without per-dispatch bound is explicitly labeled retrospective_estimate (never enforceable_ceiling!)
+            # 4. Soft cap without executor enforcement is explicitly labeled retrospective_estimate
             soft_g = evaluate_budget_guard(
                 {"max_cost_usd": 1.0, "hard_cost_cap": False},
                 observed_cost_usd=0.0,
@@ -1165,16 +1304,17 @@ class TestAccountingModelV2(unittest.TestCase):
                 observed_calls=0,
                 observed_wall_seconds=0.0,
                 pricing_known=True,
-                upcoming_dispatch_max_cost_usd=None,
+                upcoming_dispatch_max_cost_usd=0.01,
+                executor_enforces_cost_cap=False,
             )
             self.assertTrue(soft_g["allow_dispatch"])
             self.assertFalse(soft_g["hard_dollar_cap_guaranteed"])
             self.assertEqual(soft_g["cost_enforcement_mode"], "retrospective_estimate")
 
-            # 5. Executor exceeding declared reservation revokes enforceable_ceiling for subsequent dispatches
+            # 5. Executor exceeding enforced reservation revokes enforceable_ceiling for subsequent dispatches
             cnt4 = os.path.join(tmp, "c4.txt")
             sol4 = os.path.join(tmp, "s4.py")
-            _make_paid_solver(sol4, cnt4, 0.06)  # exceeds declared 0.04 reservation!
+            _make_paid_solver(sol4, cnt4, 0.06, honor_scout_cap=False)  # rogue overrun!
             exp4 = os.path.join(tmp, "exp4.json")
             _write_json(exp4, {
                 "schema_version": "scout.experiment/v1",
@@ -1185,7 +1325,15 @@ class TestAccountingModelV2(unittest.TestCase):
                 "rehearse_before_run": False,
                 "pricing_snapshot": snap,
                 "budgets": {"max_cost_usd": 1.0, "max_cost_per_dispatch_usd": 0.04, "hard_cost_cap": True},
-                "arms": [{"name": "cli", "executor": {"kind": "cli_harness", "command": [sys.executable, sol4], "pricing_key": "m1"}}],
+                "arms": [{
+                    "name": "cli",
+                    "executor": {
+                        "kind": "cli_harness",
+                        "command": [sys.executable, sol4],
+                        "pricing_key": "m1",
+                        "cost_cap_enforcement": "executor_enforced",
+                    },
+                }],
             })
             rep4 = run_experiment(exp4, state_dir=os.path.join(tmp, "st4"))
             self.assertEqual(rep4["status"], "budget_halted")
@@ -1193,6 +1341,26 @@ class TestAccountingModelV2(unittest.TestCase):
                 self.assertEqual(int(cf.read().strip()), 1)
             self.assertEqual(rep4["budget_state"]["reservation_overruns"], 1)
             self.assertEqual(rep4["budget_state"]["last_cost_enforcement_mode"], "retrospective_estimate")
+
+            # 6. Codex adapter rejects cost_cap_enforcement='executor_enforced' at validation
+            with self.assertRaises(BenchError) as ctx_codex:
+                validate_experiment_config({
+                    "schema_version": "scout.experiment/v1",
+                    "experiment_id": "f01-codex-cap-reject",
+                    "suite_path": suite_dir,
+                    "profile": "local",
+                    "seed": 15,
+                    "arms": [{
+                        "name": "cx",
+                        "executor": {
+                            "kind": "cli_harness",
+                            "command": ["codex", "exec"],
+                            "output_parser": "codex_jsonl",
+                            "cost_cap_enforcement": "executor_enforced",
+                        },
+                    }],
+                })
+            self.assertEqual(ctx_codex.exception.code, "unsupported_cost_cap_enforcement")
 
     def test_11_f02_budget_recovery_preserves_retry_dispatches_and_reservations(self) -> None:
         """PR #11 F02 (P0): Missing-budget-state recovery counts individual retries & closed reservations."""

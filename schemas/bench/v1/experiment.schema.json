@@ -10,6 +10,24 @@
             "type": "string"
           },
           "executor": {
+            "properties": {
+              "cost_cap_enforcement": {
+                "enum": [
+                  "advisory",
+                  "executor_enforced",
+                  "none"
+                ],
+                "type": "string"
+              },
+              "max_cost_per_dispatch_usd": {
+                "minimum": 0,
+                "type": "number"
+              },
+              "max_cost_usd": {
+                "minimum": 0,
+                "type": "number"
+              }
+            },
             "required": [
               "kind",
               "command"
