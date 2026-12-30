@@ -1,0 +1,22 @@
+{
+  "$id": "https://scout.local/schemas/bench/v1/authoring_plan.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "schema_version": {
+      "const": "scout.authoring-plan/v1"
+    }
+  },
+  "required": [
+    "schema_version",
+    "source_discovery",
+    "seed",
+    "manual_interpretation_required",
+    "clause_map",
+    "unsupported_clauses",
+    "coverage_summary",
+    "variation_plan",
+    "plan_digest"
+  ],
+  "title": "Scout M1.5 Traceable Source Authoring Plan (v1)",
+  "type": "object"
+}

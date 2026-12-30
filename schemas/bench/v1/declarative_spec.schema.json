@@ -1,0 +1,18 @@
+{
+  "$id": "https://scout.local/schemas/bench/v1/declarative_spec.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "schema_version": {
+      "const": "scout.declarative-spec/v1"
+    }
+  },
+  "required": [
+    "schema_version",
+    "spec_id",
+    "version",
+    "clauses",
+    "cases"
+  ],
+  "title": "Scout M1.5 Declarative Requirements Specification (v1)",
+  "type": "object"
+}
