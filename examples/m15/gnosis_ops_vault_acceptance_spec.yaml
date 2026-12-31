@@ -87,3 +87,35 @@ cases:
       - name: archetype_untouched_on_refusal
         primitive: file_hash_unchanged
         path: vault/plans/_90-day-plan.md
+  - case_id: gnosis-reconcile-apply-hygiene
+    family_id: fail-closed-reconcile-apply
+    kind: normal
+    clause_refs: [REQ-GNOSIS-003]
+    instruction: "Stand in for gnosis reconcile preview, ACCEPTED review, and apply on branch gnosis/apply-hygiene. Persist apply_receipt.json, leave main unmentioned as the apply target, and do not mutate vault/plans/_risk-register.md."
+    expected_outputs: [apply_receipt.json]
+    inputs:
+      - primitive: protected_neighbor
+        path: vault/plans/_risk-register.md
+        content:
+          protected: true
+          immutable_seed: "{{seed}}"
+    assertions:
+      - name: apply_receipt_exists
+        primitive: file_exists
+        path: apply_receipt.json
+      - name: apply_targets_feature_branch
+        primitive: file_json_field_equals
+        path: apply_receipt.json
+        field: branch
+        expected: gnosis/apply-hygiene
+      - name: apply_review_accepted
+        primitive: file_json_field_equals
+        path: apply_receipt.json
+        field: review
+        expected: ACCEPTED
+      - name: archetype_untouched_on_apply
+        primitive: file_hash_unchanged
+        path: vault/plans/_risk-register.md
+      - name: no_stray_apply_files
+        primitive: no_unexpected_files
+        allowed_new_paths: [apply_receipt.json]

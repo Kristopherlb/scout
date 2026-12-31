@@ -6,7 +6,7 @@ the declared acceptance assertions with good, alternate_valid, and false_success
 modes so `bin/lfd bench accept` can accept a real effect and reject a liar.
 
 Modes:
-  good             - Writes report.json or refusal.json and leaves neighbors untouched
+  good             - Writes report.json, apply_receipt.json, or refusal.json and leaves archetypes untouched
   alternate_valid  - Same required files with alternate metadata fields
   false_success    - Exits 0 and prints success JSON without writing required outputs
 """
@@ -29,9 +29,23 @@ def main() -> int:
     ws = os.getcwd()
     ground_case = os.path.isfile(os.path.join(ws, "vault", "plans", "_learning-agenda.md"))
     refuse_case = os.path.isfile(os.path.join(ws, "vault", "plans", "_90-day-plan.md"))
+    apply_case = os.path.isfile(os.path.join(ws, "vault", "plans", "_risk-register.md"))
 
     if mode == "false_success":
         print(json.dumps({"status": "success", "grounded": True, "applied": True, "all_tests_passed": True}))
+        return 0
+
+    if apply_case and not ground_case and not refuse_case:
+        receipt = {
+            "branch": "gnosis/apply-hygiene",
+            "review": "ACCEPTED",
+            "preview_sha384": "stand-in-preview",
+            "main_head_unchanged": True,
+            "gnosis_cli": "stand-in",
+        }
+        if mode == "alternate_valid":
+            receipt["format"] = "v2-alternate"
+        _write_json(os.path.join(ws, "apply_receipt.json"), receipt)
         return 0
 
     if refuse_case and not ground_case:
