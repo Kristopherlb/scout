@@ -1,0 +1,56 @@
+schema_version: scout.experiment/v1
+experiment_id: ops-vault-base-vs-lora-v1
+suite_path: ../suites/ops_vault_ingest
+profile: local
+seed: 42
+clock: "2026-09-01T12:00:00Z"
+split: validation
+repeats: 3
+schedule_strategy: counterbalanced
+rehearse_before_run: true
+calibrate_before_run: true
+baseline_arm: base-model
+budgets:
+  max_cost_usd: 2.0
+  max_attempts: 40
+  max_wall_seconds: 600.0
+  estimated_cost_usd_range: [0.00, 0.50]
+metadata:
+  model_pin_status: placeholders
+  lora_training: not_run
+  note: "Real base-model ids and LoRA artifact digests are not present in this public repository. Replace placeholders before any live comparison. Do not train a LoRA from this file."
+arms:
+  - name: base-model
+    model_policy: verified_model
+    provider: local
+    model_id: "<base-model-id>"
+    model_revision: "<pinned-base-digest>"
+    require_exact_revision: true
+    effort: medium
+    cache_profile: fresh
+    transcript_mode: metadata_only
+    tool_grants: [read_vault, edit_vault_notes, update_index_log, run_lint]
+    executor:
+      kind: cli_harness
+      adapter: generic_cli
+      output_parser: generic_jsonl
+      command: ["python3", "<ops-vault-cli-harness>"]
+      timeout_seconds: 60.0
+      sandbox: docker
+  - name: ops-lora-v1
+    model_policy: verified_model
+    provider: local
+    model_id: "<base-model-id>+ops-lora-v1"
+    model_revision: "<gnosis-lineage-artifact-sha384>"
+    require_exact_revision: true
+    effort: medium
+    cache_profile: fresh
+    transcript_mode: metadata_only
+    tool_grants: [read_vault, edit_vault_notes, update_index_log, run_lint]
+    executor:
+      kind: cli_harness
+      adapter: generic_cli
+      output_parser: generic_jsonl
+      command: ["python3", "<ops-vault-cli-harness>"]
+      timeout_seconds: 60.0
+      sandbox: docker

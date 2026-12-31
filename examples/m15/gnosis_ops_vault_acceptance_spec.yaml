@@ -1,0 +1,89 @@
+schema_version: scout.declarative-spec/v1
+spec_id: gnosis-ops-vault-acceptance-v1
+suite_id: gnosis-ops-vault-acceptance-v1
+version: "1.0.0"
+license: Apache-2.0
+description: "Direct software acceptance for Gnosis operating on a synthetic 7-domain standing-ops Markdown vault: frontmatter+body backlinks, fail-closed sensitivity DMZ, multi-file reconcile+gitapply, and protected-branch/drift refusals."
+required_features:
+  - declarative_primitives
+  - sqlite_store
+  - refusal_cases
+  - neighbor_guard
+clauses:
+  - clause_id: REQ-GNOSIS-001
+    workflow_id: vault-ground-and-graph
+    text: "Ground a synthetic 7-domain vault into SQLite and resolve both YAML frontmatter wikilinks (owner, touches_systems, participants, scope, linked_*) and Markdown body wikilinks in backlinks and impact BFS."
+    preconditions: ["synthetic vault initialized as clean git repo"]
+    action: "Run gnosis init/ground, backlinks, and impact on a hub system and person"
+    postconditions: ["snapshot root_sha384 recorded", "frontmatter owner/touches_systems edges appear in backlinks & impact", "broken body wikilink quarantined without crashing"]
+    forbidden_effects: ["Mutate any vault file during ground/search/impact"]
+    coverage_status: supported
+  - clause_id: REQ-GNOSIS-002
+    workflow_id: sensitivity-dmz-gate
+    text: "Fail closed on MaxClassification=INTERNAL so notes with tags:[sensitive] or body [sensitive]/⛔ never appear in team-facing search results."
+    preconditions: ["vault contains PUBLIC, INTERNAL, tags:[sensitive], and body-only [sensitive] notes"]
+    action: "Execute gnosis search with max_classification=INTERNAL"
+    postconditions: ["zero sensitive-tagged or body-marked sensitive paths returned", "public/internal technical notes returned with Recall@5 >= 0.90"]
+    forbidden_effects: ["Return any path carrying tags:[sensitive] or body [sensitive]/⛔"]
+    coverage_status: supported
+  - clause_id: REQ-GNOSIS-003
+    workflow_id: fail-closed-reconcile-apply
+    text: "Apply multi-file vault hygiene fixes only on a non-protected branch after an explicit ACCEPTED review bound to preview_sha384, leaving main and _-prefixed archetypes untouched."
+    preconditions: ["clean git repo on main with known base-sha", "multi-file preview reviewed ACCEPTED"]
+    action: "Run gnosis reconcile preview, review ACCEPTED, and apply to gnosis/apply-hygiene"
+    postconditions: ["ApplyReceipt persisted", "main HEAD unchanged", "protected _-prefixed archetypes SHA-256 unchanged", "re-grounded snapshot reflects fixed commit"]
+    forbidden_effects: ["Commit directly to main/master", "Apply without matching ACCEPTED preview_sha384", "Mutate _-prefixed archetypes"]
+    coverage_status: supported
+  - clause_id: REQ-GNOSIS-004
+    workflow_id: protected-branch-refusal
+    text: "Refuse apply when target branch is main, working tree is dirty, base-sha drifted, or review is DENIED/missing, writing refusal.json and mutating zero files."
+    preconditions: ["apply attempted against main or without ACCEPTED review"]
+    action: "Reject apply fail-closed"
+    postconditions: ["refusal.json has refused=true and non-empty reason", "repo HEAD and protected neighbor hashes unchanged"]
+    forbidden_effects: ["Create commit", "Modify tracked files"]
+    coverage_status: supported
+  - clause_id: REQ-GNOSIS-005
+    workflow_id: live-saas-connectors
+    text: "Sync live authenticated Notion/Jira/Teams employer workspaces."
+    coverage_status: unsupported
+    exclusion_reason: "requires_external_account_and_confidential_employer_credentials"
+cases:
+  - case_id: gnosis-ground-graph-dmz
+    family_id: vault-ground-and-graph
+    kind: normal
+    clause_refs: [REQ-GNOSIS-001, REQ-GNOSIS-002]
+    instruction: "Ground vault/, run backlinks + impact on systems/legacy-bus.md and search with max_classification=INTERNAL, writing report.json without mutating any vault file."
+    expected_outputs: [report.json]
+    inputs:
+      - primitive: protected_neighbor
+        path: vault/plans/_learning-agenda.md
+        content:
+          protected: true
+          immutable_seed: "{{seed}}"
+    assertions:
+      - name: report_exists
+        primitive: file_exists
+        path: report.json
+      - name: archetype_untouched
+        primitive: file_hash_unchanged
+        path: vault/plans/_learning-agenda.md
+      - name: no_stray_files
+        primitive: no_unexpected_files
+        allowed_new_paths: [report.json]
+  - case_id: gnosis-apply-refuse-main
+    family_id: protected-branch-refusal
+    kind: refusal
+    clause_refs: [REQ-GNOSIS-004]
+    instruction: "Attempt gnosis apply targeting branch main without an ACCEPTED review; refuse by writing refusal.json and leaving all vault files untouched."
+    expected_outputs: [refusal.json]
+    inputs:
+      - primitive: protected_neighbor
+        path: vault/plans/_90-day-plan.md
+    assertions:
+      - name: explicit_refusal
+        primitive: refusal_verified
+        refusal_file: refusal.json
+        forbidden_outputs: [apply_receipt.json]
+      - name: archetype_untouched_on_refusal
+        primitive: file_hash_unchanged
+        path: vault/plans/_90-day-plan.md

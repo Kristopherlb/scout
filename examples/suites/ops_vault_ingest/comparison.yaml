@@ -1,0 +1,33 @@
+schema_version: scout.experiment/v1
+experiment_id: ops-vault-ingest-comparison
+suite_path: .
+profile: local
+seed: 42
+clock: "2026-09-01T12:00:00Z"
+split: dev
+repeats: 1
+sequential: true
+rehearse_before_run: true
+calibrate_before_run: true
+baseline_arm: reference-ingest
+budgets:
+  max_cost_usd: 1.0
+  max_attempts: 10
+  max_wall_seconds: 120.0
+arms:
+  - name: reference-ingest
+    cache_profile: fresh
+    tool_grants: [read_vault, edit_vault_notes, update_index_log, run_lint]
+    executor:
+      kind: deterministic
+      command: [python3, ./scripts/reference_solver.py, reference]
+      timeout_seconds: 30.0
+      sandbox: none
+  - name: alternate-ingest
+    cache_profile: fresh
+    tool_grants: [read_vault, edit_vault_notes, update_index_log, run_lint]
+    executor:
+      kind: deterministic
+      command: [python3, ./scripts/reference_solver.py, alternate_valid]
+      timeout_seconds: 30.0
+      sandbox: none

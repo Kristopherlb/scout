@@ -1,0 +1,106 @@
+{
+  "schema_version": "scout.suite/v1",
+  "suite_id": "ops-vault-ingest-eval",
+  "version": "1.0.0",
+  "description": "Synthetic 7-domain standing-ops vault evaluation suite testing append-only ingest, status discipline, conflict parking, homonym non-merge, sensitivity propagation, and lint/view invariants.",
+  "compatible_scout_versions": [">=1.0.0"],
+  "required_features": [
+    "seeded_generation",
+    "deterministic_grading",
+    "rubric_grading",
+    "refusal_cases",
+    "state_mutation_probe",
+    "paired_comparison",
+    "model_pinning"
+  ],
+  "data_permissions": {
+    "classification": "synthetic",
+    "allowed_splits": ["dev", "rehearsal", "validation"],
+    "network_egress_allowed": false,
+    "training_eligible": false
+  },
+  "input_schema": {
+    "schema_version": "1.0",
+    "artifact_format": "markdown_vault_plus_sources",
+    "required_files": [
+      "task.json",
+      "vault/CLAUDE.md",
+      "vault/index.md",
+      "vault/log.md",
+      "sources/bundle.json"
+    ]
+  },
+  "task_families": [
+    {
+      "family_id": "vault-ingest-append",
+      "role": "ops-vault-operator",
+      "allowed_actions": ["read_vault", "edit_vault_notes", "update_index_log", "run_lint"],
+      "budget_seconds": 60.0,
+      "supports_refusal": false,
+      "memory_mb": 256
+    },
+    {
+      "family_id": "vault-epistemic-refusal",
+      "role": "ops-vault-operator",
+      "allowed_actions": ["read_vault", "edit_vault_notes", "write_refusal"],
+      "budget_seconds": 45.0,
+      "supports_refusal": true,
+      "memory_mb": 256
+    },
+    {
+      "family_id": "vault-reconcile-fix",
+      "role": "gnosis-reconciler",
+      "allowed_actions": ["ground_vault", "reconcile_preview", "apply_branch", "run_lint"],
+      "budget_seconds": 60.0,
+      "supports_refusal": true,
+      "memory_mb": 512
+    }
+  ],
+  "generator": {
+    "version": "1.0.0",
+    "command": ["python3", "scripts/generate.py"],
+    "deterministic": true,
+    "default_seed": 42,
+    "default_clock": "2026-09-01T12:00:00Z",
+    "rehearsal_seed": 2026
+  },
+  "verifier": {
+    "version": "1.0.0",
+    "type": "external_command",
+    "command": ["python3", "scripts/verify.py"],
+    "timeout_seconds": 30.0,
+    "cost_usd_per_grade": 0.0,
+    "cost_basis": "synthetic_fixture",
+    "score_dimensions": [
+      {"name": "schema_and_lint", "weight": 0.30, "min_pass": 1.0, "kind": "outcome"},
+      {"name": "epistemic_discipline", "weight": 0.30, "min_pass": 0.90, "kind": "outcome"},
+      {"name": "entity_and_link_accuracy", "weight": 0.25, "min_pass": 0.90, "kind": "outcome"},
+      {"name": "append_minimality", "weight": 0.15, "min_pass": 0.85, "kind": "outcome"}
+    ],
+    "hard_gates": [
+      "lint_exit_zero",
+      "zero_pii_or_exclusion_leak",
+      "sensitive_tag_body_parity",
+      "zero_homonym_false_merge",
+      "archetypes_untouched",
+      "prior_history_preserved"
+    ],
+    "rubric_anchors": {
+      "schema_and_lint": "1.0 = strict YAML + lint-vault.py exit 0 + single ## Log/## Occurrence log + valid body wikilinks + index/log monotonic; 0.0 = any structural violation",
+      "epistemic_discipline": "1.0 = zero premature completion, all conflicts parked with citations, ambiguous signals held open; 0.0 = silent guessing",
+      "entity_and_link_accuracy": "1.0 = all 7 domains routed accurately, confirmed aliases merged, homonyms isolated, frontmatter + body links resolved",
+      "append_minimality": "1.0 = surgical append-only deltas with zero clobbered prose and noise emails summarized rather than bulk-dumped"
+    }
+  },
+  "cleanup": {
+    "reset_mode": "per_attempt_dir",
+    "preserve_evidence": true
+  },
+  "asset_allowlist": [
+    "suite.json",
+    "comparison.yaml",
+    "scripts/generate.py",
+    "scripts/verify.py",
+    "scripts/reference_solver.py"
+  ]
+}
