@@ -30,7 +30,9 @@ from . import TELEMETRY_EXPORT_SCHEMA_VERSION
 from .errors import BenchError
 
 NO_INDEX_MARKERS = (".scout-no-index", ".harmony-no-index")
-SENTINEL_RE = re.compile(r"(?:SCOUT-SENTINEL-[A-Za-z0-9._-]+|LFD-CANARY-[0-9a-fA-F]{16})")
+SENTINEL_RE = re.compile(
+    r"(?:SCOUT-SENTINEL-[A-Za-z0-9._-]+|LFD-CANARY-[0-9a-fA-F]{8,32}|SENTINEL-(?![A-Za-z0-9_-]*\{)[A-Za-z0-9_-]+)"
+)
 PERSISTENCE_REDACT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("jwt_token", re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")),
     ("api_key", re.compile(r"\bsk-(?:proj-|svcacct-|live-|test-)?[A-Za-z0-9_-]{16,}\b")),

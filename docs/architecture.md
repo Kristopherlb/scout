@@ -1,5 +1,27 @@
 # Architecture
 
+## Execution boundaries
+
+The [benchmark CLI](m1-quickstart.md) runs a consumer-owned suite. The consumer
+owns fixtures, task semantics and independent checks. The framework manages
+execution and measurement. [Direct acceptance](m15-direct-software-acceptance.md)
+can run a packaged candidate and verify observable state without inference.
+
+The private operational hub provides a distinct holdout workflow. A successful
+local run or portable bundle does not establish protected execution. Verify
+the host, access boundary and permitted feedback before using protected data.
+On macOS single-host development setups, `ops/run-sandboxed.sh` scopes
+`sandbox-exec` temporary writes to a dedicated per-run `0700` directory; Linux
+`bwrap_distinct_uid` is unavailable on macOS, and `docker_network_none` under
+Docker Desktop fails closed with an explicit single-host UID/VM diagnostic rather
+than overclaiming protected isolation.
+
+Target specialization gates enforce per-family regression floors, required
+control checks, mutation pass rates, and family-clustered CI lower bounds so a
+strong aggregate lift cannot mask a required family collapse. `sealed_confirmation`
+outputs emit only a `minimal_decision_receipt_only` receipt, while full private
+audits require an explicit custodian-private output path (`--private-audit-out`).
+
 ## Standards authority and dependency direction
 
 Scout's canonical requirements and accepted decisions live in `rac/` and are

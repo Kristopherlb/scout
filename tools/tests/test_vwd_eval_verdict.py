@@ -282,6 +282,8 @@ class TestVwdEvalVerdictAndCorpus(unittest.TestCase):
 
             # 1. Valid trusted hub holdout evaluation via CLI -> PASS + promotion_eligible=True!
             env_out = os.path.join(tmp, "verdict_envelope.json")
+            sealed_out = os.path.join(tmp, "sealed_out.json")
+            priv_audit_out = os.path.join(tmp, "private_audit.json")
             proc = subprocess.run(
                 [
                     LFD_BIN, "vwd-verdict",
@@ -293,6 +295,8 @@ class TestVwdEvalVerdictAndCorpus(unittest.TestCase):
                     "--candidate-outputs", cand_path,
                     "--sign-key", verd_priv,
                     "--key-id", "scout-verdict-key-1",
+                    "--out", sealed_out,
+                    "--private-audit-out", priv_audit_out,
                     "--out-envelope", env_out,
                     "--json",
                 ],
@@ -301,6 +305,53 @@ class TestVwdEvalVerdictAndCorpus(unittest.TestCase):
                 shell=False,
             )
             self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout} stderr={proc.stderr}")
+            # Default --out and stdout --json on holdout_sealed MUST emit ONLY the minimal decision receipt!
+            with open(sealed_out, encoding="utf-8") as stream:
+                sealed_receipt = json.load(stream)
+            expected_receipt_keys = {
+                "schema_version",
+                "verdict_id",
+                "dataset_class",
+                "verdict",
+                "promotion_eligible",
+                "refinement_allowed",
+                "feedback_policy",
+            }
+            self.assertEqual(set(sealed_receipt.keys()), expected_receipt_keys)
+            self.assertEqual(json.loads(proc.stdout), sealed_receipt)
+            self.assertEqual(sealed_receipt["dataset_class"], "sealed_confirmation")
+            self.assertEqual(sealed_receipt["feedback_policy"], "minimal_decision_receipt_only")
+            self.assertFalse(sealed_receipt["refinement_allowed"])
+            for forbidden in ("blocking_reasons", "counts", "metrics", "canary", "safety", "positive_lower_bound"):
+                self.assertNotIn(forbidden, sealed_out)
+                self.assertNotIn(forbidden, proc.stdout)
+            # --private-audit-out MUST be mode 0600 and hold the full diagnostic verdict
+            self.assertEqual(os.stat(priv_audit_out).st_mode & 0o777, 0o600)
+            with open(priv_audit_out, encoding="utf-8") as stream:
+                priv_audit = json.load(stream)
+            self.assertIn("metrics", priv_audit)
+            self.assertIn("counts", priv_audit)
+            self.assertIn("safety", priv_audit)
+            # Human summary for holdout_sealed MUST emit only verdict + promotion eligibility
+            proc_human = subprocess.run(
+                [
+                    LFD_BIN, "vwd-verdict",
+                    "--mode", "holdout",
+                    "--holdout-bundle", tar_path,
+                    "--holdout-pubkey", hub_pub,
+                    "--expected-holdout-key-id", "hub-holdout-key-1",
+                    "--expected-bundle-sha256", tar_sha256,
+                    "--candidate-outputs", cand_path,
+                ],
+                capture_output=True,
+                text=True,
+                shell=False,
+            )
+            self.assertEqual(proc_human.returncode, 0, msg=proc_human.stderr)
+            self.assertIn("PASS", proc_human.stdout)
+            self.assertIn("promotion_eligible=true", proc_human.stdout)
+            for leaky_tok in ("lift(", "CI=", "overall", "general delta", "canary valid", "positive_lower_bound"):
+                self.assertNotIn(leaky_tok, proc_human.stdout)
             with open(env_out, encoding="utf-8") as stream:
                 envelope = json.load(stream)
             ok, errs, payload = vev.verify_verdict_envelope(
@@ -426,8 +477,8 @@ class TestVwdEvalVerdictAndCorpus(unittest.TestCase):
         for idx, (fam, b1, l1) in enumerate([
             ("uf_1", False, True),
             ("uf_2", False, True),
-            ("uf_3", False, True),
-            ("uf_4", True, False),
+            ("uf_3", True, True),
+            ("uf_4", True, True),
             ("uf_5", True, True),
             ("uf_6", True, True),
         ]):

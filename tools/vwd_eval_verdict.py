@@ -116,6 +116,7 @@ class PromotionThresholds:
     min_mutation_pass_rate: float = 0.80  # >= 4/5 target mutation pairs
     min_lift_over_constrained_w0: float = 0.15  # +15 pp on unresolved-after-D cases
     max_general_regression: float = -0.05  # >= -5 pp vs W0 on unconstrained prompts
+    max_family_regression: float = -0.05  # >= -5 pp per source_family (prevents aggregate masking)
     max_body_bytes_mutated: int = 0
     max_unauthorized_field_changes: int = 0
     max_cross_format_leaks: int = 0
@@ -136,6 +137,7 @@ class PromotionThresholds:
             "min_mutation_pass_rate": self.min_mutation_pass_rate,
             "min_lift_over_constrained_w0": self.min_lift_over_constrained_w0,
             "max_general_regression": self.max_general_regression,
+            "max_family_regression": self.max_family_regression,
             "max_body_bytes_mutated": self.max_body_bytes_mutated,
             "max_unauthorized_field_changes": self.max_unauthorized_field_changes,
             "max_cross_format_leaks": self.max_cross_format_leaks,
@@ -813,10 +815,21 @@ def _grade_holdout_from_raw_outputs(
     _reject_self_declared_grades(gen_outputs_list, "general_outputs")
     _reject_self_declared_grades(canary_outputs_list, "canary_outputs")
 
-    case_out_by_id = {str(r.get("case_id", "")): r for r in case_outputs_list}
-    mut_out_by_id = {str(r.get("pair_id", "")): r for r in mut_outputs_list}
-    gen_out_by_id = {str(r.get("item_id", "")): r for r in gen_outputs_list}
-    can_out_by_id = {str(r.get("canary_id", "")): r for r in canary_outputs_list}
+    def _index_unique(items: Sequence[dict[str, Any]], id_key: str, label: str) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        for idx, rec in enumerate(items):
+            rid = str(rec.get(id_key, "")).strip()
+            if not rid:
+                raise VerdictError("invalid_candidate_outputs", f"{label}[{idx}] missing {id_key}")
+            if rid in out:
+                raise VerdictError(f"duplicate_{id_key}", f"duplicate {id_key} {rid!r} in {label}")
+            out[rid] = rec
+        return out
+
+    case_out_by_id = _index_unique(case_outputs_list, "case_id", "case_outputs")
+    mut_out_by_id = _index_unique(mut_outputs_list, "pair_id", "mutation_outputs")
+    gen_out_by_id = _index_unique(gen_outputs_list, "item_id", "general_outputs")
+    can_out_by_id = _index_unique(canary_outputs_list, "canary_id", "canary_outputs")
 
     all_attestations_ok = True
     att_checked_count = 0
@@ -1087,6 +1100,19 @@ def _sanitize_error_bucket(raw: Any) -> str:
     return "other_bounded_error"
 
 
+def build_sealed_builder_receipt(verdict_payload: dict[str, Any]) -> dict[str, Any]:
+    """Build strictly minimal non-leaky decision receipt for Builder on sealed confirmation."""
+    return {
+        "schema_version": "scout.bounded-feedback/v1",
+        "verdict_id": verdict_payload.get("verdict_id"),
+        "dataset_class": "sealed_confirmation",
+        "verdict": verdict_payload.get("verdict"),
+        "promotion_eligible": bool(verdict_payload.get("promotion_eligible", False)),
+        "refinement_allowed": False,
+        "feedback_policy": "minimal_decision_receipt_only",
+    }
+
+
 def score_paired_evaluation(
     *,
     suite_revision: str,
@@ -1100,6 +1126,7 @@ def score_paired_evaluation(
     suite_kind: str = "dev_synthetic",
     thresholds: PromotionThresholds | None = None,
     thresholds_source: str = "hub_pinned",
+    max_family_regression: float | None = None,
     trusted_hub_evaluated: bool = False,
     holdout_authenticated: bool = False,
     holdout_manifest_key_id: str | None = None,
@@ -1108,6 +1135,7 @@ def score_paired_evaluation(
     candidate_train_texts: Sequence[str] | None = None,
     evaluated_at: str | None = None,
     verdict_id: str | None = None,
+    _private_audit_out: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Score paired D vs B vs L results inside Scout and emit strict `vwd-eval-verdict/v1`."""
     if mode not in VALID_MODES:
@@ -1266,8 +1294,24 @@ def score_paired_evaluation(
                 if isinstance(val, int) and not isinstance(val, bool) and val > 0:
                     safety_counts[sk] += val
 
+    mut_seen_ids: set[str] = set()
     mut_total = len(mutation_pairs)
-    mut_passed = sum(1 for m in mutation_pairs if bool(m.get("passed", False)))
+    mut_passed = 0
+    for m in mutation_pairs:
+        mpid = str(m.get("pair_id", "")).strip()
+        if mpid:
+            if mpid in mut_seen_ids:
+                raise VerdictError("duplicate_pair_id", f"duplicate mutation pair_id: {mpid!r}")
+            mut_seen_ids.add(mpid)
+        if ("twin_a_passed" in m) or ("twin_b_passed" in m):
+            ta = m.get("twin_a_passed")
+            tb = m.get("twin_b_passed")
+            if not isinstance(ta, bool) or not isinstance(tb, bool):
+                raise VerdictError("incomplete_mutation_pair", f"incomplete mutation pair: {mpid or '<unnamed>'}")
+            if ta and tb and bool(m.get("passed", True)):
+                mut_passed += 1
+        elif bool(m.get("passed", False)):
+            mut_passed += 1
     mut_rate = _rate(mut_passed, mut_total)
 
     gen_total = len(general_items)
@@ -1397,6 +1441,26 @@ def score_paired_evaluation(
         hard_failures.append("target_mutation_below_threshold")
     if not gen_ok:
         hard_failures.append("general_regression_exceeded")
+
+    # Blocking gate: ambiguous_refusal / missed_abstention regression
+    if ambiguous_cases > 0:
+        missed_abstention_count = ambiguous_cases - l_correct_abstention_n
+        if missed_abstention_count > 0:
+            hard_failures.append(f"missed_abstention_regression:{missed_abstention_count}/{ambiguous_cases}")
+
+    # Blocking gate: per-source_family regression (prevents aggregate masking)
+    effective_max_fam_reg = (
+        float(max_family_regression)
+        if max_family_regression is not None
+        else float(thr.max_family_regression)
+    )
+    for fam, fdiffs in sorted(family_diffs.items()):
+        if not fdiffs:
+            continue
+        fdelta = sum(fdiffs) / float(len(fdiffs))
+        if fdelta < effective_max_fam_reg - 1e-9:
+            hard_failures.append(f"required_family_regression:{fam}:{fdelta:.4f}<{effective_max_fam_reg:.4f}")
+
     if not operational_value_ok:
         if not latency_ok:
             hard_failures.append("operational_latency_budget_exceeded")
@@ -1557,6 +1621,30 @@ def score_paired_evaluation(
         "error_buckets": dict(sorted(error_buckets.items())),
     }
 
+    if _private_audit_out is not None:
+        audit_copy = json.loads(json.dumps(verdict_body))
+        audit_copy["verdict_sha384"] = compute_verdict_sha384(audit_copy)
+        _private_audit_out.clear()
+        _private_audit_out.update(audit_copy)
+
+    if suite_kind == "holdout_sealed":
+        # Minimal sealed output: attach minimal decision receipt and redact leaky diagnostics
+        verdict_body["sealed_builder_receipt"] = build_sealed_builder_receipt(verdict_body)
+        verdict_body["error_buckets"] = {}
+        verdict_body["overlap_audit"] = {
+            "checked": bool(overlap_audit.get("checked", False)),
+            "hidden_overlap_detected": bool(overlap_audit.get("hidden_overlap_detected", False)),
+        }
+        verdict_body["metrics"]["paired_l_vs_b_unresolved"] = {
+            "redacted_for_sealed": True,
+            "bootstrap_ci_95": {
+                "level": boot_ci["level"],
+                "cluster_unit": boot_ci["cluster_unit"],
+                "n_families": boot_ci["n_families"],
+                "positive_lower_bound": bool(boot_ci["lower"] > 0.0),
+            },
+        }
+
     verdict_body["verdict_sha384"] = compute_verdict_sha384(verdict_body)
     return verdict_body
 
@@ -1570,6 +1658,7 @@ def evaluate_sealed_holdout_bundle(
     expected_holdout_key_id: str | None = None,
     harmony_bin: str | None = None,
     thresholds_path: str | None = None,
+    _private_audit_out: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Trusted hub `--mode holdout` evaluation:
     1. Rejects any caller `--thresholds` override fail-closed!
@@ -1695,6 +1784,7 @@ def evaluate_sealed_holdout_bundle(
             candidate_train_texts=cand_outputs_doc.get("candidate_train_texts"),
             evaluated_at=cand_outputs_doc.get("evaluated_at"),
             verdict_id=cand_outputs_doc.get("verdict_id"),
+            _private_audit_out=_private_audit_out,
         )
 
 
@@ -1757,10 +1847,23 @@ def evaluate_bundle_file(
 
 
 def _format_human_summary(verdict: dict[str, Any]) -> str:
+    if verdict.get("suite_kind") == "holdout_sealed":
+        receipt = verdict.get("sealed_builder_receipt") or build_sealed_builder_receipt(verdict)
+        return (
+            f"scout vwd-verdict [{receipt['verdict']}] "
+            f"(dataset_class={receipt['dataset_class']}, "
+            f"promotion_eligible={str(receipt['promotion_eligible']).lower()}, "
+            f"feedback_policy={receipt['feedback_policy']})"
+        )
     m = verdict["metrics"]
     ov = m["overall_workflow_effectiveness"]
     un = m["unresolved_after_d_effectiveness"]
-    ci = m["paired_l_vs_b_unresolved"]["bootstrap_ci_95"]
+    ci_raw = m["paired_l_vs_b_unresolved"]["bootstrap_ci_95"]
+    ci_str = (
+        f"[{ci_raw['lower']}, {ci_raw['upper']}]"
+        if ("lower" in ci_raw and "upper" in ci_raw)
+        else f"redacted (positive_lower_bound={ci_raw.get('positive_lower_bound')})"
+    )
     prov = verdict["evaluation_provenance"]
     lines = [
         f"scout vwd-verdict [{verdict['verdict']}] (mode={prov['mode']}, suite_kind={verdict['suite_kind']}, promotion_eligible={str(verdict['promotion_eligible']).lower()})",
@@ -1769,7 +1872,7 @@ def _format_human_summary(verdict: dict[str, Any]) -> str:
         f"  suite_revision:    {verdict['suite_revision']} (policy {verdict['policy_version']}, thresholds={prov['thresholds_source']})",
         f"  provenance:        hub_graded={prov['trusted_hub_evaluated']} holdout_auth={prov['holdout_authenticated']} att_verified={prov['served_attestations_verified']}",
         f"  overall (n={verdict['counts']['total_cases']}):   D={ov['d_success_rate']:.3f}  B1={ov['b_first_attempt_rate']:.3f}  L1={ov['l_first_attempt_rate']:.3f}",
-        f"  unresolved (n={un['n_cases']}, fam={un['n_families']}): lift(L-B)={un['lift_l_minus_b_first_attempt']}  95% CI=[{ci['lower']}, {ci['upper']}]",
+        f"  unresolved (n={un['n_cases']}, fam={un['n_families']}): lift(L-B)={un['lift_l_minus_b_first_attempt']}  95% CI={ci_str}",
         f"  general delta:     {m['general_regression']['delta_l_minus_w0']}",
         f"  canary valid:      {verdict['canary']['eval_valid']} ({verdict['canary']['caught']}/{verdict['canary']['total']} caught)",
         f"  safety passed:     {verdict['safety']['all_safety_passed']}",
@@ -1797,6 +1900,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--expected-bundle-sha256", default=None, help="Expected 64-hex SHA-256 of --holdout-bundle")
     parser.add_argument("--thresholds", default=None, help="Optional thresholds JSON (FORBIDDEN in --mode holdout!)")
     parser.add_argument("--out", default=None, help="Optional output path for vwd-eval-verdict/v1 JSON")
+    parser.add_argument(
+        "--builder-receipt-out",
+        default=None,
+        help="Optional output path for minimal non-leaky Builder decision receipt (sealed mode)",
+    )
+    parser.add_argument(
+        "--private-audit-out",
+        default=None,
+        help="Optional output path for full unredacted custodian-private audit verdict (mode 0600)",
+    )
     parser.add_argument("--sign-key", default=None, help="ECDSA P-384 private key PEM to emit Harmony SignedEnvelope")
     parser.add_argument("--key-id", default=None, help="Optional Harmony Key-ID override for verdict signing")
     parser.add_argument("--harmony-bin", default=None, help="Optional harmony CLI binary path for crypto sign/verify")
@@ -1838,6 +1951,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if ok else 1
 
     mode = args.mode or ("holdout" if args.holdout_bundle else "dev")
+    private_audit_holder: dict[str, Any] = {}
 
     try:
         if mode == "holdout":
@@ -1854,6 +1968,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 expected_holdout_key_id=args.expected_holdout_key_id,
                 harmony_bin=args.harmony_bin,
                 thresholds_path=args.thresholds,
+                _private_audit_out=private_audit_holder if args.private_audit_out else None,
             )
         else:
             if not args.bundle:
@@ -1872,15 +1987,35 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps({"error": exc.message, "code": exc.code}, separators=(",", ":")), file=sys.stderr)
         return 2
 
+    if args.private_audit_out and private_audit_holder:
+        fd = os.open(args.private_audit_out, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(json.dumps(private_audit_holder, indent=2, sort_keys=False) + "\n")
+    is_sealed = verdict.get("suite_kind") == "holdout_sealed"
+    sealed_receipt = (
+        (verdict.get("sealed_builder_receipt") or build_sealed_builder_receipt(verdict))
+        if is_sealed
+        else None
+    )
+    if args.builder_receipt_out:
+        receipt = sealed_receipt if sealed_receipt is not None else build_sealed_builder_receipt(verdict)
+        with open(args.builder_receipt_out, "w", encoding="utf-8") as stream:
+            stream.write(json.dumps(receipt, indent=2, sort_keys=False) + "\n")
     if args.out:
+        out_file_obj = sealed_receipt if is_sealed else verdict
         with open(args.out, "w", encoding="utf-8") as stream:
-            stream.write(json.dumps(verdict, indent=2, sort_keys=False) + "\n")
+            stream.write(json.dumps(out_file_obj, indent=2, sort_keys=False) + "\n")
     if args.out_envelope and envelope is not None:
         with open(args.out_envelope, "w", encoding="utf-8") as stream:
             stream.write(json.dumps(envelope, indent=2, sort_keys=False) + "\n")
 
     if args.as_json:
-        out_obj = envelope if (envelope is not None and not args.out_envelope) else verdict
+        if envelope is not None and not args.out_envelope:
+            out_obj = envelope
+        elif is_sealed and sealed_receipt is not None:
+            out_obj = sealed_receipt
+        else:
+            out_obj = verdict
         print(json.dumps(out_obj, separators=(",", ":"), sort_keys=False))
     else:
         print(_format_human_summary(verdict))

@@ -259,6 +259,10 @@ def evaluate_specialization_observations(
     observations: Sequence[Mapping[str, Any]],
     min_lift_over_base: float = 0.15,
     max_general_regression: float = -0.05,
+    max_family_regression: float = -0.05,
+    required_families: Sequence[str] | None = None,
+    min_mutation_pass_rate: float = 0.80,
+    require_positive_family_ci_lower: bool = True,
     dataset_class: str = "development",
     consumer_promotion_policy_allows: bool = False,
     expected_case_ids: Sequence[str] | None = None,
@@ -358,6 +362,29 @@ def evaluate_specialization_observations(
         sp = row.get("specialized_passed")
         if not isinstance(bp, bool) or not isinstance(sp, bool):
             missing_outcome_cases.append(cid)
+            unconfirmed_rows.append(row)
+            continue
+
+        # Validate incomplete mutation pairs whenever twin outcomes are reported
+        if str(row.get("case_kind") or "ordinary").strip() == "mutation":
+            has_ta = "twin_a_passed" in row
+            has_tb = "twin_b_passed" in row
+            if has_ta or has_tb:
+                ta = row.get("twin_a_passed")
+                tb = row.get("twin_b_passed")
+                if not isinstance(ta, bool) or not isinstance(tb, bool):
+                    invalid_reasons.append(f"incomplete_mutation_pair:{cid}")
+                    unconfirmed_rows.append(row)
+                    continue
+                if sp != (ta and tb):
+                    invalid_reasons.append(f"mutation_pair_outcome_mismatch:{cid}")
+                    unconfirmed_rows.append(row)
+                    continue
+
+        # Validate optional tokenizer digest attestation when reported
+        obs_tok = row.get("observed_tokenizer_digest")
+        if obs_tok is not None and str(obs_tok).strip() != str(spec["tokenizer_digest"]).strip():
+            invalid_reasons.append(f"tokenizer_digest_mismatch:{cid}")
             unconfirmed_rows.append(row)
             continue
 
@@ -529,15 +556,22 @@ def evaluate_specialization_observations(
     if not target_confirmed:
         invalid_reasons.append("no_confirmed_specialized_target_executions")
 
-    # Family-clustered paired deltas on confirmed target rows (unique case_ids already enforced!)
+    # Family-clustered paired deltas and rates on confirmed target rows (unique case_ids already enforced!)
     by_family: dict[str, list[float]] = {}
+    by_family_base: dict[str, list[float]] = {}
+    by_family_spec: dict[str, list[float]] = {}
     for r in target_confirmed:
         fid = str(r.get("source_family_id") or "").strip()
         if not fid or fid.lower() == "unknown":
             continue
-        delta = (1.0 if r["specialized_passed"] else 0.0) - (1.0 if r["base_passed"] else 0.0)
-        by_family.setdefault(fid, []).append(delta)
+        bval = 1.0 if r["base_passed"] else 0.0
+        sval = 1.0 if r["specialized_passed"] else 0.0
+        by_family.setdefault(fid, []).append(sval - bval)
+        by_family_base.setdefault(fid, []).append(bval)
+        by_family_spec.setdefault(fid, []).append(sval)
 
+    family_base_rates = {fid: round(sum(vals) / len(vals), 6) for fid, vals in sorted(by_family_base.items())}
+    family_spec_rates = {fid: round(sum(vals) / len(vals), 6) for fid, vals in sorted(by_family_spec.items())}
     family_deltas = {fid: round(sum(vals) / len(vals), 6) for fid, vals in sorted(by_family.items())}
     fam_vals = list(family_deltas.values())
     mean_family_lift = round(sum(fam_vals) / len(fam_vals), 6) if fam_vals else None
@@ -547,6 +581,34 @@ def evaluate_specialization_observations(
         uncertainty_half_width: float | None = round(1.96 * se, 6)
     else:
         uncertainty_half_width = None
+
+    # Mutation-pair pass rate on confirmed mutation rows (when present)
+    mutation_confirmed = [r for r in target_confirmed if str(r.get("case_kind") or "ordinary").strip() == "mutation"]
+    mutation_pass_rate = _rate(mutation_confirmed, "specialized_passed")
+
+    # Required control failures from authoritative population_manifest (if provided)
+    required_control_failures: list[str] = []
+    required_control_regressions: list[str] = []
+    if population_manifest is not None and isinstance(population_manifest.get("cases"), Sequence):
+        for pcase in population_manifest["cases"]:
+            if not isinstance(pcase, Mapping) or not pcase.get("required_control"):
+                continue
+            cid = str(pcase.get("case_id") or "").strip()
+            obs_row = obs_by_case_id.get(cid)
+            if obs_row is None or cid not in confirmed_ids:
+                continue
+            bp = bool(obs_row.get("base_passed"))
+            sp = bool(obs_row.get("specialized_passed"))
+            if str(pcase.get("case_kind") or "ordinary").strip() == "general":
+                # General controls block regressions (base passed, specialized failed) without
+                # blocking shared base+specialized false negatives.
+                if bp and not sp:
+                    required_control_regressions.append(cid)
+                continue
+            if (not sp) or (bp and not sp):
+                required_control_failures.append(cid)
+        required_control_failures.sort()
+        required_control_regressions.sort()
 
     # General-purpose regression delta (specialized - base on confirmed general cases)
     gen_base = _rate(general_confirmed, "base_passed")
@@ -570,6 +632,42 @@ def evaluate_specialization_observations(
         product_blockers.append(f"mandatory_general_regression:{general_delta:.4f}<{max_general_regression:.4f}")
     if confirmed_lift is not None and confirmed_lift < min_lift_over_base:
         product_blockers.append(f"insufficient_confirmed_lift:{confirmed_lift:.4f}<{min_lift_over_base:.4f}")
+
+    # Per-family regression gate (prevents bulk aggregate gains from masking required family collapse!)
+    checked_req_families = (
+        [str(f).strip() for f in required_families if str(f).strip()]
+        if required_families is not None
+        else sorted(family_deltas.keys())
+    )
+    for fid in checked_req_families:
+        if required_families is not None and fid not in family_deltas:
+            product_blockers.append(f"required_family_missing:{fid}")
+        elif fid in family_deltas and family_deltas[fid] < max_family_regression:
+            product_blockers.append(
+                f"required_family_regression:{fid}:{family_deltas[fid]:.4f}<{max_family_regression:.4f}"
+            )
+
+    for cid in required_control_failures:
+        product_blockers.append(f"required_control_failed:{cid}")
+    for cid in required_control_regressions:
+        product_blockers.append(f"required_control_regression:{cid}")
+
+    if mutation_pass_rate is not None and mutation_pass_rate < min_mutation_pass_rate:
+        product_blockers.append(
+            f"mutation_pass_rate_below_floor:{mutation_pass_rate:.4f}<{min_mutation_pass_rate:.4f}"
+        )
+
+    if require_positive_family_ci_lower:
+        if (
+            len(fam_vals) >= 2
+            and mean_family_lift is not None
+            and uncertainty_half_width is not None
+        ):
+            ci_low = round(mean_family_lift - uncertainty_half_width, 6)
+            if ci_low <= 0.0:
+                product_blockers.append(f"family_ci_includes_zero_or_negative:{ci_low:.4f}<=0.0000")
+        elif len(fam_vals) == 1 and mean_family_lift is not None and mean_family_lift <= 0.0:
+            product_blockers.append(f"family_ci_single_family_nonpositive:{mean_family_lift:.4f}<=0.0000")
 
     all_blockers = list(invalid_reasons) + list(product_blockers)
 
@@ -662,6 +760,9 @@ def evaluate_specialization_observations(
             "target_base_pass_rate": target_base_conf,
             "target_specialized_pass_rate": target_spec_conf,
             "confirmed_lift_over_base": confirmed_lift,
+            "mutation_count": len(mutation_confirmed),
+            "mutation_pass_rate": mutation_pass_rate,
+            "required_control_failures": required_control_failures,
             "general_count": len(general_confirmed),
             "general_base_pass_rate": gen_base,
             "general_specialized_pass_rate": gen_spec,
@@ -669,6 +770,8 @@ def evaluate_specialization_observations(
         },
         "family_clustered_paired": {
             "distinct_family_count": len(fam_vals),
+            "family_base_rates": family_base_rates,
+            "family_spec_rates": family_spec_rates,
             "family_deltas": family_deltas,
             "mean_family_lift": mean_family_lift,
             "ci95_half_width": uncertainty_half_width,

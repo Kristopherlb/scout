@@ -321,6 +321,44 @@ def _utc_now() -> str:
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _safe_rmtree(path: str) -> None:
+    """Best-effort recursive removal that handles read-only files/directories safely."""
+    if not os.path.lexists(path):
+        return
+
+    def _on_error(func: Any, target: str, _exc_info: Any) -> None:
+        try:
+            parent = os.path.dirname(target)
+            if parent and os.path.exists(parent):
+                os.chmod(parent, 0o700)
+            if os.path.exists(target):
+                os.chmod(target, 0o700 if os.path.isdir(target) else 0o600)
+            func(target)
+        except OSError:
+            pass
+
+    for root, dirs, files in os.walk(path, topdown=True):
+        try:
+            os.chmod(root, 0o700)
+        except OSError:
+            pass
+        for d in dirs:
+            dp = os.path.join(root, d)
+            try:
+                if not os.path.islink(dp):
+                    os.chmod(dp, 0o700)
+            except OSError:
+                pass
+        for fn in files:
+            fp = os.path.join(root, fn)
+            try:
+                if not os.path.islink(fp):
+                    os.chmod(fp, 0o600)
+            except OSError:
+                pass
+    shutil.rmtree(path, onerror=_on_error)
+
+
 def _build_isolated_candidate_argv(
     *,
     candidate_user: str | None,
@@ -460,6 +498,12 @@ def qualify_and_run_protected_surrogate(
             chosen_backend = "docker_network_none"
         else:
             blockers.append(f"no qualified kernel network-isolation backend available on {sys_name}")
+    if sys_name == "Darwin" and chosen_backend == "docker_network_none":
+        blockers.append(
+            "macOS Docker Desktop split-brain limitation: Linux VM container UID/bind-mount namespace is "
+            "decoupled from single-host Darwin evaluator UID/0700 filesystem ACLs; run protected qualification "
+            "on a native Linux host with distinct OS user + bwrap/docker"
+        )
 
     # Create disposable owned workspace (0755 root so candidate can enter only its subdir,
     # while private_hub is strictly 0700 evaluator-owned!)
@@ -864,7 +908,7 @@ def qualify_and_run_protected_surrogate(
                 timeout=10.0,
                 shell=False,
             )
-        shutil.rmtree(owned_root, ignore_errors=True)
+        _safe_rmtree(owned_root)
         cleanup_verified = not os.path.exists(owned_root)
 
     result["cleanup_verified"] = cleanup_verified
