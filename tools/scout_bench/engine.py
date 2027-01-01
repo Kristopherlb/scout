@@ -64,6 +64,17 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback
     _fcntl = None
 
+_INELIGIBLE_VERIFIER_STATUSES = frozenset({
+    "infra_invalid",
+    "invalid_evidence",
+    "harness_failure",
+})
+_PRESERVED_NON_PRODUCT_STATUSES = _INELIGIBLE_VERIFIER_STATUSES | frozenset({
+    "blocked",
+    "unsupported",
+    "missing_prerequisite",
+})
+
 
 def _utc_now() -> str:
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -580,18 +591,26 @@ def verify_attempt(
 
     weighted_score = round(weighted_sum / total_w, 6) if total_w > 0 else 0.0
     raw_outcome = str(raw.get("outcome_status") or ("verified_pass" if raw.get("passed") else "product_failure"))
+    raw_reason = str(raw.get("reason") or "").strip() or None
 
-    if raw_outcome == "unverified" or missing_evidence:
+    if raw_outcome in _PRESERVED_NON_PRODUCT_STATUSES:
+        outcome_status = raw_outcome
+        passed = False
+    elif raw_outcome == "unverified" or missing_evidence:
         outcome_status = "unverified"
         passed = False
     elif gate_failures or dim_failures or not bool(raw.get("passed", False)):
         outcome_status = "product_failure"
         passed = False
     else:
-        outcome_status = "verified_refusal" if (case_entry.get("kind") == "refusal" or raw_outcome == "verified_refusal") else "verified_pass"
+        outcome_status = (
+            "verified_refusal"
+            if (case_entry.get("kind") == "refusal" or raw_outcome == "verified_refusal")
+            else "verified_pass"
+        )
         passed = True
 
-    return {
+    result: dict[str, Any] = {
         "outcome_status": outcome_status,
         "passed": passed,
         "weighted_score": weighted_score,
@@ -608,6 +627,9 @@ def verify_attempt(
         "grader_cost_basis": grader_cost_basis,
         "sentinel_leak": sentinel_leak,
     }
+    if raw_reason is not None:
+        result["reason"] = raw_reason
+    return result
 
 
 def _extract_private_sentinels(private_dir: str) -> list[str]:
@@ -617,6 +639,16 @@ def _extract_private_sentinels(private_dir: str) -> list[str]:
             if fn.startswith("."):
                 continue
             fpath = os.path.join(root, fn)
+            if fn == "sentinel.txt" or fn.endswith(".sentinel"):
+                try:
+                    with open(fpath, encoding="utf-8") as stream:
+                        for line in stream:
+                            s = line.strip()
+                            if s:
+                                markers.append(s)
+                except (OSError, UnicodeDecodeError):
+                    pass
+                continue
             try:
                 with open(fpath, encoding="utf-8") as stream:
                     doc = json.load(stream)
@@ -2320,8 +2352,9 @@ def _execute_plan_items(
                 model_identity_defensible=final_defensible,
             )
             infra_reasons: list[str] = []
-            if final_ver["outcome_status"] == "infra_invalid":
-                infra_reasons.append(str(final_ver.get("reason") or "verifier_infra_invalid"))
+            ver_status = str(final_ver.get("outcome_status") or "")
+            if ver_status in _INELIGIBLE_VERIFIER_STATUSES:
+                infra_reasons.append(str(final_ver.get("reason") or f"verifier_{ver_status}"))
             if final_exec["status"] == "infra_error":
                 infra_reasons.append(str(final_exec.get("infra_failure_reason") or "executor_infra_error"))
             elif final_exec.get("infra_failure_reason"):
@@ -2335,7 +2368,7 @@ def _execute_plan_items(
             infra_invalid = bool(infra_reasons)
             invalidation_reason = "; ".join(infra_reasons) if infra_invalid else None
             if infra_invalid:
-                if final_ver.get("outcome_status") != "infra_invalid":
+                if ver_status not in _INELIGIBLE_VERIFIER_STATUSES:
                     final_ver = dict(final_ver)
                     final_ver["original_outcome_status"] = final_ver.get("outcome_status")
                     final_ver["outcome_status"] = "infra_invalid"
@@ -2885,6 +2918,7 @@ def report_run(state_dir: str, *, run_id: str | None = None) -> dict[str, Any]:
         "budget_integrity_errors": run_state.get("budget_integrity_errors", []),
         "arms": accounting["arms"],
         "paired_comparisons": accounting["paired_comparisons"],
+        "by_family": accounting.get("by_family", {}),
         "study_accounting": accounting["study_totals"],
         "attempts": [
             {

@@ -1590,8 +1590,12 @@ def summarize_study_accounting(
         failure_latencies_ms: list[float] = []
         interventions_total = 0
         avoidable_rescues = 0
+        outcome_status_counts: dict[str, int] = {}
 
         for a in items:
+            if not a.get("is_rehearsal", False):
+                os_key = str((a.get("verdict") or {}).get("outcome_status") or "unknown")
+                outcome_status_counts[os_key] = outcome_status_counts.get(os_key, 0) + 1
             rec = a["reconciled_usage"]
             by_c = rec["by_category"]
             p_tok = by_c["tokens"].get("participant")
@@ -1744,6 +1748,7 @@ def summarize_study_accounting(
             "invalidation_reasons": sorted({str(a.get("invalidation_reason")) for a in invalid if a.get("invalidation_reason")}),
             "verified_successes": n_succ,
             "outcome_status": "ok" if n_succ > 0 else "no_successful_outcome",
+            "outcome_status_counts": dict(sorted(outcome_status_counts.items())),
             "verified_success_rate": verified_rate,
             "first_pass_rate": first_pass_rate,
             "timeout_count": len(timeouts),
@@ -1876,7 +1881,7 @@ def summarize_study_accounting(
                 o_pass = 1.0 if bool((oa.get("verdict") or {}).get("passed")) else 0.0
                 q_diff = o_pass - b_pass
                 quality_diffs.append(q_diff)
-                cluster_quality.setdefault(str(ba.get("case_id") or k), []).append(q_diff)
+                cluster_quality.setdefault(str(ba.get("family_id") or ba.get("case_id") or k), []).append(q_diff)
 
                 if b_pass > 0.0 and o_pass > 0.0:
                     b_s = float(ba.get("elapsed_ms", ba["reconciled_usage"]["latency"]["elapsed_ms"])) / 1000.0
@@ -1921,6 +1926,14 @@ def summarize_study_accounting(
             mean_cost_delta = round(sum(money_diffs) / len(money_diffs), 6) if mon_pair_complete else None
             mean_cost_saved_usd = round(-mean_cost_delta, 6) if mean_cost_delta is not None else None
             mean_syn_delta = round(sum(syn_diffs) / len(syn_diffs), 6) if syn_pair_complete else None
+            pair_family_deltas = {
+                fam: round(sum(vals) / len(vals), 6)
+                for fam, vals in sorted(cluster_quality.items())
+                if vals
+            }
+            pf_vals = list(pair_family_deltas.values())
+            pair_worst_family_delta = min(pf_vals) if pf_vals else None
+            pair_slice_spread = round(max(pf_vals) - min(pf_vals), 6) if len(pf_vals) >= 2 else (0.0 if pf_vals else None)
 
             paired_comparisons[f"{other_name}_vs_{base_name}"] = {
                 "baseline_arm": base_name,
@@ -1931,6 +1944,9 @@ def summarize_study_accounting(
                 "unmatched_samples": unmatched_count,
                 "success_delta_pp": mean_q_pp,
                 "clustered_ci_95_quality_diff": _clustered_bootstrap_diff_ci(cluster_quality),
+                "family_deltas": pair_family_deltas,
+                "worst_family_delta": pair_worst_family_delta,
+                "slice_spread": pair_slice_spread,
                 "both_pass_mean_time_delta_seconds": round(sum(both_pass_time_diffs_s) / len(both_pass_time_diffs_s), 6) if both_pass_time_diffs_s else None,
                 "mean_cost_delta_usd": mean_cost_delta,
                 "mean_synthetic_cost_delta_usd": mean_syn_delta,
@@ -2068,9 +2084,58 @@ def summarize_study_accounting(
     mon_invalid_all_known = mon_invalid_part_known + mon_invalid_grad_known
     mon_invalid_all_sum = round(mon_invalid_part_sum + mon_invalid_grad_sum, 6)
 
+    # Per-family breakdown across all eligible non-rehearsal attempts
+    fam_arm_counts: dict[str, dict[str, int]] = {}
+    fam_arm_passes: dict[str, dict[str, int]] = {}
+    for arm_name, items in sorted(arms_map.items()):
+        for a in items:
+            if not a.get("eligible", True) or a.get("is_rehearsal", False):
+                continue
+            fam = str(a.get("family_id") or a.get("case_id") or "unknown")
+            fam_arm_counts.setdefault(fam, {})
+            fam_arm_passes.setdefault(fam, {})
+            fam_arm_counts[fam][arm_name] = fam_arm_counts[fam].get(arm_name, 0) + 1
+            if bool((a.get("verdict") or {}).get("passed")):
+                fam_arm_passes[fam][arm_name] = fam_arm_passes[fam].get(arm_name, 0) + 1
+
+    by_family_summary: dict[str, dict[str, Any]] = {}
+    all_deltas_vs_base: list[float] = []
+    for fam in sorted(fam_arm_counts.keys()):
+        counts_map = dict(sorted(fam_arm_counts[fam].items()))
+        pass_rates: dict[str, float] = {}
+        for aname, cnt in counts_map.items():
+            pass_rates[aname] = round(fam_arm_passes[fam].get(aname, 0) / cnt, 6)
+        deltas: dict[str, float] = {}
+        if base_name is not None and base_name in pass_rates:
+            b_rate = pass_rates[base_name]
+            for aname, rate in pass_rates.items():
+                if aname == base_name:
+                    continue
+                d = round(rate - b_rate, 6)
+                deltas[aname] = d
+                all_deltas_vs_base.append(d)
+        by_family_summary[fam] = {
+            "attempts": sum(counts_map.values()),
+            "attempts_by_arm": counts_map,
+            "pass_rate_by_arm": pass_rates,
+            "delta_vs_baseline": deltas,
+        }
+    worst_family_delta = min(all_deltas_vs_base) if all_deltas_vs_base else None
+    slice_spread = (
+        round(max(all_deltas_vs_base) - min(all_deltas_vs_base), 6)
+        if len(all_deltas_vs_base) >= 2
+        else (0.0 if all_deltas_vs_base else None)
+    )
+
     return {
         "arms": arm_summaries,
         "paired_comparisons": paired_comparisons,
+        "by_family": {
+            "baseline_arm": base_name,
+            "families": by_family_summary,
+            "worst_family_delta": worst_family_delta,
+            "slice_spread": slice_spread,
+        },
         "study_totals": {
             "accounting_model_version": ACCOUNTING_MODEL_VERSION,
             "participant_tokens_all_runs": study_participant_tokens_known if study_participant_tokens_any else None,

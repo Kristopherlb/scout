@@ -68,9 +68,14 @@ fi
 if { [ "$BACKEND" = "auto" ] || [ "$BACKEND" = "sandbox-exec" ]; } && \
    command -v sandbox-exec >/dev/null 2>&1; then
   # macOS fallback for local dev: deny network and all file access except
-  # the checkout (read) and output dir (write). TMPDIR needed by most tools.
+  # the checkout (read), output dir (write), and a dedicated per-run temp dir.
   PROFILE=$(mktemp)
-  trap 'rm -f "$PROFILE"' EXIT
+  RUN_TMP=$(mktemp -d)
+  chmod 700 "$RUN_TMP"
+  RUN_TMP="$(cd "$RUN_TMP" && pwd -P)"
+  CHECKOUT_REAL="$(cd "$CHECKOUT" && pwd -P)"
+  OUTPUT_REAL="$(cd "$OUTPUT" && pwd -P)"
+  trap 'rm -rf "$PROFILE" "$RUN_TMP"' EXIT
   cat > "$PROFILE" <<EOF
 (version 1)
 (deny default)
@@ -80,16 +85,20 @@ if { [ "$BACKEND" = "auto" ] || [ "$BACKEND" = "sandbox-exec" ]; } && \
 (allow sysctl-read)
 (allow mach-lookup)
 (deny network*)
+(allow file-read-metadata)
+(allow file-read-data (literal "/"))
 (allow file-read* (subpath "/usr") (subpath "/bin") (subpath "/sbin")
                   (subpath "/System") (subpath "/Library")
-                  (subpath "/opt") (subpath "/private/tmp")
-                  (subpath "${CHECKOUT}"))
-(allow file-write* (subpath "${OUTPUT}") (subpath "/private/tmp"))
+                  (subpath "/opt") (subpath "/dev")
+                  (subpath "${RUN_TMP}")
+                  (subpath "${CHECKOUT_REAL}"))
+(allow file-write* (subpath "${OUTPUT_REAL}") (subpath "${RUN_TMP}"))
 EOF
-  cd "$CHECKOUT"
-  LFD_OUT="$OUTPUT" exec sandbox-exec -f "$PROFILE" \
+  cd "$CHECKOUT_REAL"
+  TMPDIR="$RUN_TMP" LFD_OUT="$OUTPUT_REAL" sandbox-exec -f "$PROFILE" \
     python3 -c 'import subprocess,sys; sys.exit(subprocess.call(sys.argv[2:], timeout=float(sys.argv[1])))' \
     "$TIMEOUT_SECS" "$@"
+  exit $?
 fi
 
 if [ "$BACKEND" != "none" ]; then

@@ -1,13 +1,27 @@
 # Scout
 
-Scout is an open-source toolkit for designing and operating blinded,
-anti-Goodhart evaluations for autonomous coding agents. It keeps fast
-developer feedback in the target repository while scoring hidden cases in a
-separate, trusted environment.
+Scout is an open-source toolkit for evaluating agents, models and software.
+Keep domain-specific tasks, candidate configuration and private evidence in
+your own project. Run Scout as an external CLI.
+
+- For an external benchmark, start with the [M1 quickstart](docs/m1-quickstart.md).
+- To check a program's effects without model calls, use the
+  [direct software acceptance guide](docs/m15-direct-software-acceptance.md).
+- For a blinded holdout check, follow the operational hub workflow below.
+
+A development suite can be visible to contributors. Sealed evaluation requires
+separate custody, verified isolation and controlled feedback. Promotion and
+target-evaluation gates enforce per-family non-regression (blocking strong
+aggregates from masking required family, mutation, or abstention collapses),
+preserve non-product verifier statuses (`infra_invalid`, `invalid_evidence`,
+`harness_failure`, `blocked`, `unsupported`), report `by_family` summaries with
+family-clustered bootstrap intervals in `lfd bench report`, and restrict
+`sealed_confirmation` feedback to `minimal_decision_receipt_only` (with
+`count >= 2` failure category thresholding on `blind_validation`).
 
 > [!IMPORTANT]
-> This public source repository contains only the framework and a synthetic
-> `_example` fixture. Real holdouts, canaries, target configuration, and score
+> This public source repository contains only the framework and synthetic
+> examples. Real holdouts, canaries, target configuration, and score
 > histories belong in a separate **private operational repository**. Never add
 > real evaluation material to the public repository, even temporarily.
 
