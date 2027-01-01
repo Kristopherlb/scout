@@ -365,6 +365,29 @@ def evaluate_specialization_observations(
             unconfirmed_rows.append(row)
             continue
 
+        # Validate incomplete mutation pairs whenever twin outcomes are reported
+        if str(row.get("case_kind") or "ordinary").strip() == "mutation":
+            has_ta = "twin_a_passed" in row
+            has_tb = "twin_b_passed" in row
+            if has_ta or has_tb:
+                ta = row.get("twin_a_passed")
+                tb = row.get("twin_b_passed")
+                if not isinstance(ta, bool) or not isinstance(tb, bool):
+                    invalid_reasons.append(f"incomplete_mutation_pair:{cid}")
+                    unconfirmed_rows.append(row)
+                    continue
+                if sp != (ta and tb):
+                    invalid_reasons.append(f"mutation_pair_outcome_mismatch:{cid}")
+                    unconfirmed_rows.append(row)
+                    continue
+
+        # Validate optional tokenizer digest attestation when reported
+        obs_tok = row.get("observed_tokenizer_digest")
+        if obs_tok is not None and str(obs_tok).strip() != str(spec["tokenizer_digest"]).strip():
+            invalid_reasons.append(f"tokenizer_digest_mismatch:{cid}")
+            unconfirmed_rows.append(row)
+            continue
+
         path = str(row.get("execution_path") or "model_invoked")
         obs_adapter = row.get("observed_served_adapter_digest")
         obs_base = row.get("observed_served_base_digest")

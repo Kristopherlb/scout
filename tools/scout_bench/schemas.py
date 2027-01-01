@@ -524,8 +524,66 @@ def validate_experiment_config(doc: Any) -> dict[str, Any]:
                 "codex_home_mode",
                 "adapter",
                 "arg_templates",
+                "observed_binaries",
             ),
         )
+        if "observed_binaries" in ex and ex["observed_binaries"] is not None:
+            obs_bins = _req_list(ex["observed_binaries"], f"$.arms[{i}].executor.observed_binaries")
+            seen_obs_names: set[str] = set()
+            seen_obs_envs: set[str] = set()
+            for j, ob in enumerate(obs_bins):
+                ob_obj = _req_dict(ob, f"$.arms[{i}].executor.observed_binaries[{j}]")
+                _check_keys(
+                    ob_obj,
+                    f"$.arms[{i}].executor.observed_binaries[{j}]",
+                    required=("name", "env_var"),
+                    optional=(
+                        "expected_sha256",
+                        "expected_sha256_env",
+                        "capture_json_stdout",
+                        "capture_jsonrpc_stdin",
+                    ),
+                )
+                ob_name = _req_str(ob_obj["name"], f"$.arms[{i}].executor.observed_binaries[{j}].name")
+                ob_env = _req_str(ob_obj["env_var"], f"$.arms[{i}].executor.observed_binaries[{j}].env_var")
+                if not NAME_RE.fullmatch(ob_name):
+                    raise BenchError(
+                        "invalid_value",
+                        f"$.arms[{i}].executor.observed_binaries[{j}].name",
+                        f"invalid binary name {ob_name!r}",
+                        "Use lowercase alphanumeric characters, '.', '_', or '-' starting with [a-z0-9].",
+                    )
+                if ob_name in seen_obs_names:
+                    raise BenchError(
+                        "duplicate_id",
+                        f"$.arms[{i}].executor.observed_binaries[{j}].name",
+                        f"duplicate observed binary name {ob_name!r}",
+                        "Give each observed_binaries entry a unique name.",
+                    )
+                if ob_env in seen_obs_envs:
+                    raise BenchError(
+                        "duplicate_id",
+                        f"$.arms[{i}].executor.observed_binaries[{j}].env_var",
+                        f"duplicate observed binary env_var {ob_env!r}",
+                        "Give each observed_binaries entry a unique env_var.",
+                    )
+                seen_obs_names.add(ob_name)
+                seen_obs_envs.add(ob_env)
+                if "expected_sha256" in ob_obj and ob_obj["expected_sha256"] is not None:
+                    esha = _req_str(ob_obj["expected_sha256"], f"$.arms[{i}].executor.observed_binaries[{j}].expected_sha256")
+                    if not SHA256_RE.fullmatch(esha):
+                        raise BenchError(
+                            "invalid_value",
+                            f"$.arms[{i}].executor.observed_binaries[{j}].expected_sha256",
+                            "must be a 64-character lowercase hex SHA-256 digest",
+                            "Provide a valid lowercase hex SHA-256 digest or omit expected_sha256.",
+                        )
+                if "expected_sha256_env" in ob_obj and ob_obj["expected_sha256_env"] is not None:
+                    _req_str(ob_obj["expected_sha256_env"], f"$.arms[{i}].executor.observed_binaries[{j}].expected_sha256_env")
+                if "capture_json_stdout" in ob_obj and ob_obj["capture_json_stdout"] is not None:
+                    _req_bool(ob_obj["capture_json_stdout"], f"$.arms[{i}].executor.observed_binaries[{j}].capture_json_stdout")
+                if "capture_jsonrpc_stdin" in ob_obj and ob_obj["capture_jsonrpc_stdin"] is not None:
+                    _req_bool(ob_obj["capture_jsonrpc_stdin"], f"$.arms[{i}].executor.observed_binaries[{j}].capture_jsonrpc_stdin")
         ekind = _req_str(ex["kind"], f"$.arms[{i}].executor.kind")
         if ekind not in ALLOWED_EXECUTOR_KINDS:
             raise BenchError("invalid_value", f"$.arms[{i}].executor.kind", f"unsupported executor kind {ekind!r}", f"Use one of: {', '.join(sorted(ALLOWED_EXECUTOR_KINDS))}.")
@@ -922,6 +980,22 @@ def get_schemas() -> dict[str, dict[str, Any]]:
                                     "cost_cap_enforcement": {
                                         "type": "string",
                                         "enum": sorted(ALLOWED_COST_CAP_ENFORCEMENT),
+                                    },
+                                    "observed_binaries": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "object",
+                                            "additionalProperties": False,
+                                            "required": ["name", "env_var"],
+                                            "properties": {
+                                                "name": {"type": "string", "pattern": NAME_RE.pattern},
+                                                "env_var": {"type": "string", "minLength": 1},
+                                                "expected_sha256": {"type": ["string", "null"], "pattern": SHA256_RE.pattern},
+                                                "expected_sha256_env": {"type": ["string", "null"]},
+                                                "capture_json_stdout": {"type": "boolean"},
+                                                "capture_jsonrpc_stdin": {"type": "boolean"},
+                                            },
+                                        },
                                     },
                                 },
                             },

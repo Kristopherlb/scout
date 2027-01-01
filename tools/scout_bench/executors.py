@@ -16,12 +16,15 @@ Both implement the exact same attempt execution contract:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import platform
 import shutil
 import signal
+import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -823,6 +826,384 @@ def _evaluate_model_identity(
     }
 
 
+RUNNER_TRACE_SCHEMA_VERSION = "scout.runner-trace/v1"
+_MAX_CAPTURE_STDOUT_BYTES = 262144
+
+
+def _file_sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _canonical_json_str(obj: Any) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def compute_trace_digest(trace: Mapping[str, Any]) -> str:
+    """Compute canonical SHA-256 digest of a runner trace excluding `trace_digest`."""
+    payload = {k: v for k, v in trace.items() if k != "trace_digest"}
+    return hashlib.sha256(_canonical_json_str(payload).encode("utf-8")).hexdigest()
+
+
+def workspace_manifest_sha256(workspace_dir: str) -> str:
+    """Compute deterministic SHA-256 over sorted `[relpath, sha256]` excluding output files."""
+    if not os.path.isdir(workspace_dir):
+        return ""
+    entries: list[list[str]] = []
+    for root, dirs, files in os.walk(workspace_dir):
+        dirs[:] = sorted(d for d in dirs if d not in ("__pycache__", ".scout-bench-state"))
+        for fname in sorted(files):
+            fpath = os.path.join(root, fname)
+            if not os.path.isfile(fpath) or os.path.islink(fpath):
+                continue
+            rel = os.path.relpath(fpath, workspace_dir).replace(os.sep, "/")
+            if rel in ("result.json", "refusal.json"):
+                continue
+            try:
+                entries.append([rel, _file_sha256(fpath)])
+            except OSError:
+                continue
+    entries.sort(key=lambda item: item[0])
+    return hashlib.sha256(_canonical_json_str(entries).encode("utf-8")).hexdigest()
+
+
+def _resolve_observed_binary_path(spec: Mapping[str, Any]) -> str | None:
+    env_var = str(spec.get("env_var") or "").strip()
+    if env_var:
+        env_val = os.environ.get(env_var, "").strip()
+        if env_val and os.path.isfile(env_val) and os.access(env_val, os.X_OK):
+            return os.path.realpath(env_val)
+    name = str(spec.get("name") or "").strip()
+    if name:
+        found = shutil.which(name)
+        if found and os.path.isfile(found) and os.access(found, os.X_OK):
+            return os.path.realpath(found)
+    return None
+
+
+def _write_observed_binary_shim(
+    *,
+    shim_dir: str,
+    binary_name: str,
+    real_bin: str,
+    trace_log: str,
+    seq_file: str,
+    binary_sha256: str,
+    capture_json_stdout: bool,
+    capture_jsonrpc_stdin: bool,
+) -> tuple[str, str]:
+    """Write a `0500` runner-owned tracing shim for one declared binary."""
+    shim_path = os.path.join(shim_dir, binary_name)
+    shebang = sys.executable or "/usr/bin/python3"
+    wrapper_code = f"""#!{shebang}
+import fcntl, hashlib, json, os, subprocess, sys, threading, time
+
+TRACE_PATH = {trace_log!r}
+SEQ_PATH = {seq_file!r}
+REAL_BIN = {real_bin!r}
+BINARY_NAME = {binary_name!r}
+BINARY_SHA256 = {binary_sha256!r}
+CAPTURE_JSON_STDOUT = {bool(capture_json_stdout)!r}
+CAPTURE_JSONRPC_STDIN = {bool(capture_jsonrpc_stdin)!r}
+MAX_CAP_BYTES = {_MAX_CAPTURE_STDOUT_BYTES!r}
+
+argv = sys.argv[1:]
+subcmd = ""
+skip_next = False
+_PRE_VALUE_FLAGS = {{"--compliance", "--dsn", "--format", "--db", "--config"}}
+for a in argv:
+    if skip_next:
+        skip_next = False
+        continue
+    if a in _PRE_VALUE_FLAGS:
+        skip_next = True
+        continue
+    if a.startswith("-"):
+        if a in ("--version", "-v", "--help", "-h"):
+            subcmd = a
+            break
+        continue
+    subcmd = a
+    break
+
+flags = {{}}
+i = 0
+while i < len(argv):
+    tok = argv[i]
+    if tok.startswith("--") and len(tok) > 2:
+        if "=" in tok:
+            fk, fv = tok.split("=", 1)
+            flags[fk] = fv
+            i += 1
+            continue
+        if i + 1 < len(argv) and not argv[i + 1].startswith("-"):
+            flags[tok] = argv[i + 1]
+            i += 2
+            continue
+        flags[tok] = True
+    i += 1
+
+cwd_val = ""
+try:
+    cwd_val = os.getcwd()
+except OSError:
+    cwd_val = ""
+
+is_jsonrpc = CAPTURE_JSONRPC_STDIN and ("--stdio" in argv)
+rpc_reqs = []
+rpc_resps = {{}}
+req_lock = threading.Lock()
+out_hasher = hashlib.sha256()
+err_hasher = hashlib.sha256()
+stdout_bytes = 0
+stdout_buf = bytearray()
+stdout_overflow = False
+rpc_out_buf = b""
+
+def pump_stdin(src_fd, dst_pipe):
+    buf = b""
+    try:
+        while True:
+            chunk = os.read(src_fd, 65536)
+            if not chunk:
+                break
+            dst_pipe.write(chunk)
+            dst_pipe.flush()
+            if is_jsonrpc:
+                buf += chunk
+                while b"\\n" in buf:
+                    line, buf = buf.split(b"\\n", 1)
+                    s = line.strip()
+                    if s.startswith(b"{{"):
+                        try:
+                            msg = json.loads(s.decode("utf-8", errors="ignore"))
+                            if isinstance(msg, dict) and msg.get("method") == "tools/call":
+                                params = msg.get("params") if isinstance(msg.get("params"), dict) else {{}}
+                                tname = params.get("name")
+                                if isinstance(tname, str) and tname:
+                                    with req_lock:
+                                        rpc_reqs.append({{
+                                            "id": msg.get("id"),
+                                            "name": tname,
+                                            "arguments": params.get("arguments"),
+                                        }})
+                        except Exception:
+                            pass
+    except Exception:
+        pass
+    finally:
+        try:
+            dst_pipe.close()
+        except Exception:
+            pass
+
+def _record_rpc_line(raw_line):
+    s = raw_line.strip()
+    if not s.startswith(b"{{"):
+        return
+    try:
+        msg = json.loads(s.decode("utf-8", errors="ignore"))
+    except Exception:
+        return
+    if not isinstance(msg, dict) or "id" not in msg:
+        return
+    if "result" in msg or "error" in msg:
+        res_obj = msg.get("result")
+        err_obj = msg.get("error")
+        is_error = bool(err_obj is not None)
+        payload_bytes = b""
+        parsed_payload = None
+        if isinstance(res_obj, dict):
+            if res_obj.get("isError") is True:
+                is_error = True
+            content = res_obj.get("content")
+            if isinstance(content, list) and content and isinstance(content[0], dict) and isinstance(content[0].get("text"), str):
+                txt = content[0]["text"]
+                payload_bytes = txt.encode("utf-8")
+                if len(payload_bytes) <= MAX_CAP_BYTES:
+                    try:
+                        p = json.loads(txt)
+                        if isinstance(p, (dict, list)):
+                            parsed_payload = p
+                    except Exception:
+                        parsed_payload = None
+            else:
+                payload_bytes = json.dumps(res_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                if len(payload_bytes) <= MAX_CAP_BYTES:
+                    parsed_payload = res_obj
+        elif err_obj is not None:
+            payload_bytes = json.dumps(err_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            if len(payload_bytes) <= MAX_CAP_BYTES:
+                parsed_payload = err_obj
+        with req_lock:
+            rpc_resps[str(msg.get("id"))] = {{
+                "is_error": is_error,
+                "payload_sha256": hashlib.sha256(payload_bytes).hexdigest(),
+                "parsed_payload": parsed_payload,
+            }}
+
+def pump_out(src_pipe, dst_fd, hasher, is_stdout):
+    global stdout_bytes, stdout_overflow, rpc_out_buf
+    try:
+        while True:
+            chunk = src_pipe.read1(65536) if hasattr(src_pipe, "read1") else src_pipe.read(65536)
+            if not chunk:
+                break
+            hasher.update(chunk)
+            if is_stdout:
+                stdout_bytes += len(chunk)
+                if CAPTURE_JSON_STDOUT and not is_jsonrpc and not stdout_overflow:
+                    if len(stdout_buf) + len(chunk) <= MAX_CAP_BYTES:
+                        stdout_buf.extend(chunk)
+                    else:
+                        stdout_overflow = True
+                        stdout_buf.clear()
+                if is_jsonrpc:
+                    rpc_out_buf += chunk
+                    while b"\\n" in rpc_out_buf:
+                        ln, rpc_out_buf = rpc_out_buf.split(b"\\n", 1)
+                        _record_rpc_line(ln)
+            view = memoryview(chunk)
+            while view:
+                written = os.write(dst_fd, view)
+                view = view[written:]
+    except Exception:
+        pass
+    finally:
+        if is_stdout and is_jsonrpc and rpc_out_buf:
+            _record_rpc_line(rpc_out_buf)
+        try:
+            src_pipe.close()
+        except Exception:
+            pass
+
+def next_seq():
+    os.makedirs(os.path.dirname(SEQ_PATH) or ".", exist_ok=True)
+    with open(SEQ_PATH, "a+", encoding="utf-8") as sf:
+        fcntl.flock(sf.fileno(), fcntl.LOCK_EX)
+        sf.seek(0)
+        raw = sf.read().strip()
+        val = int(raw) + 1 if raw.isdigit() else 1
+        sf.seek(0)
+        sf.truncate()
+        sf.write(str(val))
+        sf.flush()
+        fcntl.flock(sf.fileno(), fcntl.LOCK_UN)
+        return val
+
+t0 = time.perf_counter()
+proc = subprocess.Popen(
+    [REAL_BIN] + argv,
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+)
+t_in = threading.Thread(target=pump_stdin, args=(sys.stdin.fileno(), proc.stdin), daemon=True)
+t_out = threading.Thread(target=pump_out, args=(proc.stdout, sys.stdout.fileno(), out_hasher, True), daemon=True)
+t_err = threading.Thread(target=pump_out, args=(proc.stderr, sys.stderr.fileno(), err_hasher, False), daemon=True)
+t_in.start()
+t_out.start()
+t_err.start()
+rc = proc.wait()
+t_out.join(timeout=5)
+t_err.join(timeout=5)
+ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+stdout_json = None
+if CAPTURE_JSON_STDOUT and not is_jsonrpc and not stdout_overflow and stdout_buf:
+    try:
+        parsed = json.loads(stdout_buf.decode("utf-8"))
+        if isinstance(parsed, (dict, list)):
+            stdout_json = parsed
+    except Exception:
+        stdout_json = None
+
+mcp_calls = []
+if is_jsonrpc:
+    with req_lock:
+        for rq in rpc_reqs:
+            resp = rpc_resps.get(str(rq["id"]))
+            mcp_calls.append({{
+                "id": rq["id"],
+                "name": rq["name"],
+                "arguments": rq["arguments"],
+                "is_error": bool(resp["is_error"]) if resp is not None else None,
+                "payload_sha256": resp["payload_sha256"] if resp is not None else "",
+                "parsed_payload": resp["parsed_payload"] if resp is not None else None,
+            }})
+
+seq = next_seq()
+rec = {{
+    "seq": seq,
+    "binary_name": BINARY_NAME,
+    "pid": os.getpid(),
+    "ppid": os.getppid(),
+    "cwd": cwd_val,
+    "argv": argv,
+    "subcmd": subcmd,
+    "flags": flags,
+    "returncode": rc,
+    "stdout_sha256": out_hasher.hexdigest(),
+    "stderr_sha256": err_hasher.hexdigest(),
+    "stdout_bytes": stdout_bytes,
+    "stdout_json": stdout_json,
+    "mcp_calls": mcp_calls,
+    "binary_sha256": BINARY_SHA256,
+    "ms": ms,
+}}
+with open(TRACE_PATH, "a+", encoding="utf-8") as fh:
+    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+    fh.write(json.dumps(rec, sort_keys=True, separators=(",", ":")) + "\\n")
+    fh.flush()
+    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+raise SystemExit(rc)
+"""
+    with open(shim_path, "w", encoding="utf-8") as fh:
+        fh.write(wrapper_code)
+    os.chmod(shim_path, 0o500)
+    return shim_path, _file_sha256(shim_path)
+
+
+def build_runner_trace(
+    *,
+    run_id: str,
+    attempt_id: str,
+    case_id: str,
+    seed: int,
+    scheduled_arm: str,
+    expected_binary_sha256: str,
+    actual_binary_sha256: str,
+    shim_sha256: str,
+    ws_manifest_sha256: str,
+    invocations: Sequence[dict[str, Any]],
+    executor_returncode: int,
+    elapsed_ms: float,
+    binaries: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    trace: dict[str, Any] = {
+        "schema_version": RUNNER_TRACE_SCHEMA_VERSION,
+        "run_id": run_id,
+        "attempt_id": attempt_id,
+        "case_id": case_id,
+        "seed": int(seed),
+        "scheduled_arm": scheduled_arm,
+        "expected_binary_sha256": expected_binary_sha256,
+        "actual_binary_sha256": actual_binary_sha256,
+        "shim_sha256": shim_sha256,
+        "workspace_manifest_sha256": ws_manifest_sha256,
+        "invocations": list(invocations),
+        "executor_returncode": int(executor_returncode),
+        "elapsed_ms": float(elapsed_ms),
+    }
+    if binaries:
+        trace["binaries"] = dict(binaries)
+    trace["trace_digest"] = compute_trace_digest(trace)
+    return trace
+
+
 def run_attempt_executor(
     *,
     arm_config: dict[str, Any],
@@ -851,6 +1232,8 @@ def run_attempt_executor(
     planted_markers: Sequence[str] = (),
     enforced_dispatch_cost_cap_usd: float | None = None,
     remaining_cost_headroom_usd: float | None = None,
+    seed: int = 0,
+    expected_workspace_digest: str | None = None,
 ) -> dict[str, Any]:
     """Execute one attempt dispatch using `deterministic` or `cli_harness` executor."""
     ex = arm_config["executor"]
@@ -979,6 +1362,17 @@ def run_attempt_executor(
     seeded_codex_auth: str | None = None
     codex_dir: str | None = None
     seatbelt_profile_file: str | None = None
+    obs_trace_dir: str | None = None
+    obs_trace_log: str | None = None
+    obs_shim_dir: str | None = None
+    obs_binaries_meta: dict[str, dict[str, Any]] = {}
+    runner_trace: dict[str, Any] | None = None
+    observed_binaries_cfg = ex.get("observed_binaries") or []
+    pre_ws_manifest = (
+        str(expected_workspace_digest)
+        if expected_workspace_digest is not None
+        else workspace_manifest_sha256(workspace_dir)
+    )
     stdout_tmp = os.path.join(attempt_tmp, f"{attempt_id}.exec.stdout.tmp")
     stderr_tmp = os.path.join(attempt_tmp, f"{attempt_id}.exec.stderr.tmp")
     cleanup_errors: list[dict[str, str]] = []
@@ -1027,6 +1421,53 @@ def run_attempt_executor(
                     "Keep private grading paths disjoint from participant workspaces.",
                 )
 
+        # Stage runner-owned observed_binaries tracing wrappers OUTSIDE workspace/home/tmp/cache
+        if isinstance(observed_binaries_cfg, Sequence) and not isinstance(observed_binaries_cfg, (str, bytes)) and observed_binaries_cfg:
+            obs_trace_dir = tempfile.mkdtemp(prefix="scout-obs-")
+            os.chmod(obs_trace_dir, 0o700)
+            obs_shim_dir = os.path.join(obs_trace_dir, "shim")
+            os.makedirs(obs_shim_dir, mode=0o700, exist_ok=True)
+            obs_trace_log = os.path.join(obs_trace_dir, "trace.jsonl")
+            obs_seq_file = os.path.join(obs_trace_dir, "trace.seq")
+            for bspec in observed_binaries_cfg:
+                bname = str(bspec["name"])
+                benv = str(bspec["env_var"])
+                real_bin = _resolve_observed_binary_path(bspec)
+                actual_sha = _file_sha256(real_bin) if real_bin else ""
+                exp_sha = str(bspec.get("expected_sha256") or "").strip()
+                if not exp_sha and bspec.get("expected_sha256_env"):
+                    exp_sha = os.environ.get(str(bspec["expected_sha256_env"]), "").strip()
+                if not exp_sha:
+                    exp_sha = actual_sha
+                if real_bin:
+                    shim_path, shim_sha = _write_observed_binary_shim(
+                        shim_dir=obs_shim_dir,
+                        binary_name=bname,
+                        real_bin=real_bin,
+                        trace_log=obs_trace_log,
+                        seq_file=obs_seq_file,
+                        binary_sha256=actual_sha,
+                        capture_json_stdout=bool(bspec.get("capture_json_stdout", False)),
+                        capture_jsonrpc_stdin=bool(bspec.get("capture_jsonrpc_stdin", False)),
+                    )
+                    extra_env[benv] = shim_path
+                    obs_binaries_meta[bname] = {
+                        "name": bname,
+                        "env_var": benv,
+                        "expected_sha256": exp_sha,
+                        "actual_sha256": actual_sha,
+                        "shim_sha256": shim_sha,
+                    }
+                else:
+                    extra_env[benv] = os.path.join(obs_trace_dir, f"missing-{bname}")
+                    obs_binaries_meta[bname] = {
+                        "name": bname,
+                        "env_var": benv,
+                        "expected_sha256": exp_sha,
+                        "actual_sha256": "",
+                        "shim_sha256": "",
+                    }
+
         env = scrub_participant_env(
             os.environ,
             attempt_home=attempt_home,
@@ -1036,19 +1477,25 @@ def run_attempt_executor(
             extra_env=extra_env,
             private_paths=private_paths,
         )
+        if obs_shim_dir:
+            base_path = env.get("PATH", "/usr/bin:/bin")
+            env["PATH"] = f"{obs_shim_dir}:{base_path}"
 
         exec_cmd = cmd
         if sandbox_pref in ("seatbelt", "auto") and platform.system() == "Darwin" and shutil.which("sandbox-exec"):
+            extra_reads = [
+                suite_dir,
+                os.path.dirname(os.path.realpath(cmd[0])) if os.path.isabs(cmd[0]) else "",
+            ]
+            if obs_trace_dir:
+                extra_reads.append(obs_trace_dir)
             profile_text = _build_seatbelt_profile(
                 workspace_dir=workspace_dir,
                 tmp_dir=attempt_tmp,
                 cache_dir=attempt_cache,
                 home_dir=attempt_home,
                 allow_network=allow_network,
-                extra_read_dirs=[
-                    suite_dir,
-                    os.path.dirname(os.path.realpath(cmd[0])) if os.path.isabs(cmd[0]) else "",
-                ],
+                extra_read_dirs=extra_reads,
             )
             fd, seatbelt_profile_file = tempfile.mkstemp(prefix="scout-sb-", suffix=".sb", dir=attempt_tmp)
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
@@ -1114,6 +1561,38 @@ def run_attempt_executor(
 
         if codex_dir and os.path.isdir(codex_dir):
             discovered_cache_inventory = inspect_codex_home_safely(codex_dir)
+
+        if obs_trace_dir:
+            traced_invs: list[dict[str, Any]] = []
+            if obs_trace_log and os.path.isfile(obs_trace_log):
+                try:
+                    with open(obs_trace_log, encoding="utf-8") as tfh:
+                        for ln in tfh:
+                            s = ln.strip()
+                            if s:
+                                obj = json.loads(s)
+                                if isinstance(obj, dict):
+                                    traced_invs.append(obj)
+                except (OSError, json.JSONDecodeError):
+                    pass
+            traced_invs.sort(key=lambda r: int(r.get("seq", 0)))
+            primary_name = str(observed_binaries_cfg[0]["name"])
+            primary_meta = obs_binaries_meta.get(primary_name) or {}
+            runner_trace = build_runner_trace(
+                run_id=run_id,
+                attempt_id=attempt_id,
+                case_id=case_id,
+                seed=seed,
+                scheduled_arm=arm_config["name"],
+                expected_binary_sha256=str(primary_meta.get("expected_sha256") or ""),
+                actual_binary_sha256=str(primary_meta.get("actual_sha256") or ""),
+                shim_sha256=str(primary_meta.get("shim_sha256") or ""),
+                ws_manifest_sha256=pre_ws_manifest,
+                invocations=traced_invs,
+                executor_returncode=int(returncode or 0),
+                elapsed_ms=round((time.monotonic() - real_t0) * 1000.0, 3),
+                binaries=obs_binaries_meta,
+            )
     except BaseException as exc:
         prior_exc = exc
         raise
@@ -1124,6 +1603,23 @@ def run_attempt_executor(
             ("stdout_tmp", stdout_tmp),
             ("stderr_tmp", stderr_tmp),
         ])
+        if obs_trace_dir and os.path.isdir(obs_trace_dir):
+            try:
+                for root_d, dirs_d, files_d in os.walk(obs_trace_dir):
+                    for fn_d in files_d:
+                        try:
+                            os.chmod(os.path.join(root_d, fn_d), 0o600)
+                        except OSError:
+                            pass
+                    for dn_d in dirs_d:
+                        try:
+                            os.chmod(os.path.join(root_d, dn_d), 0o700)
+                        except OSError:
+                            pass
+                os.chmod(obs_trace_dir, 0o700)
+                shutil.rmtree(obs_trace_dir)
+            except OSError as exc:
+                cleanup_errors.append({"kind": "observed_trace_dir", "path": obs_trace_dir, "error": str(exc)})
         cred_errs = [e for e in cleanup_errors if e["kind"] == "credential"]
         if cred_errs:
             if prior_exc is not None:
@@ -1292,4 +1788,6 @@ def run_attempt_executor(
         "redaction_counts": redaction_counts,
         "stdout_bytes": len(san_stdout.encode("utf-8")),
         "stderr_bytes": len(san_stderr.encode("utf-8")),
+        "runner_trace": runner_trace,
+        "workspace_manifest_sha256": pre_ws_manifest,
     }

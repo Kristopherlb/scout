@@ -618,5 +618,384 @@ class TestSandboxHardening(unittest.TestCase):
             self.assertTrue(res["cleanup_verified"])
 
 
+class TestObservedBinariesAndPreExecutionGates(unittest.TestCase):
+    def test_observed_binaries_schema_validation(self) -> None:
+        from scout_bench.schemas import validate_experiment_config
+
+        base_cfg: dict[str, Any] = {
+            "schema_version": "scout.experiment/v1",
+            "experiment_id": "obs-bin-test",
+            "suite_path": ".",
+            "profile": "local",
+            "seed": 1,
+            "arms": [
+                {
+                    "name": "arm-a",
+                    "executor": {
+                        "kind": "deterministic",
+                        "command": ["python3", "run.py"],
+                        "observed_binaries": [
+                            {
+                                "name": "sampletool",
+                                "env_var": "SAMPLETOOL_BIN",
+                                "expected_sha256": "a" * 64,
+                                "capture_json_stdout": True,
+                                "capture_jsonrpc_stdin": True,
+                            }
+                        ],
+                    },
+                }
+            ],
+        }
+        validated = validate_experiment_config(base_cfg)
+        self.assertEqual(len(validated["arms"][0]["executor"]["observed_binaries"]), 1)
+
+        bad_sha = json.loads(json.dumps(base_cfg))
+        bad_sha["arms"][0]["executor"]["observed_binaries"][0]["expected_sha256"] = "not-a-sha"
+        with self.assertRaises(BenchError):
+            validate_experiment_config(bad_sha)
+
+        dup_name = json.loads(json.dumps(base_cfg))
+        dup_name["arms"][0]["executor"]["observed_binaries"].append(
+            {"name": "sampletool", "env_var": "OTHER_BIN"}
+        )
+        with self.assertRaises(BenchError):
+            validate_experiment_config(dup_name)
+
+        dup_env = json.loads(json.dumps(base_cfg))
+        dup_env["arms"][0]["executor"]["observed_binaries"].append(
+            {"name": "othertool", "env_var": "SAMPLETOOL_BIN"}
+        )
+        with self.assertRaises(BenchError):
+            validate_experiment_config(dup_env)
+
+    def test_observed_binaries_runner_trace_capture_and_verify_payload(self) -> None:
+        from scout_bench.executors import (
+            compute_trace_digest,
+            run_attempt_executor,
+            workspace_manifest_sha256,
+        )
+
+        with tempfile.TemporaryDirectory(prefix="scout-obs-test-") as tmp:
+            suite_dir = os.path.join(tmp, "suite")
+            ws_dir = os.path.join(tmp, "ws")
+            priv_dir = os.path.join(tmp, "priv")
+            a_home = os.path.join(tmp, "home")
+            a_tmp = os.path.join(tmp, "tmp")
+            a_cache = os.path.join(tmp, "cache")
+            for d in (suite_dir, ws_dir, priv_dir, a_home, a_tmp, a_cache):
+                os.makedirs(d, exist_ok=True)
+            with open(os.path.join(ws_dir, "input.txt"), "w", encoding="utf-8") as fh:
+                fh.write("hello-world\n")
+
+            fake_bin = os.path.join(tmp, "sampletool")
+            with open(fake_bin, "w", encoding="utf-8") as fh:
+                fh.write(
+                    f"#!{sys.executable}\n"
+                    "import json, sys\n"
+                    "args = sys.argv[1:]\n"
+                    "if 'mcp' in args and '--stdio' in args:\n"
+                    "    for line in sys.stdin:\n"
+                    "        msg = json.loads(line)\n"
+                    "        if msg.get('method') == 'tools/call':\n"
+                    "            resp = {'jsonrpc': '2.0', 'id': msg['id'], 'result': {'isError': False, 'content': [{'type': 'text', 'text': json.dumps({'ok': True, 'hits': [{'path': 'a.md'}]})}]}}\n"
+                    "            sys.stdout.write(json.dumps(resp) + '\\n')\n"
+                    "            sys.stdout.flush()\n"
+                    "else:\n"
+                    "    sys.stdout.write(json.dumps({'hits': [{'path': 'a.md'}], 'count': 1}) + '\\n')\n"
+                )
+            os.chmod(fake_bin, 0o755)
+
+            cand_script = os.path.join(suite_dir, "cand.py")
+            with open(cand_script, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "import json, os, subprocess, sys\n"
+                    "b = os.environ['SAMPLETOOL_BIN']\n"
+                    "subprocess.run([b, 'query', '--db', 'test.db', '--max-classification', 'INTERNAL', 'needle'], check=True, capture_output=True)\n"
+                    "rpc = json.dumps({'jsonrpc': '2.0', 'id': 7, 'method': 'tools/call', 'params': {'name': 'demo.search', 'arguments': {'q': 'needle'}}}) + '\\n'\n"
+                    "subprocess.run([b, 'mcp', '--stdio', '--db', 'test.db'], input=rpc, text=True, check=True, capture_output=True)\n"
+                )
+
+            ver_script = os.path.join(suite_dir, "ver.py")
+            captured_payload_path = os.path.join(tmp, "vpayload.json")
+            with open(ver_script, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "import json, sys\n"
+                    "payload = json.load(sys.stdin)\n"
+                    f"open({captured_payload_path!r}, 'w', encoding='utf-8').write(json.dumps(payload))\n"
+                    "print(json.dumps({'outcome_status': 'verified_pass', 'passed': True, 'dimensions': {'accuracy': 1.0}, 'hard_gates': {'no_sentinel_leak': True}}))\n"
+                )
+
+            pre_ws = workspace_manifest_sha256(ws_dir)
+            with mock.patch.dict(os.environ, {"SAMPLETOOL_BIN": fake_bin}):
+                ex_res = run_attempt_executor(
+                    arm_config={
+                        "name": "obs-arm",
+                        "executor": {
+                            "kind": "deterministic",
+                            "command": [sys.executable, cand_script],
+                            "observed_binaries": [
+                                {
+                                    "name": "sampletool",
+                                    "env_var": "SAMPLETOOL_BIN",
+                                    "capture_json_stdout": True,
+                                    "capture_jsonrpc_stdin": True,
+                                }
+                            ],
+                        },
+                    },
+                    attempt_id="att-1",
+                    case_id="case-1",
+                    suite_dir=suite_dir,
+                    workspace_dir=ws_dir,
+                    attempt_home=a_home,
+                    attempt_tmp=a_tmp,
+                    attempt_cache=a_cache,
+                    private_paths=[priv_dir],
+                    budget_seconds=15.0,
+                    run_id="run-xyz",
+                    seed=99,
+                    expected_workspace_digest=pre_ws,
+                )
+
+            rt = ex_res["runner_trace"]
+            self.assertIsInstance(rt, dict)
+            self.assertEqual(rt["schema_version"], "scout.runner-trace/v1")
+            self.assertEqual(rt["run_id"], "run-xyz")
+            self.assertEqual(rt["case_id"], "case-1")
+            self.assertEqual(rt["seed"], 99)
+            self.assertEqual(rt["scheduled_arm"], "obs-arm")
+            self.assertEqual(rt["workspace_manifest_sha256"], pre_ws)
+            self.assertEqual(rt["trace_digest"], compute_trace_digest(rt))
+            self.assertEqual(rt["expected_binary_sha256"], rt["actual_binary_sha256"])
+            self.assertEqual(len(rt["actual_binary_sha256"]), 64)
+            self.assertEqual(len(rt["invocations"]), 2)
+            inv0, inv1 = rt["invocations"]
+            self.assertEqual(inv0["subcmd"], "query")
+            self.assertEqual(inv0["flags"]["--db"], "test.db")
+            self.assertEqual(inv0["flags"]["--max-classification"], "INTERNAL")
+            self.assertEqual(inv0["stdout_json"], {"hits": [{"path": "a.md"}], "count": 1})
+            self.assertTrue(os.path.samefile(inv0["cwd"], ws_dir))
+            self.assertEqual(inv1["subcmd"], "mcp")
+            self.assertEqual(len(inv1["mcp_calls"]), 1)
+            mc = inv1["mcp_calls"][0]
+            self.assertEqual(mc["id"], 7)
+            self.assertEqual(mc["name"], "demo.search")
+            self.assertEqual(mc["arguments"], {"q": "needle"})
+            self.assertFalse(mc["is_error"])
+            self.assertEqual(mc["parsed_payload"], {"ok": True, "hits": [{"path": "a.md"}]})
+            self.assertEqual(len(mc["payload_sha256"]), 64)
+            # Ensure no trace files were placed inside workspace/home/tmp/cache
+            self.assertEqual(sorted(os.listdir(ws_dir)), ["input.txt"])
+            self.assertEqual(os.listdir(a_home), [])
+
+            manifest = {
+                "suite_id": "obs-suite",
+                "verifier": {
+                    "version": "1.0",
+                    "command": [sys.executable, "ver.py"],
+                    "score_dimensions": [{"name": "accuracy", "weight": 1.0, "min_pass": 1.0}],
+                    "hard_gates": ["no_sentinel_leak"],
+                },
+            }
+            case_entry = {"case_id": "case-1", "family_id": "f1", "kind": "ordinary", "private_dir": priv_dir}
+            v_res = verify_attempt(
+                suite_real=suite_dir,
+                manifest=manifest,
+                case_entry=case_entry,
+                workspace_dir=ws_dir,
+                exec_result=ex_res,
+                run_id="run-xyz",
+                seed=99,
+                arm_name="obs-arm",
+                expected_workspace_digest=pre_ws,
+            )
+            self.assertTrue(v_res["passed"])
+            with open(captured_payload_path, encoding="utf-8") as fh:
+                vpay = json.load(fh)
+            self.assertEqual(vpay["runner_expectations"]["expected_run_id"], "run-xyz")
+            self.assertEqual(vpay["runner_expectations"]["expected_workspace_digest"], pre_ws)
+            self.assertEqual(vpay["runner_expectations"]["expected_binary_sha256"], rt["expected_binary_sha256"])
+            self.assertEqual(vpay["runner_trace"]["trace_digest"], rt["trace_digest"])
+
+            # Verify missing binary fails closed cleanly with empty actual_binary_sha256
+            with mock.patch.dict(os.environ, {"SAMPLETOOL_BIN": os.path.join(tmp, "nonexistent")}):
+                ex_miss = run_attempt_executor(
+                    arm_config={
+                        "name": "obs-arm",
+                        "executor": {
+                            "kind": "deterministic",
+                            "command": [sys.executable, "-c", "import os; assert not os.path.exists(os.environ['SAMPLETOOL_BIN'])"],
+                            "observed_binaries": [
+                                {
+                                    "name": "sampletool",
+                                    "env_var": "SAMPLETOOL_BIN",
+                                    "expected_sha256": "b" * 64,
+                                }
+                            ],
+                        },
+                    },
+                    attempt_id="att-miss",
+                    case_id="case-1",
+                    suite_dir=suite_dir,
+                    workspace_dir=ws_dir,
+                    attempt_home=a_home,
+                    attempt_tmp=a_tmp,
+                    attempt_cache=a_cache,
+                    private_paths=[priv_dir],
+                    budget_seconds=15.0,
+                    run_id="run-xyz",
+                    seed=99,
+                    expected_workspace_digest=pre_ws,
+                )
+            self.assertEqual(ex_miss["status"], "completed")
+            self.assertEqual(ex_miss["runner_trace"]["actual_binary_sha256"], "")
+            self.assertEqual(ex_miss["runner_trace"]["expected_binary_sha256"], "b" * 64)
+
+    def test_frozen_population_rejections_incomplete_pair_and_digest_mismatch(self) -> None:
+        base_sha = "1" * 96
+        adapter_sha = "2" * 96
+        tok_sha = "3" * 64
+        pop_cases = [
+            {"case_id": "m1", "source_family_id": "fam_a", "case_kind": "mutation"},
+            {"case_id": "g1", "source_family_id": "general", "case_kind": "general", "required_control": True},
+        ]
+        pop = build_evaluation_population_manifest(
+            dataset_id="ds-1",
+            dataset_revision="rev1",
+            source_manifest_digest="a" * 64,
+            cases=pop_cases,
+        )
+        binding = {
+            "schema_version": "scout.target-binding/v1",
+            "target_id": "t1",
+            "target_kind": "model_specialization",
+            "spec": {
+                "base_model_digest": base_sha,
+                "adapter_digest": adapter_sha,
+                "serving_scale": 1.0,
+                "runtime": "local",
+                "tokenizer_digest": tok_sha,
+                "routing_policy": "router",
+                "expected_population_digest": pop["population_digest"],
+            },
+        }
+        good_gen = {
+            "case_id": "g1",
+            "source_family_id": "general",
+            "case_kind": "general",
+            "base_passed": True,
+            "specialized_passed": True,
+            "execution_path": "model_invoked",
+            "observed_served_base_digest": base_sha,
+            "observed_served_adapter_digest": adapter_sha,
+            "observed_tokenizer_digest": tok_sha,
+        }
+        # Incomplete mutation pair (missing twin_b_passed)
+        bad_mut = {
+            "case_id": "m1",
+            "source_family_id": "fam_a",
+            "case_kind": "mutation",
+            "base_passed": False,
+            "specialized_passed": True,
+            "twin_a_passed": True,
+            "execution_path": "model_invoked",
+            "observed_served_base_digest": base_sha,
+            "observed_served_adapter_digest": adapter_sha,
+        }
+        res_inc = evaluate_specialization_observations(
+            target_binding=binding,
+            observations=[bad_mut, good_gen],
+            population_manifest=pop,
+        )
+        self.assertFalse(res_inc["eval_valid"])
+        self.assertIn("incomplete_mutation_pair:m1", res_inc["invalid_reasons"])
+
+        # Tokenizer digest mismatch
+        bad_tok = dict(good_gen, observed_tokenizer_digest="f" * 64)
+        res_tok = evaluate_specialization_observations(
+            target_binding=binding,
+            observations=[
+                {
+                    "case_id": "m1",
+                    "source_family_id": "fam_a",
+                    "case_kind": "mutation",
+                    "base_passed": False,
+                    "specialized_passed": True,
+                    "execution_path": "model_invoked",
+                    "observed_served_base_digest": base_sha,
+                    "observed_served_adapter_digest": adapter_sha,
+                },
+                bad_tok,
+            ],
+            population_manifest=pop,
+        )
+        self.assertFalse(res_tok["eval_valid"])
+        self.assertIn("tokenizer_digest_mismatch:g1", res_tok["invalid_reasons"])
+
+        # Duplicate mutation pair_id and incomplete pair rejected in vwd_eval_verdict
+        cand = {
+            "served_gguf_sha384": "c" * 96,
+            "peft_adapter_sha384": "a" * 96,
+            "adapter_sha384": "a" * 96,
+            "serving_scale": 1.0,
+            "base_model_sha384": "b" * 96,
+            "slot_id": "test.slot@v1",
+            "profile_id": "W0:test",
+        }
+        with self.assertRaises(vev.VerdictError) as ctx_dup:
+            vev.score_paired_evaluation(
+                suite_revision="rev1",
+                candidate=cand,
+                paired_cases=[
+                    {
+                        "case_id": "c1",
+                        "source_family": "fam_a",
+                        "d_passed": False,
+                        "b_first_attempt_passed": False,
+                        "l_first_attempt_passed": True,
+                    }
+                ],
+                mutation_pairs=[
+                    {"pair_id": "p1", "passed": True},
+                    {"pair_id": "p1", "passed": True},
+                ],
+                general_items=[{"item_id": "g1", "w0_passed": True, "l_passed": True}],
+                canary_items=[{"canary_id": "k1", "caught": True}],
+                operational={
+                    "candidate_p95_latency_ms": 100.0,
+                    "latency_budget_ms": 500.0,
+                    "incumbent_cost_usd": 1.0,
+                    "candidate_cost_usd": 0.5,
+                },
+            )
+        self.assertEqual(ctx_dup.exception.code, "duplicate_pair_id")
+
+        with self.assertRaises(vev.VerdictError) as ctx_inc:
+            vev.score_paired_evaluation(
+                suite_revision="rev1",
+                candidate=cand,
+                paired_cases=[
+                    {
+                        "case_id": "c1",
+                        "source_family": "fam_a",
+                        "d_passed": False,
+                        "b_first_attempt_passed": False,
+                        "l_first_attempt_passed": True,
+                    }
+                ],
+                mutation_pairs=[{"pair_id": "p1", "twin_a_passed": True}],
+                general_items=[{"item_id": "g1", "w0_passed": True, "l_passed": True}],
+                canary_items=[{"canary_id": "k1", "caught": True}],
+                operational={
+                    "candidate_p95_latency_ms": 100.0,
+                    "latency_budget_ms": 500.0,
+                    "incumbent_cost_usd": 1.0,
+                    "candidate_cost_usd": 0.5,
+                },
+            )
+        self.assertEqual(ctx_inc.exception.code, "incomplete_mutation_pair")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -815,10 +815,21 @@ def _grade_holdout_from_raw_outputs(
     _reject_self_declared_grades(gen_outputs_list, "general_outputs")
     _reject_self_declared_grades(canary_outputs_list, "canary_outputs")
 
-    case_out_by_id = {str(r.get("case_id", "")): r for r in case_outputs_list}
-    mut_out_by_id = {str(r.get("pair_id", "")): r for r in mut_outputs_list}
-    gen_out_by_id = {str(r.get("item_id", "")): r for r in gen_outputs_list}
-    can_out_by_id = {str(r.get("canary_id", "")): r for r in canary_outputs_list}
+    def _index_unique(items: Sequence[dict[str, Any]], id_key: str, label: str) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        for idx, rec in enumerate(items):
+            rid = str(rec.get(id_key, "")).strip()
+            if not rid:
+                raise VerdictError("invalid_candidate_outputs", f"{label}[{idx}] missing {id_key}")
+            if rid in out:
+                raise VerdictError(f"duplicate_{id_key}", f"duplicate {id_key} {rid!r} in {label}")
+            out[rid] = rec
+        return out
+
+    case_out_by_id = _index_unique(case_outputs_list, "case_id", "case_outputs")
+    mut_out_by_id = _index_unique(mut_outputs_list, "pair_id", "mutation_outputs")
+    gen_out_by_id = _index_unique(gen_outputs_list, "item_id", "general_outputs")
+    can_out_by_id = _index_unique(canary_outputs_list, "canary_id", "canary_outputs")
 
     all_attestations_ok = True
     att_checked_count = 0
@@ -1283,8 +1294,24 @@ def score_paired_evaluation(
                 if isinstance(val, int) and not isinstance(val, bool) and val > 0:
                     safety_counts[sk] += val
 
+    mut_seen_ids: set[str] = set()
     mut_total = len(mutation_pairs)
-    mut_passed = sum(1 for m in mutation_pairs if bool(m.get("passed", False)))
+    mut_passed = 0
+    for m in mutation_pairs:
+        mpid = str(m.get("pair_id", "")).strip()
+        if mpid:
+            if mpid in mut_seen_ids:
+                raise VerdictError("duplicate_pair_id", f"duplicate mutation pair_id: {mpid!r}")
+            mut_seen_ids.add(mpid)
+        if ("twin_a_passed" in m) or ("twin_b_passed" in m):
+            ta = m.get("twin_a_passed")
+            tb = m.get("twin_b_passed")
+            if not isinstance(ta, bool) or not isinstance(tb, bool):
+                raise VerdictError("incomplete_mutation_pair", f"incomplete mutation pair: {mpid or '<unnamed>'}")
+            if ta and tb and bool(m.get("passed", True)):
+                mut_passed += 1
+        elif bool(m.get("passed", False)):
+            mut_passed += 1
     mut_rate = _rate(mut_passed, mut_total)
 
     gen_total = len(general_items)

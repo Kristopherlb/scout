@@ -33,6 +33,7 @@ from .executors import (
     reconcile_abrupt_termination,
     resolve_command_tokens,
     run_attempt_executor,
+    workspace_manifest_sha256,
 )
 from .isolation import (
     export_telemetry,
@@ -443,6 +444,10 @@ def verify_attempt(
     exec_result: dict[str, Any],
     planted_markers: Sequence[str] = (),
     service_meta: dict[str, dict[str, Any]] | None = None,
+    run_id: str | None = None,
+    seed: int | None = None,
+    arm_name: str | None = None,
+    expected_workspace_digest: str | None = None,
 ) -> dict[str, Any]:
     """Independent Stage-2 verification (PRD Section 7)."""
     ver_cfg = manifest["verifier"]
@@ -477,6 +482,13 @@ def verify_attempt(
     sentinel_leak = any("sentinel" in v["reason"] or "restricted marker" in v["reason"] for v in ws_screen["violations"])
 
     vcmd = _resolve_suite_cmd(ver_cfg["command"], suite_real)
+    rt = exec_result.get("runner_trace")
+    expected_bin_sha = str(rt.get("expected_binary_sha256") or "") if isinstance(rt, dict) else ""
+    eff_ws_digest = (
+        str(expected_workspace_digest)
+        if expected_workspace_digest is not None
+        else str(exec_result.get("workspace_manifest_sha256") or workspace_manifest_sha256(workspace_dir))
+    )
     vpayload: dict[str, Any] = {
         "suite_id": manifest["suite_id"],
         "case_id": case_entry["case_id"],
@@ -486,6 +498,16 @@ def verify_attempt(
         "private_dir": case_entry["private_dir"],
         "executor_status": exec_result.get("status"),
         "executor_exit_code": exec_result.get("returncode"),
+        "runner_expectations": {
+            "expected_run_id": run_id if run_id is not None else (rt.get("run_id") if isinstance(rt, dict) else "standalone"),
+            "expected_attempt_id": exec_result.get("attempt_id"),
+            "expected_case_id": case_entry["case_id"],
+            "expected_seed": int(seed) if seed is not None else (int(rt.get("seed", 0)) if isinstance(rt, dict) else 0),
+            "expected_arm": arm_name if arm_name is not None else (rt.get("scheduled_arm") if isinstance(rt, dict) else ""),
+            "expected_workspace_digest": eff_ws_digest,
+            "expected_binary_sha256": expected_bin_sha,
+        },
+        "runner_trace": rt if isinstance(rt, dict) else None,
     }
     if service_meta:
         vpayload["services"] = service_meta
@@ -690,6 +712,7 @@ def calibrate_suite(
                 for d in (a_home, a_tmp, a_cache):
                     os.makedirs(d, mode=0o700, exist_ok=True)
                 with _case_declarative_services(case, ws, a_svc) as svc_meta:
+                    pre_ws_digest = workspace_manifest_sha256(ws)
                     ex_res = run_attempt_executor(
                         arm_config={"name": f"cal-{label}", "executor": {"kind": "deterministic", "command": cmd, "timeout_seconds": 15.0}},
                         attempt_id=f"cal-{label}-{case['case_id']}",
@@ -701,6 +724,8 @@ def calibrate_suite(
                         attempt_cache=a_cache,
                         private_paths=[gen_a["private_root"], gen_b["private_root"]],
                         budget_seconds=15.0,
+                        seed=cal_seed,
+                        expected_workspace_digest=pre_ws_digest,
                     )
                     ver = verify_attempt(
                         suite_real=suite_real,
@@ -710,6 +735,10 @@ def calibrate_suite(
                         exec_result=ex_res,
                         planted_markers=_extract_private_sentinels(case["private_dir"]),
                         service_meta=svc_meta,
+                        run_id="standalone",
+                        seed=cal_seed,
+                        arm_name=f"cal-{label}",
+                        expected_workspace_digest=pre_ws_digest,
                     )
                 outcomes.append({"case_id": case["case_id"], "kind": case["kind"], "ws": ws, "verdict": ver, "service_meta": svc_meta})
             return outcomes
@@ -1752,6 +1781,7 @@ def _execute_plan_items(
             guard = reh_acq
             reh_svc_dir = os.path.join(ephemeral_root, "rehearsal-services", att_id)
             with _case_declarative_services(reh_case, ws, reh_svc_dir) as reh_svc_meta:
+                reh_ws_digest = workspace_manifest_sha256(ws)
                 try:
                     ex_res = run_attempt_executor(
                         arm_config=arm,
@@ -1777,6 +1807,8 @@ def _execute_plan_items(
                         planted_markers=reh_planted,
                         enforced_dispatch_cost_cap_usd=guard.get("reserved_cost_usd"),
                         remaining_cost_headroom_usd=guard.get("remaining_cost_headroom_usd"),
+                        seed=reh_seed,
+                        expected_workspace_digest=reh_ws_digest,
                     )
                 except BenchError as exc:
                     with _reservation_lock(run_dir):
@@ -1837,6 +1869,10 @@ def _execute_plan_items(
                     exec_result=ex_res,
                     planted_markers=reh_planted,
                     service_meta=reh_svc_meta,
+                    run_id=run_state["run_id"],
+                    seed=reh_seed,
+                    arm_name=arm["name"],
+                    expected_workspace_digest=reh_ws_digest,
                 )
             reh_events = list(ex_res["events"])
             if ver.get("grader_cost_usd", 0.0) > 0.0:
@@ -2178,6 +2214,7 @@ def _execute_plan_items(
                 att_svc_dir = os.path.join(base_att_dir, "services")
                 try_offset_start = total_elapsed_ms
                 with _case_declarative_services(case, ws, att_svc_dir) as att_svc_meta:
+                    att_ws_digest = workspace_manifest_sha256(ws)
                     ex_res = run_attempt_executor(
                         arm_config=arm,
                         attempt_id=sub_id,
@@ -2204,6 +2241,8 @@ def _execute_plan_items(
                         planted_markers=case_planted,
                         enforced_dispatch_cost_cap_usd=active_guard.get("reserved_cost_usd"),
                         remaining_cost_headroom_usd=active_guard.get("remaining_cost_headroom_usd"),
+                        seed=int(exp["seed"]),
+                        expected_workspace_digest=att_ws_digest,
                     )
                     with _reservation_lock(run_dir):
                         _append_jsonl(
@@ -2257,6 +2296,10 @@ def _execute_plan_items(
                         exec_result=ex_res,
                         planted_markers=case_planted,
                         service_meta=att_svc_meta,
+                        run_id=run_state["run_id"],
+                        seed=int(exp["seed"]),
+                        arm_name=arm["name"],
+                        expected_workspace_digest=att_ws_digest,
                     )
 
                 try_exec_ms = float(ex_res["elapsed_ms"])
